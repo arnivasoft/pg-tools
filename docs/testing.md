@@ -26,11 +26,15 @@ sunucularda uygulanır. Sürüme bağlı test adımları `fx.major().await >= N`
     ./scripts/test-matrix.ps1 -Versions 16,18
     ./scripts/test-matrix.ps1 -KeepContainers       # hata ayıklama için kapsayıcıları bırakır
     ./scripts/test-matrix.ps1 -SkipPerf             # 5.000 tablolu performans testini atlar
+    ./scripts/test-matrix.ps1 -PortBase 55600       # portları 55600–55608'e taşır (ayrılmış aralık çakışmasında)
 
-Betik her sürüm için `postgres:NN` imajından `pgt-matrix-NN` kapsayıcısını `127.0.0.1:(55400+NN)` portunda
+Betik her sürüm için `postgres:NN` imajından `pgt-matrix-NN` kapsayıcısını `127.0.0.1:(PortBase+NN-10)` portunda
 başlatır, her çalıştırmada rastgele üretilen (hiçbir yere yazılmayan) bir parolayla `PGT_TEST_URLS`'i ayarlar,
 `cargo test --workspace --all-features` çalıştırır ve kapsayıcıları siler. Docker Desktop açık olmalıdır.
-Portlar 55410–55418'dir (sürüm başına bir port, çakışma yok). `powershell -File scripts/test-matrix.ps1 -Versions 13,15`
+Varsayılan `-PortBase 55410` ile portlar 55410–55418'dir (sürüm başına bir port, çakışma yok). Windows bu
+portları Hyper-V/WSL için ayırmışsa (`netsh interface ipv4 show excludedportrange protocol=tcp`), betik
+kapsayıcıları başlatmadan önce bunu algılar, sorunlu portları listeler ve uygun görünen bir `-PortBase` önerir;
+Windows ayarlarına dokunmaz. `powershell -File scripts/test-matrix.ps1 -Versions 13,15`
 biçiminde dışarıdan çağrıldığında liste tek dize olarak gelir; betik virgüllerden böler.
 
 `PGT_TEST_TS_ROOT` (isteğe bağlı): tablespace Docker testlerinin (`crates/pgt-ddl/tests/policy_roundtrip.rs`) kullandığı,
