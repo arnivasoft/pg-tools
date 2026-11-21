@@ -64,7 +64,7 @@ const DROP_COLUMN_NOTE: &str = "Kolondaki veri kalıcı silinir";
 const TYPE_NOTE: &str = "Tabloyu yeniden yazar; bağlı indeks/kısıtlar yeniden oluşturulur";
 const TYPE_USING_HINT: &str = "; otomatik dönüşüm yoksa USING gerekir (USING ifadesi eski kolon adlarını kullanır)";
 const TYPE_USING_NOTE: &str = "; USING ifadesi eski kolon adlarını kullanır";
-const TYPE_DROP_DEFAULT_NOTE: &str =
+pub(crate) const TYPE_DROP_DEFAULT_NOTE: &str =
     "Tip değişiminden önce varsayılan kaldırılır (PG eski varsayılanı yeni tipe dönüştüremeyebilir); yeni varsayılan sonra kurulur";
 const RENAME_COLUMN_NOTE: &str = "Kolona adla başvuran fonksiyonlar ve uygulama sorguları etkilenir";
 const ADD_NOT_NULL_NOTE: &str = "Mevcut satırlar varsa başarısız olur";

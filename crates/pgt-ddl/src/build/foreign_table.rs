@@ -23,7 +23,7 @@ use super::freesql::{check_free_sql, composed_is_clean, wrap};
 use super::options::{SecretKeys, options_create_sql, options_diff_sql, options_equal, validate_old_option_names, validate_options, validate_written_options};
 use super::routine::READ_ONLY_MSG;
 use super::table::ident_ok;
-use super::table_alter::rename_order;
+use super::table_alter::{TYPE_DROP_DEFAULT_NOTE, rename_order};
 use super::type_canon::canonical_type;
 use super::type_syntax::validate_type;
 use super::{BuildCtx, check_ident, check_old_ident, check_old_schema_ident, check_schema_ident, check_text, err, stmt};
@@ -253,7 +253,8 @@ pub fn alter(_ctx: &BuildCtx, old: &ForeignTableDef, new: &ForeignTableDef) -> R
                 check_ident(&p("collation"), cl, &mut e);
             }
         }
-        if oc.default != c.default && let Some(d) = &c.default {
+        // Tip değişiminde eski varsayılan kaldırılıp yeniden kurulur: metin değişmemiş olsa da yazılır, doğrulanır.
+        if (oc.default != c.default || retyped(oc, c) && oc.default.is_some()) && let Some(d) = &c.default {
             check_free_sql(&p("default"), d, &mut e);
         }
         validate_written_options(&p("options"), &oc.options, &c.options, SecretKeys::Forbidden, &mut e);
@@ -310,6 +311,13 @@ pub fn alter(_ctx: &BuildCtx, old: &ForeignTableDef, new: &ForeignTableDef) -> R
     for (j, oc, c) in &pairs {
         let col = quote_ident(&c.name);
         let ac = |rest: &str| at(format!("ALTER COLUMN {col} {rest}"));
+        // Tip değişen kolonun eski varsayılanı TYPE'tan hemen önce kaldırılır (PG eski varsayılanı yeni tipe
+        // dönüştürmeye çalışır: "default for column … cannot be cast automatically"); yeni varsayılan TYPE'tan sonra,
+        // metni eskisiyle aynı olsa bile yeniden kurulur (tablo üreticisiyle aynı kural).
+        let redefault = retyped(oc, c) && oc.default.is_some();
+        if redefault {
+            statements.push(stmt(ac("DROP DEFAULT"), Risk::Safe, Some(TYPE_DROP_DEFAULT_NOTE)));
+        }
         if retyped(oc, c) {
             // Collation yalnız TYPE ifadesinin parçası olarak değişir (COLLATE yoksa tipin varsayılanı).
             let mut sql = ac(&format!("TYPE {}", c.type_name));
@@ -321,7 +329,7 @@ pub fn alter(_ctx: &BuildCtx, old: &ForeignTableDef, new: &ForeignTableDef) -> R
         if oc.not_null != c.not_null {
             statements.push(stmt(ac(if c.not_null { "SET NOT NULL" } else { "DROP NOT NULL" }), Risk::Safe, None));
         }
-        if oc.default != c.default {
+        if redefault || oc.default != c.default {
             match &c.default {
                 Some(d) => {
                     let sql = ac(&format!("SET DEFAULT {}", wrap(d)));
@@ -330,6 +338,8 @@ pub fn alter(_ctx: &BuildCtx, old: &ForeignTableDef, new: &ForeignTableDef) -> R
                     }
                     statements.push(stmt(sql, Risk::Safe, None));
                 }
+                // `redefault` ise varsayılan zaten TYPE'tan önce kaldırıldı.
+                None if redefault => {}
                 None => statements.push(stmt(ac("DROP DEFAULT"), Risk::Safe, None)),
             }
         }
@@ -552,6 +562,10 @@ mod tests {
             ("yeni kolon sonda", with(&l, |d| d.columns.push(ForeignColumnDef { not_null: true, default: s("0"), ..col("n", "integer") }))),
             ("kolon sil", with(&l, |d| { d.columns.remove(1); })),
             ("yorum + sahip", with(&l, |d| { d.comment = None; d.owner = s("o2"); })),
+            ("tip + aynı varsayılan", with(&l, |d| d.columns[1].type_name = "varchar(10)".into())),
+            ("tip + yeni varsayılan", with(&l, |d| { d.columns[1].type_name = "integer".into(); d.columns[1].collation = None; d.columns[1].default = s("0"); })),
+            ("tip + varsayılan kaldır", with(&l, |d| { d.columns[1].type_name = "integer".into(); d.columns[1].collation = None; d.columns[1].default = None; })),
+            ("silinen kolonun adı başkasına", with(&l, |d| { d.columns.remove(1); d.columns[1].name = "name".into(); })),
         ];
         let mut out = String::new();
         for (label, new) in &cases {
@@ -571,8 +585,16 @@ mod tests {
         let p = alter_ok(&l, &cases[2].1);
         assert_eq!(sqls(&p), ["ALTER FOREIGN TABLE public.ft ALTER COLUMN id TYPE bigint"]);
         assert_eq!(p.statements[0].note.as_deref(), Some(TYPE_NOTE));
-        assert_eq!(sqls(&alter_ok(&l, &cases[3].1)), ["ALTER FOREIGN TABLE public.ft ALTER COLUMN \"name\" TYPE text COLLATE \"POSIX\""]);
-        assert_eq!(sqls(&alter_ok(&l, &cases[4].1)), ["ALTER FOREIGN TABLE public.ft ALTER COLUMN \"name\" TYPE text"]);
+        // Yalnız collation değişimi de TYPE ifadesidir: varsayılanlı kolonda DROP/SET DEFAULT ile sarılır.
+        assert_eq!(
+            sqls(&alter_ok(&l, &cases[3].1)),
+            [
+                "ALTER FOREIGN TABLE public.ft ALTER COLUMN \"name\" DROP DEFAULT",
+                "ALTER FOREIGN TABLE public.ft ALTER COLUMN \"name\" TYPE text COLLATE \"POSIX\"",
+                "ALTER FOREIGN TABLE public.ft ALTER COLUMN \"name\" SET DEFAULT ('x'\n)",
+            ]
+        );
+        assert_eq!(sqls(&alter_ok(&l, &cases[4].1))[1], "ALTER FOREIGN TABLE public.ft ALTER COLUMN \"name\" TYPE text");
         assert_eq!(
             sqls(&alter_ok(&l, &cases[5].1)),
             ["ALTER FOREIGN TABLE public.ft ALTER COLUMN id DROP NOT NULL", "ALTER FOREIGN TABLE public.ft ALTER COLUMN note SET NOT NULL"]
@@ -598,6 +620,49 @@ mod tests {
         assert_eq!(
             sqls(&alter_ok(&l, &cases[10].1)),
             ["COMMENT ON FOREIGN TABLE public.ft IS NULL", "ALTER FOREIGN TABLE public.ft OWNER TO o2"]
+        );
+        // Tip değişiminde varsayılan: TYPE'tan önce DROP DEFAULT, sonra (aynı metin olsa da) SET DEFAULT.
+        let p = alter_ok(&l, &cases[11].1);
+        assert_eq!(
+            sqls(&p),
+            [
+                "ALTER FOREIGN TABLE public.ft ALTER COLUMN \"name\" DROP DEFAULT",
+                "ALTER FOREIGN TABLE public.ft ALTER COLUMN \"name\" TYPE varchar(10) COLLATE \"C\"",
+                "ALTER FOREIGN TABLE public.ft ALTER COLUMN \"name\" SET DEFAULT ('x'\n)",
+            ]
+        );
+        assert_eq!(p.statements[0].note.as_deref(), Some(TYPE_DROP_DEFAULT_NOTE));
+        assert_eq!(
+            sqls(&alter_ok(&l, &cases[12].1)),
+            [
+                "ALTER FOREIGN TABLE public.ft ALTER COLUMN \"name\" DROP DEFAULT",
+                "ALTER FOREIGN TABLE public.ft ALTER COLUMN \"name\" TYPE integer",
+                "ALTER FOREIGN TABLE public.ft ALTER COLUMN \"name\" SET DEFAULT (0\n)",
+            ]
+        );
+        assert_eq!(
+            sqls(&alter_ok(&l, &cases[13].1)),
+            [
+                "ALTER FOREIGN TABLE public.ft ALTER COLUMN \"name\" DROP DEFAULT",
+                "ALTER FOREIGN TABLE public.ft ALTER COLUMN \"name\" TYPE integer",
+            ]
+        );
+        // Varsayılansız kolonda tip değişimi DROP DEFAULT üretmez; varsayılan eklenirse TYPE'tan sonra.
+        let p = alter_ok(&l, &with(&l, |d| { d.columns[2].type_name = "text".into(); d.columns[2].default = s("'-'"); }));
+        assert_eq!(
+            sqls(&p),
+            [
+                "ALTER FOREIGN TABLE public.ft ALTER COLUMN note TYPE text",
+                "ALTER FOREIGN TABLE public.ft ALTER COLUMN note SET DEFAULT ('-'\n)",
+            ]
+        );
+        // Yazılan (değişmemiş) varsayılan da doğrulanır: yüklü düz `\` içeren varsayılanlı kolonun tipi değişirse hata.
+        let odd = with(&l, |d| d.columns[1].default = s("'a\\b'"));
+        assert_eq!(paths(&alter_err(&odd, &with(&odd, |d| d.columns[1].type_name = "varchar(5)".into()))), ["columns[1].default"]);
+        // Silinen kolonun adı başka kolona: DROP COLUMN, RENAME COLUMN'dan önce.
+        assert_eq!(
+            sqls(&alter_ok(&l, &cases[14].1)),
+            ["ALTER FOREIGN TABLE public.ft DROP COLUMN \"name\"", "ALTER FOREIGN TABLE public.ft RENAME COLUMN note TO \"name\""]
         );
         // Ad + şema + kolon işleri: tüm sonraki ifadeler yeni nitelikli adla; sıra RENAME, SET SCHEMA, DROP, RENAME
         // COLUMN, kolon değişimi, ADD, tablo OPTIONS, COMMENT, OWNER.

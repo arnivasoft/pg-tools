@@ -21,6 +21,7 @@ use crate::quote::quote_ident;
 use crate::secret::SecretSql;
 
 pub const PUBLIC_ROLE_MSG: &str = "PUBLIC için rolü boş bırakın.";
+pub const NONE_ROLE_MSG: &str = "none ayrılmış bir addır; rol olarak kullanılamaz.";
 pub const ROLE_CHANGE_MSG: &str = "Eşlemenin rolü değiştirilemez.";
 pub const SERVER_CHANGE_MSG: &str = "Eşleme başka bir server'a taşınamaz.";
 pub const CASCADE_MSG: &str = "User mapping silmede CASCADE yoktur.";
@@ -46,12 +47,15 @@ fn password_stmt(d: &UserMappingDef, replace: bool) -> Statement {
     redacted_stmt(password_forms(&d.server, d.role.as_deref(), SecretSql::Redacted), replace)
 }
 
-/// Rol adı: `check_ident` + `public` reddi (PG `FOR public`/`FOR "public"` ikisini de PUBLIC okur).
+/// Rol adı: `check_ident` + `public` reddi (PG `FOR public`/`FOR "public"` ikisini de PUBLIC okur) + `none` reddi
+/// (PG `RoleSpec`'te ayrılmış ad; tırnaklı da olsa reddedilir).
 fn check_role(role: &str, e: &mut Vec<FieldError>) {
     let before = e.len();
     check_ident("role", role, e);
     if e.len() == before && role == "public" {
         e.push(err("role", PUBLIC_ROLE_MSG));
+    } else if e.len() == before && role == "none" {
+        e.push(err("role", NONE_ROLE_MSG));
     }
 }
 
@@ -269,6 +273,8 @@ mod tests {
     #[test]
     fn create_validation() {
         assert_eq!(create_err(&UserMappingDef { role: s("public"), ..um() }), one("role", PUBLIC_ROLE_MSG));
+        assert_eq!(create_err(&UserMappingDef { role: s("none"), ..um() }), one("role", NONE_ROLE_MSG));
+        assert_eq!(sqls(&create_ok(&UserMappingDef { role: s("None"), ..um() })), ["CREATE USER MAPPING FOR \"None\" SERVER srv"]);
         // Büyük harfli tırnaklı ad ayrı bir roldür.
         assert_eq!(sqls(&create_ok(&UserMappingDef { role: s("Public"), ..um() })), ["CREATE USER MAPPING FOR \"Public\" SERVER srv"]);
         for key in ["password", "PASSWORD", "sslpassword"] {
