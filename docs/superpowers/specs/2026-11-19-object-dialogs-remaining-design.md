@@ -1,7 +1,7 @@
 # pg-tools — Alt Proje 5c: Kalan Nesne Diyalogları Tasarımı (Policy, Tablespace, Bölümler, FDW, Publication, Subscription)
 
 - **Tarih:** 2026-11-19
-- **Durum:** Plan 34–38 uygulandı (Grup A–B: Policy, Tablespace ve Bölümler; Grup C Explorer düğümleri); Plan 39–40 kalan
+- **Durum:** Plan 34–38 ve 39a uygulandı; 39b ve 40 kalan
 - **Kapsam:** Explorer'da bulunup diyaloğu olmayan **RLS politikası** ve **tablespace**; bölümlü tabloya **bölüm oluşturma / bağlama / ayırma**; ağaçta henüz bulunmayan **Foreign Data Wrapper, Foreign Server, User Mapping, Foreign Table, Publication, Subscription** (önce Explorer düğümleri, sonra diyaloglar).
 - **Temel:** `docs/superpowers/specs/2026-10-06-object-dialogs-design.md` (mimari §2, risk modeli §3, arayüz §4, güvenlik §6, test §7 ve tüm sözleşme notları) ile `docs/superpowers/specs/2026-10-16-object-dialogs-routines-types-design.md` (R5 salt okunur kuralı, `editable`/`unsupported`, eklentiye ait nesneler, `OWNER TO` en sonda) **aynen geçerlidir**. Bu belge yalnızca yeni türleri, kurallarını ve kararlarını ekler; ana spec'in §1.3 "kapsam dışı" listesinden RLS politikaları, FDW/publication/subscription diyalogları, partition oluşturma/bağlama ve tablespace oluşturma çıkarılır.
 - **Kullanıcı kararı (2026-11-19):** dört grubun tamamı kapsamda. Plan 33 CSV içe aktarmaya ayrılmıştır; bu alt proje Plan 34'ten başlar.
@@ -355,3 +355,124 @@ Sabitler `crates/pgt-ddl/src/manager.rs`'tedir (`PARTITION_*_HINT`); SQLSTATE'le
   - Foreign table için veri/Query Tool menüsü ve designer yoktur (backlog).
   - Foreign table kolonunda "Nitelikli adı kopyala" yoktur (`qualifiedParts` kolon dalı yalnız table/view/materializedView atası arar); ana paket tavanı ölçülen değerde olduğundan bilinçli sınır, ayrı iş.
   - `mask_options` anahtarı ilk `=`'ten böler: adında `=` geçen (tırnaklı) bir seçenek adının `password` ile biten kısmı maskelenmez — çok uç durum, `*password` sınırı içinde not edildi.
+
+## 14. Plan 39a sözleşme notları (Plan 40 için)
+
+Aşağıdaki maddeler **gönderilen** davranışı anlatır (kod ve Docker PG 10–18 testleriyle doğrulandı; son matris 2007 geçti / 0 başarısız); plan taslağından ayrıldığı yerde bu bölüm geçerlidir. Kapsam: Foreign Data Wrapper, Foreign Server, User Mapping, Foreign Table arka ucu. Publication ve Subscription Plan 39b'dedir (§14.8).
+
+### 14.1 Model ve salt okunurluk
+
+- `ObjectDef` etiketi `kind`: `foreign_data_wrapper`, `foreign_server`, `user_mapping`, `foreign_table`. Dördü de veritabanı kapsamlıdır. `ObjectRef.oid`: `pg_foreign_data_wrapper.oid`, `pg_foreign_server.oid`, `pg_user_mappings.umid`, foreign table'ın `pg_class.oid`'i.
+- Alanlar (camelCase):
+  - `ForeignDataWrapperDef`: `name, owner, handler (ProcRef|null), validator (ProcRef|null), options, comment, editable, unsupported`.
+  - `ForeignServerDef`: `name, fdw, serverType, version, owner, options, password, passwordSet, comment, editable, unsupported`.
+  - `UserMappingDef`: `server, role (null = PUBLIC), options, password, passwordSet, editable, unsupported`. **Ad, sahip ve yorum yoktur** (PG'de `COMMENT ON USER MAPPING` yok); `ObjectDef::name()` rol adı ya da `PUBLIC` verir.
+  - `ForeignTableDef`: `schema, name, owner, server, columns, options, comment, editable, unsupported`. `ForeignColumnDef`: `name, typeName, notNull, default, collation, options, original`.
+- **`editable` ve `unsupported` için serde varsayılanı YOKTUR** (dört türde de): yeni tanım `editable: true, unsupported: []` ile gönderilmelidir (`ddl_defaults` doldurur; arayüz alanları düşürmemeli).
+- **Salt okunurlar:** `passwordSet` (yalnız yükleyici doldurur; istemcinin değeri yetkili değildir, üretici `ADD`/`SET` seçimi için **yüklü (`old`)** tanımdan okur), `editable`, `unsupported`; alter'da değişimi alan hatası olan kimlik alanları: `fdw` (Server), `serverType` (Server), `server` (User Mapping ve Foreign Table), `role` (User Mapping); kolonda `original` arayüz satır kimliğidir.
+- **`GenericOption { name, value, original }`:** yükleyici `original = Some(ad)` yazar (katalog sırasıyla), yeni satırda `null`. **Fark ada göre** hesaplanır (yalnız yeni listede → `ADD`, ikisinde farklı değer → `SET`, yalnız eskide → `DROP`); **sıra değişiklik değildir**; `original` yalnız arayüz satır kimliğidir (`original = x` ve `name ≠ x` ise sonuç `DROP x` + `ADD name`).
+- **`ProcRef { schema, name }`:** ad ve şema ayrı gönderilir, birleşik metin ayrıştırılmaz. `handler`/`validator = null` → yan tümce yazılmaz (alter'da `NO HANDLER` / `NO VALIDATOR`).
+- **`password` (`PasswordChange`):** `keep | set | clear` (Server ve User Mapping; `#[serde(default)]` → `keep`). Değer modele hiç girmez; `set` için değer `ApplyOptions.password` ile gelir (§14.4). `set` + `passwordSet = false` → `ADD password`, `passwordSet = true` → `SET password`; `clear` + `passwordSet = true` → `DROP password` (gizli değil); `clear` + `passwordSet = false` → alan hatası `password` ("Tanımlı parola yok."); create'te `clear` → "Yeni nesnede parola kaldırılamaz.". Yükleyici `password` anahtarını `options` listesine **hiç koymaz**; yalnız `passwordSet` döner.
+- **Yalnız `password` anahtarı gizli düzenlenir.** `password` ile biten diğer her anahtar (`sslpassword` vb.; büyük/küçük harf ve sondaki boşluk/işaret duyarsız) nesneyi salt okunur yapar (`unsupported = ["gizli seçenek <anahtar>"]`, değer dönmez, anahtar `options` listesinde yoktur). Genel `options` listesinde böyle bir ad **yazılamaz**: Server/User Mapping'de "Parola için parola alanını kullanın.", FDW/Foreign Table/kolon seçeneklerinde "Gizli seçenekler buradan düzenlenemez." (`options[i].name`). Yükleyici gizli değeri **SQL'de** `lower(o.option_name) ~ 'password[^[:alnum:]_]*$'` ile NULL'lar; bu desen Rust tarafındaki `trim` + `ends_with` kuralının **üst kümesidir** (sekme/NBSP gibi boşluklar dahil); fazladan NULL'lanan değer (ör. `password!`) yine `gizli seçenek <ad>` ile salt okunur olur, yani değer hiçbir yolla istemciye ulaşmaz.
+- **R5 salt okunur durumları** (alter/drop bağlantıdan önce kodsuz `invalid` ile reddedilir; **gerekçe metinleri sabittir ve ad içermez**; `read_only_reason` `PREFIXES` tablosu):
+  - eklentiye ait FDW/server/foreign table (`EXTENSION <e> (eklentiye ait)`; örn. `postgres_fdw`; altındaki server/mapping/foreign table etkilenmez);
+  - seçenekleri okunamayan user mapping (`seçenekler okunamadı (yetki)`; **silinemez de**);
+  - gizli anahtarlı seçenek (`gizli seçenek <ad>`);
+  - foreign table: `INHERITS` (**hem alt hem üst tablo**; üst yönü Task 7'de eklendi), `PARTITION OF`, üretilmiş/identity kolon (`üretilmiş kolon <ad>`), `CHECK <ad>`; geçersiz UTF-8.
+- **Seçenekleri okunamayan user mapping:** `pg_user_mappings` görünüm koşulu (Plan 38 `options_readable` ifadesi) sağlanmazsa `options = []`, `passwordSet = false`, `unsupported = ["seçenekler okunamadı (yetki)"]`. Seçeneksiz eşlemede `umoptions` NULL olsa da koşul doğruysa eşleme düzenlenebilirdir.
+- **Foreign table'da modellenmeyenler:** kolon yorumları (ne yüklenir ne yazılır; alter dokunmadığı için korunur), CHECK, kalıtım, bölüm, üretilmiş kolon (varsayılanı yüklenmez). **Kolon sırası değiştirilemez** (yeni kolonlar yalnız sona eklenir; aksi `columns`).
+
+### 14.2 Alan yolları (`FieldError.path`)
+
+- Ortak: `name`, `owner`, `comment`, `options`, `options[i].name`, `options[i].value`, `cascade`, `object` (salt okunur, durum kapıları), `old.*` (bayat/geçersiz yüklü tanım).
+- FDW: `handler.schema`, `handler.name`, `validator.schema`, `validator.name`.
+- Server: `fdw` ("Server başka bir FDW'ye taşınamaz."), `serverType` ("Server türü değiştirilemez; yeniden oluşturun."), `version`, `password`.
+- User Mapping: `server`, `role` ("PUBLIC için rolü boş bırakın."; alter'da "Eşlemenin rolü değiştirilemez."), `password`, `cascade` ("User mapping silmede CASCADE yoktur.").
+- Foreign Table: `schema`, `server` ("Foreign table başka bir server'a taşınamaz; yeniden oluşturun."), `columns` ("Kolon sırası değiştirilemez; yeni kolonlar sona eklenir."), `columns[j].name`, `columns[j].typeName`, `columns[j].default`, `columns[j].collation`, `columns[j].original`, `columns[j].options[i].name`, `columns[j].options[i].value`. Kolon adlarının **döngüsel** değişimi (a↔b takası) `columns[j].name` alan hatasıdır ("Kolon adları döngüsel olarak değiştirilemez (ör. a↔b takası); önce ara bir adla kaydedin.").
+- **Seçenek doğrulaması:** ad `check_ident` (tırnaklanır), aynı listede yinelenen ad yok (büyük/küçük harf duyarlı), değer NUL içermez ve ≤ 8192 bayt (`quote_literal` ile yazılır). Eski tarafın `DROP` adları gevşek (`check_old_ident`). Alter yalnız `ADD`/`SET` edilen seçenekleri doğrular.
+- **`handler`/`validator` referanstır:** `pg_catalog` şeması **izinlidir** (yerleşik `pg_catalog.postgresql_fdw_validator` seçilebilmeli); diğer `pg_*` şemaları (`pg_toast`, `pg_temp_*` …) ve `information_schema` reddedilir (yol `handler.schema`/`validator.schema`: "Sistem şemaları (pg_catalog dışındaki pg_*, information_schema) kullanılamaz."; büyük/küçük harf duyarlı, `pg_Catalog` reddedilir).
+- `serverType`/`version` metni NUL içermez, ≤ 1024 bayt. `default` serbest SQL kapısından geçer (`check_free_sql` + `wrap` + nihai `composed_is_clean`).
+
+### 14.3 Kurallar: ifade sırası, risk, notlar
+
+- **Her türde `OWNER TO` en sonda.** Create: tür ifadesi → (Server/User Mapping) gizli `ADD password` → `COMMENT` → `OWNER TO`. Alter: `RENAME` → türe özel → `OPTIONS` → gizli parola ifadesi (**RENAME'den sonra, yeni adla**) → `COMMENT` → `OWNER TO`. FDW alter: `RENAME`, `HANDLER`, `VALIDATOR`, `OPTIONS`, `COMMENT`, `OWNER TO`. Server alter: `RENAME`, `VERSION <lit>` / `VERSION NULL`, `OPTIONS`, parola, `COMMENT`, `OWNER TO`. Tek parça `OPTIONS (ADD …, SET …, DROP …)`; sıra ADD, SET (yeni liste sırası), DROP (eski liste sırası); fark yoksa yazılmaz.
+- **Foreign table kolon sırası (Karar 11'den bilinçli sapma):** önce **her `DROP COLUMN`**, sonra **`RENAME COLUMN`** (`rename_order` sırasıyla; döngü alan hatasıdır), sonra kalan kolon ifadeleri (tip, `NOT NULL`, `DEFAULT`, kolon `OPTIONS`), yeni kolonlar (`ADD COLUMN`), tablo `OPTIONS`, `COMMENT`, `OWNER TO`. Gerekçe: silinen adın yeniden kullanılması ve zincirleme yeniden adlandırma tek geçişte çalışmalıdır. **Tip değişen kolonda varsayılan `DROP DEFAULT` / `SET DEFAULT` ile sarılır** (aksi PG eski varsayılanı yeni tipe dönüştüremeyip reddeder; integer → text + `'1'::text` Docker'da doğrulandı). Collation farkı `TYPE <tip> COLLATE <q>` ile birlikte yazılır.
+- **Risk:**
+
+| İşlem | Risk |
+|---|---|
+| FDW `HANDLER` / `NO HANDLER` değişimi (not: "Bu FDW'yi kullanan foreign table'ların davranışı değişir.") | Destructive |
+| FDW `VALIDATOR` / `NO VALIDATOR` değişimi (not: "Mevcut seçenekler yeni doğrulayıcıyla yeniden denetlenmez; geçersiz kalabilir.") | Destructive |
+| `DROP` (dört tür; CASCADE'siz) | Destructive |
+| `DROP … CASCADE`: FDW, Server, Foreign Table | DataLoss |
+| `DROP USER MAPPING … CASCADE` | Alan hatası `cascade` (ifade üretilmez) |
+| `OPTIONS`, `RENAME`, `VERSION`, `COMMENT`, `OWNER TO`, parola, foreign table kolon ifadeleri (`DROP COLUMN`, `TYPE`, …) | Safe |
+
+  Foreign table `DROP COLUMN` ve `TYPE` Safe'tir ama **not** taşır ("Yalnız yerel tanımdan çıkar; uzak veri etkilenmez." / "Uzak veri dönüştürülmez; yalnız yerel tanım değişir."); Foreign Table `DROP` notu "Yerel veri yoktur; uzak tablo etkilenmez.".
+- **Notlar ve uyarılar:** gizli ifade notu `SECRET_NOTE` ("Gizli değer; uygulamada girilen değer kullanılır."); plan uyarısı `SECRET_PLAINTEXT_WARNING` ("Değer sunucuya düz metin olarak gider; sunucu günlüğüne (log_statement) ve pg_stat_statements'a düşebilir."), parola ifadesi olan planda gösterilir.
+- **Boş plan:** `alter(loaded, loaded)` dört türde de boş plandır (sabit nokta; parolalı server dahil). Salt okunur eski tanım yönetici üzerinden boş plan değil `object` hatası döner.
+- **`identity_changed`:** FDW/Server ad değişince, Foreign Table şema/ad değişince `true`; **User Mapping için her zaman `false`** (kimliği server + roldür, alter'da değişemez). **`created`** (yeni nesnenin bulunması): FDW `fdwname`, Server `srvname`, User Mapping `srvname` + rol (`umid` döner; PUBLIC `umuser = 0`), Foreign Table şema + ad + `relkind = 'f'`.
+
+### 14.4 Gizli değer sözleşmesi
+
+- Parola **her zaman kendi ayrı, `redacted = true` ifadesindedir** (create'te `CREATE …` ardından `ALTER … OPTIONS (ADD password ********)`; `transactional = true`, Safe, not `SECRET_NOTE`). Planda **en çok bir** gizli ifade vardır.
+- Değer yalnız **`ApplyOptions.password`** ile gönderilir (alan adı rol parolasıyla ortaktır; anlamı "rol parolası ya da gizli seçenek değeri"). Yönetici önizlemedeki gizli ifadeyi `secret_forms` içindeki biçimlerle **birebir** eşleştirir ve çalıştırma metnini değerle yeniden kurar; eşleşmeyen ifade `INVALID_DEF`'tir. Değer kuralı: boş değil, NUL yok, ≤ 1024 bayt (iletilerde değer yankılanmaz). Önizleme/hash/`Debug`/JSON/günlük/hata yükü/anlık görüntülerde değer yoktur (testler her çıktıda işareti arar).
+- **"Query Tool'da aç" planda herhangi bir `redacted` ifade varsa kapalıdır** (Plan 15 kuralı ifade düzeyindedir; ayrı plan bayrağı yoktur).
+- **Ön yüz parola istemi (Plan 40 işi):** `designer-controller`'ın parola istemi bugün yalnız `kind === "role"` (ve `password === "set"`) koşuluna bağlıdır. Plan 40 bunu `foreign_server` ve `user_mapping` için `password === "set"` olacak biçimde **genişletmelidir**; aksi halde plan değersiz uygulanmaya çalışılır.
+- Eksik değer: kod `role_password_missing` (ön yüz eşlemesi değişmedi; Plan 40 bunu "gizli değer eksik" okur), ileti `SECRET_MISSING` ("Bu plan gizli bir değer (parola) ayarlıyor; değer girilmedi."). Gizli ifadesi olmayan planda gelen değer `PASSWORD_NOT_USED` ile reddedilir.
+- **Gizli ifade hatası:** hata iletisi her zaman **sabit** `SECRET_FAILURE_MESSAGE` ("Gizli değer içeren ifade uygulanamadı; ayrıntılar gizlendi."); PG'nin `detail`/`hint`'i silinir, **`sqlstate` korunur**, konum `None`; kural ipucu (§14.7) sonra eklenir. Sonucu belirsiz kolunda da aynı sabit ileti (ve "sonuç belirsiz" ipucu) kullanılır.
+- **NOTICE/WARNING kaybı (bilinçli ödünleşim):** iletiler ifadeye bağlanamadığı için **gizli ifade içeren planın tüm sunucu iletilerinin metni sabittir** (`SECRET_MESSAGE_HIDDEN`: "Gizli değer içeren planda sunucu iletisi gizlendi."): severity ve SQLSTATE korunur, `detail`/`hint` silinir. Gerekçe: `current_query()` yazdıran bir event trigger değeri NOTICE ile **gerçekten yankılayabilir** (Docker'da gösterildi). Gizli ifadesi olmayan planlarda iletiler olduğu gibi gelir. Rol (SCRAM) yolu değişmedi.
+- Günlük: `tracing` çağrıları ad, seçenek adı ya da değer yazmaz (`logging.rs`).
+
+### 14.5 `defaults` ve hedefler
+
+- **`CreateContext.parentOid`** (TS'de isteğe bağlı; mevcut çağrılar değişmez): **yalnız** Server (FDW oid'i) ve User Mapping (server oid'i) oluşturmada; başka türde dolu gelirse kodsuz `invalid`. `defaults`: FDW bağlamsız; Server `parentOid` zorunlu (yoksa "Server yalnızca bir FDW altında oluşturulabilir."; FDW yoksa `not_found`), `fdw` = FDW adı, `password = keep`; User Mapping `parentOid` zorunlu, `server` = server adı, `role = null`; Foreign Table `schemaOid` zorunlu, `server = ""`, `columns = []`. Hepsinde `editable = true`, `unsupported = []`.
+- **Hedefler** (koleksiyon parçası kimlikten atlanır, §13):
+
+| Düğüm | Hedef | `refreshNodeId` |
+|---|---|---|
+| `db:D/fdws` | create FDW | — |
+| `db:D/fdw:F` | object FDW | `db:D/fdws` |
+| `db:D/fdw:F/fservers` | create Server, `parentOid = F` | — |
+| `db:D/fdw:F/fsrv:S` | object Server | `db:D/fdw:F/fservers` |
+| `…/fsrv:S/umaps` | create User Mapping, `parentOid = S` | — |
+| `…/fsrv:S/um:U` | object User Mapping | `…/fsrv:S/umaps` |
+| `db:D/sch:N/ftables` | create Foreign Table, `schemaOid = N` | — |
+| `db:D/sch:N/ftbl:O` | object Foreign Table | `db:D/sch:N/ftables` |
+| `…/ftbl:O/col:A` (A > 0) | object Foreign Table + `focus = Column { id: A }` | `…/ftbl:O` |
+
+  `…/ftbl:O/columns` boş; geçersiz konumlar boştur (`db:D/fsrv:S`, `db:D/um:U`, `db:D/ftbl:O`, tek parça `fdw:F` …). `pubs`/`pub:O`/`subs`/`sub:O` bu planda boştur (Plan 39b).
+
+### 14.6 Açılır listeler (`LookupRequest`)
+
+- Veritabanı kapsamlı, en çok 5000, ad sırası `COLLATE "C"`:
+  - `fdwHandlers`: dönüşü `fdw_handler`, argümansız fonksiyonlar; `value` = fonksiyon adı, `detail` = şema (→ `ProcRef { schema: detail, name: value }`).
+  - `fdwValidators`: argümanları `(text[], oid)` olan fonksiyonlar (`proargtypes::text = '1009 26'`); `value`/`detail` aynı; yerleşik `postgresql_fdw_validator` (`pg_catalog`) listede çıkar.
+  - `foreignServers`: `value` = server adı, `detail` = FDW adı (foreign table seçicisi).
+- Roller (`roles`) ve şemalar mevcut isteklerdir. Veritabanı oid'i olmayan istek `Invalid`.
+
+### 14.7 İpuçları (gerçek SQLSTATE'ler, PG 10–18'de aynı)
+
+| SQLSTATE | Durum | İpucu |
+|---|---|---|
+| `42501` | `CREATE/ALTER FOREIGN DATA WRAPPER` (süper kullanıcı değil) | `FDW_SUPERUSER_HINT` |
+| `42501` | `CREATE SERVER` (FDW'de USAGE yok) | `SERVER_USAGE_HINT` |
+| `42501` | `CREATE/ALTER/DROP USER MAPPING` | `USER_MAPPING_PRIVILEGE_HINT` |
+| `2BP01` | `DROP FOREIGN DATA WRAPPER` / `DROP SERVER` (bağlı nesne) | `FDW_DEPENDENTS_HINT` |
+| `HV00D` | geçersiz seçenek adı (dört tür; `postgres_fdw` server'ında `password` dahil) | `FDW_OPTION_HINT` |
+| `42710` | yinelenen server/FDW/mapping | özel ipucu yok |
+
+- Kural ipuçları yalnız PG ipucu yokken eklenir. **`2BP01` için PG her zaman kendi "Use DROP … CASCADE" ipucunu verir; pratikte PG'nin ipucu önceliklidir** (`FDW_DEPENDENTS_HINT` yalnız ipucusuz durumda görünür; anlamca aynı öneri). Gizli ifade hatasında PG ipucu silindiği için kural ipucu görünür.
+- `HV00D` gizli ifadede (örn. `postgres_fdw` server'ında `password`) de oluşabilir: hata yükünde ileti sabit, `failed_index`/`committed` doğru, `position = None`.
+
+### 14.8 Test, bütçe, bilinen sınırlar ve kalan iş
+
+- **Testler:** Docker (`crates/pgt-ddl/tests/fdw_roundtrip.rs`, `load_in.rs`, `logging.rs`): dört tür için create/alter/drop/load PG 10–18'de sabit nokta; loopback `postgres_fdw` (127.0.0.1) ile somutlaştırılan parolanın doğru gittiği `SELECT` ile kanıtlanır; yönetici uçtan uca (`manager_defaults_created_and_secret_end_to_end`), kapılar (`fdw_family_gates`), `secret_key_test_matches_rust_rule`, SQLSTATE sabitleme (`fdw_sqlstates_are_pinned`). Birim: `manager.rs`, `build/*`, `target.rs`, `lookup.rs`.
+- **Ölçüm:** tam matris (PG 10–18, `-SkipPerf`) Task 7'de `2d88849` üzerinde **2007 geçti / 0 başarısız**; Task 8 yalnız belge değiştirdiğinden matris yeniden koşulmadı.
+- **Matris betiği:** `scripts/test-matrix.ps1` bu makinede aynen çalışamaz (Windows 55333–55532 portlarını dışlar). `-PortBase` parametresi ayrı `fix/test-matrix-port-base` dalındadır (bu dalda betik değişmedi); matris port tabanı **55600** olan bir kopyayla koşuldu. **`wal_level=logical` (ve replikasyon slot ayarları) Plan 39b'ye taşındı**; 39b'den önce betiğe eklenmelidir.
+- **Ana paket bütçesi:** ana paket **126,132 B**, başlangıç kümesi **153,805 B** (değişmedi; ön yüz dosyası değişmedi). Plan 40'ın `ddl-kinds.ts`/menü kancası **adı konmuş telafi** ister.
+- **Bilinen sınırlar:** foreign table kolon yorumları modellenmez; kolon sırası değiştirilemez; Server/FDW/rol değişimi yeniden oluşturma ister; `IMPORT FOREIGN SCHEMA` backlog'dadır; FDW/server/foreign table yetkileri (`GRANT USAGE …`) Plan 20 matrisinde yoktur; `password` dışındaki gizli anahtarlar (`sslpassword` vb.) düzenlenemez (salt okunur); parola sunucuya düz metin gider (`log_statement`, `pg_stat_statements`); foreign table CHECK/kalıtım/bölüm/üretilmiş kolon salt okunurdur.
+- **Plan 39b kapsamı (Publication ve Subscription arka ucu; `feat/pub-sub-ddl-backend`, ~6 görev):**
+  - `PublicationDef`: `all_tables` (yalnız create), tablolar (kolon listesi, satır süzgeci `WHERE`), şemalar, `publish` işlemleri, `via_partition_root`, `publish_generated_columns` (PG 18+); sürüm kapıları alan hatasıdır (PG < 15 kolon listesi/`WHERE`/`TABLES IN SCHEMA`, PG 10 `truncate`, PG < 13 `via_partition_root`, PG < 18 `publish_generated_columns`). `WHERE` serbest SQL kapısından geçer. Bir `publish` işleminin kapatılması Destructive.
+  - `SubscriptionDef`: `connection: PasswordChange` (create'te `set` zorunlu), salt okunur `connection_masked` ve `password_set`; slot/`create_slot`/`copy_data`/`connect` ve sürüme bağlı `WITH` seçenekleri; create'in kendisi **tek gizli ifadedir** (önizlemede tüm bağlantı dizgesi maskeli); `REFRESH PUBLICATION` eylem niyeti; `DROP` için `keepSlot` ("Slotu bırakarak sil").
+  - Gizli değer sözleşmesi (§14.4) aynen geçerlidir; `secret_forms` Subscription kolu eklenir; slot varyantı Docker testleri `wal_level=logical` ister (çalışma anında `SHOW wal_level` ile denetlenir, değilse atlanır). Ayrıntı: `docs/superpowers/plans/2026-11-21-object-dialogs-p39a-fdw-arka-uc.md` sonundaki "Plan 39b kapsam notu".
