@@ -1,6 +1,9 @@
 -- Foreign data wrapper (Plan 39a). $1 = pg_foreign_data_wrapper oid'i (yoksa satır yok → NotFound).
 -- handler/validator: şema ve ad ayrı (0 → NULL). Seçenekler katalog sırasıyla (WITH ORDINALITY) iki paralel dizi;
 -- gizli anahtarın (`password` ile biten) değeri SQL'de NULL'a çevrilir: ham değer istemciye hiç gelmez.
+-- Gizli anahtar sınaması: `password` + sonda yalnız harf/rakam/_ olmayan karakterler (boşluk, sekme, NBSP …). Rust
+-- `is_secret_key`'in (trim + ends_with) üst kümesidir: ham değer belleğe hiç girmez; fazladan NULL'lanan değeri
+-- yükleyici gizli sayar (salt okunur).
 SELECT w.fdwname::text AS name,
        pg_get_userbyid(w.fdwowner)::text AS owner,
        nh.nspname::text AS handler_schema,
@@ -10,7 +13,7 @@ SELECT w.fdwname::text AS name,
        ARRAY(SELECT o.option_name::text
              FROM pg_options_to_table(w.fdwoptions) WITH ORDINALITY o(option_name, option_value, n)
              ORDER BY o.n) AS option_names,
-       ARRAY(SELECT CASE WHEN lower(o.option_name) LIKE '%password' THEN NULL ELSE o.option_value::text END
+       ARRAY(SELECT CASE WHEN lower(o.option_name) ~ 'password[^[:alnum:]_]*$' THEN NULL ELSE o.option_value::text END
              FROM pg_options_to_table(w.fdwoptions) WITH ORDINALITY o(option_name, option_value, n)
              ORDER BY o.n) AS option_values,
        obj_description(w.oid, 'pg_foreign_data_wrapper') AS comment,

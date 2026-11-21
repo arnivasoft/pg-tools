@@ -1,5 +1,6 @@
 //! FDW / Foreign Server / User Mapping / Foreign Table üreticisi → gerçek sunucu → yükleyici gidiş-dönüş testleri
-//! (Plan 39a Task 6; Docker, `PGT_TEST_URLS` yoksa atlanır).
+//! (Plan 39a Task 6; Docker, `PGT_TEST_URLS` yoksa atlanır). Task 7: yönetici entegrasyonu (varsayılanlar,
+//! `find_created`, gizli değer uçtan uca, sunucu iletileri), kapılar ve gizli anahtar sınamasının SQL ↔ Rust uyumu.
 //!
 //! Her test kendi geçici veritabanını (`pgt_ddl_fd_<ana sürüm>_<etiket>`) ve rolünü kurar; başarısız doğrulamadan
 //! sonra bile temizlenir. FDW, server ve user mapping veritabanı kapsamlıdır (veritabanıyla birlikte silinir).
@@ -229,9 +230,17 @@ struct Fx {
 }
 
 fn fx(env: &Env, ts: &TestServer) -> Fx {
+    fx_with(env, ts, false, None)
+}
+
+/// Kayıttaki koruma bayraklarıyla (salt okunur kilit, üretim etiketi) yönetici.
+fn fx_with(env: &Env, ts: &TestServer, locked: bool, label: Option<&str>) -> Fx {
     let dir = tempfile::tempdir().unwrap();
     let mut registry = Registry::load(dir.path().join("servers.json")).unwrap().registry;
-    registry.upsert(ts.config.clone()).unwrap();
+    let mut config = ts.config.clone();
+    config.read_only_lock = locked;
+    config.label = label.map(str::to_string);
+    registry.upsert(config).unwrap();
     Fx { dm: DdlManager::new(env.mgr.clone(), Arc::new(RwLock::new(registry))), _dir: dir }
 }
 
@@ -259,6 +268,32 @@ impl Fx {
     async fn applied(&self, env: &Env, ts: &TestServer, req: &PlanRequest, secret: Option<&str>, label: &str) {
         let out = self.apply(env, ts, req, secret).await;
         assert!(matches!(out, ApplyOutcome::Applied { .. }), "{label}: uygulanmalıydı: {out:?}");
+    }
+
+    /// Önizleme hash'iyle, onaysız uygulama denemesi; `edit` seçenekleri değiştirir. Kapı reddi `Err` olarak döner.
+    async fn try_apply(&self, env: &Env, req: &PlanRequest, edit: impl FnOnce(&mut ApplyOptions)) -> pgt_core::Result<ApplyOutcome> {
+        let view = self.dm.preview(env.server, env.db_oid, req).await.unwrap();
+        let mut opts = ApplyOptions {
+            apply_id: Uuid::new_v4(),
+            lock_timeout_ms: 5000,
+            expected_hash: view.hash.clone(),
+            confirmed: false,
+            confirmed_production: false,
+            password: None,
+        };
+        edit(&mut opts);
+        self.dm.apply(env.server, env.db_oid, req, opts).await
+    }
+
+    /// Uygulanır ve `created` döner (`Applied` değilse panik).
+    async fn created(&self, env: &Env, ts: &TestServer, req: &PlanRequest, secret: Option<&str>, label: &str) -> Option<ObjectRef> {
+        match self.apply(env, ts, req, secret).await {
+            ApplyOutcome::Applied { created, messages, .. } => {
+                assert_clean(&format!("{messages:?}"), ts, label);
+                created
+            }
+            out => panic!("{label}: uygulanmalıydı: {out:?}"),
+        }
     }
 }
 
@@ -674,6 +709,11 @@ async fn foreign_table_body(ts: TestServer) {
     let l = load_ok(&env, k, env.class_oid("public", "ft_i").await).await;
     assert_eq!((ftd(&l).editable, ftd(&l).unsupported), (false, vec!["INHERITS (kalıtım)".to_string()]));
     assert_read_only(&env, &l, &ft(ForeignTableDef { comment: s("x"), ..ftd(&l) }));
+    // Kalıtım üst tablosu olan foreign table (inceleme M2): kolon değişikliği çocuğa yayılır → aynı gerekçeyle salt okunur.
+    env.sql("CREATE FOREIGN TABLE public.ft_par (a int) SERVER pgt_s; CREATE TABLE public.ft_child (b int) INHERITS (public.ft_par)").await;
+    let l = load_ok(&env, k, env.class_oid("public", "ft_par").await).await;
+    assert_eq!((ftd(&l).editable, ftd(&l).unsupported), (false, vec!["INHERITS (kalıtım)".to_string()]));
+    assert_read_only(&env, &l, &ft(ForeignTableDef { comment: s("x"), ..ftd(&l) }));
     // Bölüm (PG 11+).
     if env.version >= 110000 {
         env.sql("CREATE TABLE public.lp (a int) PARTITION BY LIST (a); CREATE FOREIGN TABLE public.ft_p PARTITION OF public.lp FOR VALUES IN (1) SERVER pgt_s").await;
@@ -779,6 +819,11 @@ async fn sqlstate_body(ts: TestServer) {
     assert_eq!((code.as_deref(), *failed_index, *committed, *position), (Some("HV00D"), 1, 0, None), "{out:?}");
     assert_clean(&format!("{error:?}"), &ts, "hata yükü");
     assert!(error.detail.is_none(), "{error:?}");
+    // Task 7: ileti sabit, PG ipucu silinip kural ipucu eklenir; sonuç JSON'unda (iletiler dahil) işaret yok.
+    assert_eq!((error.message.as_str(), error.hint.as_deref()), (error_codes::SECRET_FAILURE_MESSAGE, Some(manager::FDW_OPTION_HINT)));
+    assert_clean(&serde_json::to_string(&out).unwrap(), &ts, "sonuç JSON");
+    let ApplyOutcome::Failed { messages, .. } = &out else { unreachable!() };
+    assert_clean(&format!("{messages:?}"), &ts, "sunucu iletileri");
     let e = env.try_sql("CREATE SERVER pgt_pg2 FOREIGN DATA WRAPPER postgres_fdw OPTIONS (password 'p')").await.unwrap_err();
     assert_eq!(sqlstate(&e), "HV00D", "{e}");
 
@@ -840,3 +885,289 @@ async fn lookup_body(ts: TestServer) {
 }
 
 docker_test!(fdw_lookups, lookup_body, "lk");
+
+// ================================================================================================================
+// Yönetici entegrasyonu (Task 7): varsayılanlar, find_created, gizli değer uçtan uca
+// ================================================================================================================
+
+fn code_of(r: &pgt_core::Result<ApplyOutcome>) -> (String, String) {
+    match r {
+        Err(e) => {
+            let p = ddl_payload(e);
+            (p.code, p.message)
+        }
+        Ok(o) => panic!("kapı reddi bekleniyordu: {o:?}"),
+    }
+}
+
+async fn manager_body(ts: TestServer) {
+    let env = setup_in(&ts, PFX, "mg").await;
+    let f = fx(&env, &ts);
+    let ctx = |schema_oid, parent_oid| CreateContext { schema_oid, table_oid: None, parent_oid };
+
+    // FDW: varsayılan → create → `created` doğru oid.
+    let d = f.dm.defaults(env.server, env.db_oid, ObjectKind::ForeignDataWrapper, CreateContext::default(), None).await.unwrap();
+    assert_eq!(d, ObjectDef::ForeignDataWrapper(fdw("")));
+    let created = f.created(&env, &ts, &create_req(ObjectDef::ForeignDataWrapper(fdw(NV))), None, "fdw create").await;
+    let w_oid = fdw_oid(&env, NV).await;
+    assert_eq!(created, Some(ObjectRef { kind: ObjectKind::ForeignDataWrapper, oid: w_oid }));
+
+    // Server varsayılanı: `fdw` adı bağlamdan; olmayan FDW → not_found.
+    let d = f.dm.defaults(env.server, env.db_oid, ObjectKind::ForeignServer, ctx(None, Some(w_oid)), None).await.unwrap();
+    assert_eq!(d, ObjectDef::ForeignServer(server("", NV)));
+    let e = f.dm.defaults(env.server, env.db_oid, ObjectKind::ForeignServer, ctx(None, Some(1)), None).await.unwrap_err();
+    assert!(matches!(&e, Error::NotFound(_)), "{e:?}");
+    assert_eq!(ddl_payload(&e).code, "not_found");
+
+    // Server create + gizli parola: Applied, `created` doğru oid, değer sunucuda.
+    let d = ForeignServerDef { password: PasswordChange::Set, options: vec![opt("host", "h")], ..server("pgt_mg", NV) };
+    let req = create_req(ObjectDef::ForeignServer(d.clone()));
+    let created = f.created(&env, &ts, &req, Some(MARKER), "server create").await;
+    let s_oid = server_oid(&env, "pgt_mg").await;
+    assert_eq!(created, Some(ObjectRef { kind: ObjectKind::ForeignServer, oid: s_oid }));
+    assert!(server_password_is(&env, s_oid, MARKER).await);
+    // Değer verilmezse: `role_password_missing` kodu, SECRET_MISSING iletisi (hiçbir şey yazılmaz).
+    let again = create_req(ObjectDef::ForeignServer(ForeignServerDef { name: "pgt_mg_x".into(), ..d.clone() }));
+    let (code, message) = code_of(&f.try_apply(&env, &again, |_| {}).await);
+    assert_eq!((code.as_str(), message.as_str()), ("role_password_missing", error_codes::SECRET_MISSING));
+    // Gizli ifadesiz planda değer: PASSWORD_NOT_USED.
+    let plain = create_req(ObjectDef::ForeignServer(server("pgt_mg_y", NV)));
+    let r = f.try_apply(&env, &plain, |o| o.password = Some(to_secret(MARKER))).await;
+    assert!(matches!(&r, Err(Error::Invalid(m)) if m == error_codes::PASSWORD_NOT_USED), "{r:?}");
+    let r = env.admin.query("SELECT 1 FROM pg_foreign_server WHERE srvname IN ('pgt_mg_x', 'pgt_mg_y')", &[]).await.unwrap();
+    assert!(r.is_empty(), "reddedilen planlar hiçbir şey yazmamalı");
+
+    // Server yeniden adlandırma: kimlik değişti → `created` aynı oid (yeni adla).
+    let l = load_ok(&env, ObjectKind::ForeignServer, s_oid).await;
+    let req = alter_req(ObjectKind::ForeignServer, s_oid, &l, ObjectDef::ForeignServer(ForeignServerDef { name: "pgt_mg2".into(), ..srv(&l) }));
+    let created = f.created(&env, &ts, &req, None, "server rename").await;
+    assert_eq!(created, Some(ObjectRef { kind: ObjectKind::ForeignServer, oid: s_oid }));
+
+    // User mapping varsayılanı: `server` adı bağlamdan; olmayan server → not_found.
+    let d = f.dm.defaults(env.server, env.db_oid, ObjectKind::UserMapping, ctx(None, Some(s_oid)), None).await.unwrap();
+    assert_eq!(d, ObjectDef::UserMapping(mapping("pgt_mg2", None)));
+    let e = f.dm.defaults(env.server, env.db_oid, ObjectKind::UserMapping, ctx(None, Some(1)), None).await.unwrap_err();
+    assert_eq!(ddl_payload(&e).code, "not_found", "{e:?}");
+    // PUBLIC ve adlı rol (gizli parolayla): `created` = `umid`.
+    for role in [None, Some(env.role.as_str())] {
+        let m = UserMappingDef { options: vec![opt("user", "u")], password: PasswordChange::Set, ..mapping("pgt_mg2", role) };
+        let created = f.created(&env, &ts, &create_req(ObjectDef::UserMapping(m)), Some(MARKER), "mapping create").await;
+        let oid = um_oid(&env, "pgt_mg2", role).await;
+        assert_eq!(created, Some(ObjectRef { kind: ObjectKind::UserMapping, oid }), "{role:?}");
+        let l = load_ok(&env, ObjectKind::UserMapping, oid).await;
+        assert_def_clean(&l, &ts, "yüklenen mapping");
+        assert!(um(&l).password_set);
+    }
+
+    // Foreign table varsayılanı (şema bağlamı) → create → `created`; rename + SET SCHEMA → aynı oid.
+    let public = env.schema_oid("public").await;
+    let d = f.dm.defaults(env.server, env.db_oid, ObjectKind::ForeignTable, ctx(Some(public), None), None).await.unwrap();
+    assert_eq!(d, ObjectDef::ForeignTable(ftable("public", "", "")));
+    let t = ForeignTableDef { columns: vec![col("id", "integer")], ..ftable("public", "pgt_mg_ft", "pgt_mg2") };
+    let created = f.created(&env, &ts, &create_req(ObjectDef::ForeignTable(t)), None, "ft create").await;
+    let t_oid = env.class_oid("public", "pgt_mg_ft").await;
+    assert_eq!(created, Some(ObjectRef { kind: ObjectKind::ForeignTable, oid: t_oid }));
+    env.sql("CREATE SCHEMA mg2").await;
+    let l = load_ok(&env, ObjectKind::ForeignTable, t_oid).await;
+    let new = ObjectDef::ForeignTable(ForeignTableDef { schema: "mg2".into(), name: "pgt_mg_ft2".into(), ..ftd(&l) });
+    let created = f.created(&env, &ts, &alter_req(ObjectKind::ForeignTable, t_oid, &l, new), None, "ft rename").await;
+    assert_eq!(created, Some(ObjectRef { kind: ObjectKind::ForeignTable, oid: t_oid }));
+
+    // FDW yeniden adlandırma → `created` aynı oid.
+    let l = load_ok(&env, ObjectKind::ForeignDataWrapper, w_oid).await;
+    let new = ObjectDef::ForeignDataWrapper(ForeignDataWrapperDef { name: "pgt_fdw_nv_mg".into(), ..fdw_of(&l) });
+    let created = f.created(&env, &ts, &alter_req(ObjectKind::ForeignDataWrapper, w_oid, &l, new), None, "fdw rename").await;
+    assert_eq!(created, Some(ObjectRef { kind: ObjectKind::ForeignDataWrapper, oid: w_oid }));
+
+    // Sunucu iletileri: event trigger ifade metnini (`current_query()`, gizli değer dahil) NOTICE olarak yankılar.
+    // Gizli değer planında iletiler sabit metne iner; gizli olmayan planda olduğu gibi kalır.
+    env.sql(
+        "CREATE FUNCTION public.pgt_echo() RETURNS event_trigger LANGUAGE plpgsql AS \
+         $$BEGIN RAISE NOTICE 'q: %', current_query(); END$$; \
+         CREATE EVENT TRIGGER pgt_echo ON ddl_command_end EXECUTE PROCEDURE public.pgt_echo()",
+    )
+    .await;
+    let l = load_ok(&env, ObjectKind::ForeignServer, s_oid).await;
+    let req = alter_req(ObjectKind::ForeignServer, s_oid, &l, ObjectDef::ForeignServer(ForeignServerDef { password: PasswordChange::Set, ..srv(&l) }));
+    let out = f.apply(&env, &ts, &req, Some(MARKER)).await;
+    let ApplyOutcome::Applied { messages, .. } = &out else { panic!("uygulanmalıydı: {out:?}") };
+    assert!(!messages.is_empty(), "event trigger iletisi toplanmalıydı");
+    for m in messages {
+        assert_eq!((m.message.as_str(), m.detail.as_deref(), m.hint.as_deref()), (error_codes::SECRET_MESSAGE_HIDDEN, None, None));
+    }
+    assert_clean(&serde_json::to_string(&out).unwrap(), &ts, "sonuç JSON (iletiler)");
+    let l = load_ok(&env, ObjectKind::ForeignServer, s_oid).await;
+    let req = alter_req(ObjectKind::ForeignServer, s_oid, &l, ObjectDef::ForeignServer(ForeignServerDef { comment: s("yorum"), ..srv(&l) }));
+    let out = f.apply(&env, &ts, &req, None).await;
+    let ApplyOutcome::Applied { messages, .. } = &out else { panic!("uygulanmalıydı: {out:?}") };
+    assert!(messages.iter().any(|m| m.message.starts_with("q: ")), "gizli olmayan planda ileti korunur");
+    env.sql("DROP EVENT TRIGGER pgt_echo").await;
+}
+
+docker_test!(manager_defaults_created_and_secret_end_to_end, manager_body, "mg");
+
+fn fdw_of(l: &ObjectDef) -> ForeignDataWrapperDef {
+    match l {
+        ObjectDef::ForeignDataWrapper(x) => x.clone(),
+        other => panic!("fdw bekleniyordu: {other:?}"),
+    }
+}
+
+// ================================================================================================================
+// Kapılar (Task 7): kilit, onay, üretim onayı, bayat tanım, salt okunur
+// ================================================================================================================
+
+async fn gates_body(ts: TestServer) {
+    let env = setup_in(&ts, PFX, "gt").await;
+    let f = fx(&env, &ts);
+    env.sql(&format!(
+        "CREATE EXTENSION postgres_fdw; CREATE FOREIGN DATA WRAPPER {NV};
+         CREATE SERVER pgt_s FOREIGN DATA WRAPPER {NV}; CREATE SERVER pgt_s2 FOREIGN DATA WRAPPER {NV};
+         CREATE USER MAPPING FOR PUBLIC SERVER pgt_s;
+         CREATE FOREIGN TABLE public.ft (a int) SERVER pgt_s; CREATE VIEW public.ft_v AS SELECT a FROM public.ft"
+    ))
+    .await;
+    let w_oid = fdw_oid(&env, NV).await;
+    let s_oid = server_oid(&env, "pgt_s").await;
+    let m_oid = um_oid(&env, "pgt_s", None).await;
+    let t_oid = env.class_oid("public", "ft").await;
+    let w = load_ok(&env, ObjectKind::ForeignDataWrapper, w_oid).await;
+    let sv = load_ok(&env, ObjectKind::ForeignServer, s_oid).await;
+    let m = load_ok(&env, ObjectKind::UserMapping, m_oid).await;
+    let t = load_ok(&env, ObjectKind::ForeignTable, t_oid).await;
+    let drop = |kind, oid, def: &ObjectDef, cascade| PlanRequest::Drop {
+        object: ObjectRef { kind, oid },
+        def: def.clone(),
+        cascade,
+        force: false,
+        concurrently: false,
+    };
+
+    // Kilitli sunucu: dört tür `locked` (önizleme serbest).
+    let locked = fx_with(&env, &ts, true, None);
+    for def in [
+        ObjectDef::ForeignDataWrapper(fdw("pgt_fdw_lk")),
+        ObjectDef::ForeignServer(server("pgt_s_lk", NV)),
+        ObjectDef::UserMapping(mapping("pgt_s2", None)),
+        ObjectDef::ForeignTable(ftable("public", "ft_lk", "pgt_s")),
+    ] {
+        let kind = def.kind();
+        let r = locked.try_apply(&env, &create_req(def), |o| (o.confirmed, o.confirmed_production) = (true, true)).await;
+        assert_eq!(code_of(&r).0, "locked", "{kind:?}");
+    }
+    let r = env.admin.query("SELECT 1 FROM pg_foreign_server WHERE srvname = 'pgt_s_lk'", &[]).await.unwrap();
+    assert!(r.is_empty());
+
+    // Destructive: handler değişimi ve CASCADE'siz drop → `confirmation_required` (nesne kalır).
+    let handler = alter_req(
+        ObjectKind::ForeignDataWrapper,
+        w_oid,
+        &w,
+        ObjectDef::ForeignDataWrapper(ForeignDataWrapperDef { handler: pref("public", "postgres_fdw_handler"), ..fdw_of(&w) }),
+    );
+    let um_drop = drop(ObjectKind::UserMapping, m_oid, &m, false);
+    for req in [&handler, &drop(ObjectKind::ForeignServer, s_oid, &sv, false), &um_drop, &drop(ObjectKind::ForeignTable, t_oid, &t, false)] {
+        let view = f.dm.preview(env.server, env.db_oid, req).await.unwrap();
+        assert_eq!(view.risk, Risk::Destructive, "{:?}", view.statements);
+        assert_eq!(code_of(&f.try_apply(&env, req, |_| {}).await).0, "confirmation_required");
+    }
+    assert!(load_ok(&env, ObjectKind::ForeignDataWrapper, w_oid).await == w, "handler değişmemeli");
+
+    // DataLoss (FDW/Server/Foreign Table CASCADE) üretimde: genel onay yetmez → `production_confirmation_required`.
+    let prod = fx_with(&env, &ts, false, Some("Üretim"));
+    let cascades = [
+        drop(ObjectKind::ForeignDataWrapper, w_oid, &w, true),
+        drop(ObjectKind::ForeignServer, s_oid, &sv, true),
+        drop(ObjectKind::ForeignTable, t_oid, &t, true),
+    ];
+    for req in &cascades {
+        assert_eq!(prod.dm.preview(env.server, env.db_oid, req).await.unwrap().risk, Risk::DataLoss);
+        assert_eq!(code_of(&prod.try_apply(&env, req, |_| {}).await).0, "confirmation_required");
+        assert_eq!(code_of(&prod.try_apply(&env, req, |o| o.confirmed = true).await).0, "production_confirmation_required");
+    }
+    assert!(try_load(&env, ObjectKind::ForeignTable, t_oid).await.is_ok(), "hiçbir şey silinmemeli");
+
+    // Bayat `old`: başka oturumda seçenek değişti → `plan_changed` (dört tür).
+    env.sql(&format!(
+        "ALTER FOREIGN DATA WRAPPER {NV} OPTIONS (ADD x '1'); ALTER SERVER pgt_s OPTIONS (ADD x '1');
+         ALTER USER MAPPING FOR PUBLIC SERVER pgt_s OPTIONS (ADD x '1'); ALTER FOREIGN TABLE public.ft OPTIONS (ADD x '1')"
+    ))
+    .await;
+    let stale = [
+        alter_req(ObjectKind::ForeignDataWrapper, w_oid, &w, ObjectDef::ForeignDataWrapper(ForeignDataWrapperDef { comment: s("c"), ..fdw_of(&w) })),
+        alter_req(ObjectKind::ForeignServer, s_oid, &sv, ObjectDef::ForeignServer(ForeignServerDef { comment: s("c"), ..srv(&sv) })),
+        alter_req(ObjectKind::UserMapping, m_oid, &m, ObjectDef::UserMapping(UserMappingDef { options: vec![opt("user", "u")], ..um(&m) })),
+        alter_req(ObjectKind::ForeignTable, t_oid, &t, ObjectDef::ForeignTable(ForeignTableDef { comment: s("c"), ..ftd(&t) })),
+    ];
+    for req in &stale {
+        assert_eq!(code_of(&f.try_apply(&env, req, |o| o.confirmed = true).await).0, "plan_changed", "{req:?}");
+    }
+
+    // Eklentiye ait FDW (postgres_fdw): alter/drop salt okunur reddi (kodsuz `invalid`, sabit gerekçe).
+    let pg_oid = fdw_oid(&env, "postgres_fdw").await;
+    let pg = load_ok(&env, ObjectKind::ForeignDataWrapper, pg_oid).await;
+    let reqs = [
+        alter_req(ObjectKind::ForeignDataWrapper, pg_oid, &pg, ObjectDef::ForeignDataWrapper(ForeignDataWrapperDef { comment: s("x"), ..fdw_of(&pg) })),
+        drop(ObjectKind::ForeignDataWrapper, pg_oid, &pg, true),
+    ];
+    for req in &reqs {
+        let r = f.try_apply(&env, req, |o| (o.confirmed, o.confirmed_production) = (true, true)).await;
+        assert_eq!(code_of(&r).0, "invalid");
+        let want = format!("{}eklentiye ait", pgt_ddl::manager::READ_ONLY_PREFIX);
+        assert!(matches!(&r, Err(Error::Invalid(m)) if *m == want), "{r:?}");
+    }
+    assert!(try_load(&env, ObjectKind::ForeignDataWrapper, pg_oid).await.is_ok());
+}
+
+docker_test!(fdw_family_gates, gates_body, "gt");
+
+// ================================================================================================================
+// Gizli anahtar sınaması SQL ↔ Rust (inceleme M1): sondaki boşluk/sekme/NBSP ve fazladan maskelenen ad
+// ================================================================================================================
+
+async fn secret_key_body(ts: TestServer) {
+    let env = setup_in(&ts, PFX, "sk").await;
+    // Doğrulayıcısız FDW her seçenek adını kabul eder; tırnaklı ad sondaki boşluğu korur.
+    for (i, (name, reason)) in [
+        ("password ", "gizli seçenek password "),
+        ("PassWord\t", "gizli seçenek PassWord\t"),
+        ("sslpassword\u{a0}", "gizli seçenek sslpassword\u{a0}"),
+        // Rust kuralında gizli değil ama SQL üst kümesi NULL'lar: yükleyici yine gizli sayar (değer sızmaz).
+        ("password!", "gizli seçenek password!"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let w = format!("pgt_fdw_sk{i}");
+        let q = quote_ident(name);
+        env.sql(&format!(
+            "CREATE FOREIGN DATA WRAPPER {w} OPTIONS ({q} '{MARKER}', keep 'k');
+             CREATE SERVER pgt_sk{i} FOREIGN DATA WRAPPER {w} OPTIONS ({q} '{MARKER}');
+             CREATE USER MAPPING FOR PUBLIC SERVER pgt_sk{i} OPTIONS ({q} '{MARKER}');
+             CREATE FOREIGN TABLE public.ft_sk{i} (a int OPTIONS ({q} '{MARKER}')) SERVER pgt_sk{i} OPTIONS ({q} '{MARKER}')"
+        ))
+        .await;
+        let defs = [
+            load_ok(&env, ObjectKind::ForeignDataWrapper, fdw_oid(&env, &w).await).await,
+            load_ok(&env, ObjectKind::ForeignServer, server_oid(&env, &format!("pgt_sk{i}")).await).await,
+            load_ok(&env, ObjectKind::UserMapping, um_oid(&env, &format!("pgt_sk{i}"), None).await).await,
+            load_ok(&env, ObjectKind::ForeignTable, env.class_oid("public", &format!("ft_sk{i}")).await).await,
+        ];
+        for l in &defs {
+            assert_def_clean(l, &ts, "gizli anahtar sınaması");
+            let (editable, unsupported) = match l {
+                ObjectDef::ForeignDataWrapper(x) => (x.editable, x.unsupported.clone()),
+                ObjectDef::ForeignServer(x) => (x.editable, x.unsupported.clone()),
+                ObjectDef::UserMapping(x) => (x.editable, x.unsupported.clone()),
+                ObjectDef::ForeignTable(x) => (x.editable, x.unsupported.clone()),
+                other => panic!("beklenmeyen tür: {other:?}"),
+            };
+            assert!(!editable, "{i}: salt okunur olmalı");
+            assert_eq!(unsupported, [reason], "{i}");
+        }
+        // Gizli olmayan seçenek değeriyle kalır.
+        assert_eq!(fdw_of(&defs[0]).options, [GenericOption { name: "keep".into(), value: "k".into(), original: s("keep") }]);
+    }
+}
+
+docker_test!(secret_key_test_matches_rust_rule, secret_key_body, "sk");

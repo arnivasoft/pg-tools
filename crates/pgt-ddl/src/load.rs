@@ -1882,8 +1882,9 @@ const SECRET_OPTION_PREFIX: &str = "gizli seçenek ";
 pub(crate) const OPTIONS_UNREADABLE_REASON: &str = "seçenekler okunamadı (yetki)";
 
 /// `option_names`/`option_values` paralel dizileri (katalog sırası) → genel seçenekler (`original = Some(ad)`).
-/// Gizli anahtarlı (`is_secret_key`) öğeler listeye girmez; değerleri SQL'de zaten NULL'dur. `password_field`
-/// (Server/User Mapping): `password` anahtarı yalnız varlığıyla bildirilir (dönüşün ikinci öğesi = `password_set`);
+/// Gizli anahtarlı (`is_secret_key` ya da SQL'in NULL'ladığı değer) öğeler listeye girmez; değerleri SQL'de zaten
+/// NULL'dur. `password_field` (Server/User Mapping): `password` anahtarı yalnız varlığıyla bildirilir (dönüşün ikinci
+/// öğesi = `password_set`);
 /// diğer gizli anahtarlar ve FDW/Foreign Table/kolon seçeneklerindeki tüm gizli anahtarlar `gizli seçenek <ad>`
 /// gerekçesiyle tanımı salt okunur yapar (bir kez).
 fn loaded_options(r: &Row, password_field: bool, unsupported: &mut Vec<String>) -> (Vec<GenericOption>, bool) {
@@ -1892,7 +1893,8 @@ fn loaded_options(r: &Row, password_field: bool, unsupported: &mut Vec<String>) 
         r.get::<_, Vec<Option<PgText>>>("option_values").into_iter().map(|v| v.map(PgText::into_lossy)).collect();
     let (mut options, mut password_set) = (vec![], false);
     for (name, value) in names.into_iter().zip(values) {
-        if pgt_catalog::mask::is_secret_key(&name) {
+        // NULL değer: SQL gizli sınamasının (Rust kuralının üst kümesi) maskelediği anahtar → gizli sayılır.
+        if value.is_none() || pgt_catalog::mask::is_secret_key(&name) {
             if password_field && name == "password" {
                 password_set = true;
             } else {

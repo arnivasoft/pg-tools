@@ -28,6 +28,10 @@ pub const SECRET_MISSING: &str = "Bu plan gizli bir değer (parola) ayarlıyor; 
 /// Rol dışı türde gizli değer içeren ifade başarısız oldu: sunucu iletisi seçenek/bağlantı parçalarını yankılayabilir,
 /// bu yüzden ileti her zaman bu sabittir (`detail`/`hint` silinir; Plan 39a Karar 7). Kodlu değildir (hata yükü).
 pub const SECRET_FAILURE_MESSAGE: &str = "Gizli değer içeren ifade uygulanamadı; ayrıntılar gizlendi.";
+/// Rol dışı gizli değer içeren planın uygulamasında toplanan sunucu iletisinin (NOTICE/WARNING …) yerine geçen metin:
+/// iletiler ifadeye bağlanamaz ve sunucu tarafı kod (ör. event trigger) ifade metnini yankılayabilir. Önem derecesi ve
+/// SQLSTATE korunur, `detail`/`hint` silinir. Kodlu değildir.
+pub const SECRET_MESSAGE_HIDDEN: &str = "Gizli değer içeren planda sunucu iletisi gizlendi.";
 /// Parola gönderildi ama planda gizlenmiş ifade yok; kodlu değildir (düz `invalid`).
 pub const PASSWORD_NOT_USED: &str = "Bu planda parola kullanılmıyor.";
 /// Bakım veritabanının kendisi hedeflendi; kodlu değildir (düz `invalid`).

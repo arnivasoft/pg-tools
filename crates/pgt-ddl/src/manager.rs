@@ -2,7 +2,7 @@
 //!
 //! Kapı sırası (`apply`; yalnızca (4) havuzdaki katalog bağlantısında tek gidiş-dönüş yapar, hiçbiri uygulama
 //! bağlantısı açmaz): (1) kayıtsız sunucu, (2) `read_only_lock`, (2b) salt okunur nesne (`editable = false`
-//! Function/Procedure/Trigger/Type/Domain'de alter/drop → kodsuz `invalid`, genel gerekçeyle), (2a) hedef çözümü (`target_for`: Database/Role →
+//! Function/Procedure/Trigger/Type/Domain/Policy/Tablespace/Partition/FDW/Foreign Server/User Mapping/Foreign Table'da alter/drop → kodsuz `invalid`, genel gerekçeyle), (2a) hedef çözümü (`target_for`: Database/Role →
 //! bakım veritabanı; veritabanı kapsamlı türde `database_oid` yok → `Invalid`), (3) plan üretimi (geçersiz tanım /
 //! boş plan), (4) nesne denetimi (yalnızca alter/drop: istemcinin `old`/`def`'i, `object`'in sunucudaki güncel
 //! tanımına eşit olmalı; fark → `plan_changed`; yükleme hataları — yok/sistem nesnesi/identity dizisi — olduğu gibi
@@ -44,7 +44,8 @@ use crate::build::{self, BuildCtx, role};
 use crate::error_codes::{
     CONFIRMATION_REQUIRED, INVALID_DEF, LOCKED_MESSAGE, MAINTENANCE_DATABASE, MAINTENANCE_TEMPLATE, NO_CHANGES,
     PASSWORD_NOT_USED,
-    PLAN_CHANGED, PRODUCTION_CONFIRMATION_REQUIRED, ROLE_PASSWORD_MISSING, SECRET_FAILURE_MESSAGE, SECRET_MISSING,
+    PLAN_CHANGED, PRODUCTION_CONFIRMATION_REQUIRED, ROLE_PASSWORD_MISSING, SECRET_FAILURE_MESSAGE, SECRET_MESSAGE_HIDDEN,
+    SECRET_MISSING,
 };
 use crate::load::{self, ObjectRef};
 use crate::lookup::{self, LookupItem, LookupRequest};
@@ -261,11 +262,23 @@ const FIND_TRIGGER_SQL: &str = "SELECT t.oid FROM pg_trigger t JOIN pg_class c O
 /// Type/Domain: şema + ad + `typtype` (`$3`: e/c/r/d).
 const FIND_TYPE_SQL: &str = "SELECT t.oid FROM pg_type t JOIN pg_namespace n ON n.oid = t.typnamespace \
      WHERE n.nspname = $1 AND t.typname = $2 AND t.typtype::text = $3";
+/// Plan 39a Karar 17: FDW ve server adla (veritabanı kapsamlı).
+const FIND_FDW_SQL: &str = "SELECT oid FROM pg_foreign_data_wrapper WHERE fdwname = $1";
+const FIND_FOREIGN_SERVER_SQL: &str = "SELECT oid FROM pg_foreign_server WHERE srvname = $1";
+/// User mapping: server adı + rol (`$2` NULL → PUBLIC, `umuser = 0`). `pg_user_mapping` herkese açık değildir;
+/// kimlik (`umid`) `pg_user_mappings` görünümünden okunur (yükleyicinin `ObjectRef.oid`'i).
+const FIND_USER_MAPPING_SQL: &str = "SELECT u.umid FROM pg_user_mappings u JOIN pg_foreign_server s ON s.oid = u.srvid \
+     WHERE s.srvname = $1 AND u.umuser = CASE WHEN $2::text IS NULL THEN 0::oid \
+     ELSE (SELECT r.oid FROM pg_roles r WHERE r.rolname = $2::text) END";
+const FIND_FOREIGN_TABLE_SQL: &str = "SELECT c.oid FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace \
+     WHERE n.nspname = $1 AND c.relname = $2 AND c.relkind = 'f'";
 
 /// `find_created` sorgu parametresi.
 #[derive(Clone)]
 enum FindParam {
     Text(String),
+    /// NULL olabilen metin (User Mapping rolü: `None` = PUBLIC).
+    OptText(Option<String>),
     List(Vec<String>),
 }
 
@@ -273,6 +286,7 @@ impl FindParam {
     fn as_sql(&self) -> &(dyn tokio_postgres::types::ToSql + Sync) {
         match self {
             FindParam::Text(s) => s,
+            FindParam::OptText(s) => s,
             FindParam::List(v) => v,
         }
     }
@@ -395,6 +409,19 @@ pub const PARTITION_DETACH_CONCURRENTLY_HINT: &str =
 pub const TABLESPACE_IN_USE_HINT: &str = "Bu konum zaten bir tablespace tarafından kullanılıyor; boş ve kullanılmayan bir dizin seçin.";
 /// Plan 24: transaction bloğu içinde çalıştırılamaz (25001). Bakım ifadeleri transaction dışıdır; beklenmez, savunma.
 pub const MAINTENANCE_TX_HINT: &str = "Bu bakım işlemi transaction bloğu içinde çalıştırılamaz; yeniden deneyin.";
+/// Plan 39a Karar 15: FDW oluşturma/değiştirme süper kullanıcı ister (42501).
+pub const FDW_SUPERUSER_HINT: &str = "Foreign data wrapper oluşturmak ve değiştirmek süper kullanıcı yetkisi ister.";
+/// Plan 39a Karar 15: `CREATE SERVER` FDW üzerinde USAGE ister (42501).
+pub const SERVER_USAGE_HINT: &str =
+    "Server oluşturmak için FDW üzerinde USAGE yetkisi gerekir (GRANT USAGE ON FOREIGN DATA WRAPPER …).";
+/// Plan 39a Karar 15: user mapping yetkisizliği (42501).
+pub const USER_MAPPING_PRIVILEGE_HINT: &str =
+    "Kullanıcı eşlemesi için server'ın sahibi olmanız ya da kendi rolünüz için server üzerinde USAGE yetkiniz olmalı.";
+/// Plan 39a Karar 15: FDW/server silmede bağlı nesneler (2BP01).
+pub const FDW_DEPENDENTS_HINT: &str = "Bu nesneye bağlı server, user mapping ya da foreign table var; önce onları silin ya da \
+     CASCADE kullanın (bağlı nesneler de silinir).";
+/// Plan 39a Karar 15: FDW doğrulayıcısının tanımadığı seçenek (HV00D; Task 6'da Docker'da sabitlendi).
+pub const FDW_OPTION_HINT: &str = "Seçenek bu FDW'nin doğrulayıcısı tarafından tanınmıyor.";
 
 /// Çağıran gelecek düşerse sunucudaki ifadeyi iptal eder (`armed` yalnızca çalıştırıcı bitince kapanır).
 pub(crate) struct CancelOnDrop {
@@ -444,6 +471,12 @@ fn identity_changed(old: &ObjectDef, new: &ObjectDef) -> bool {
         (ObjectDef::Tablespace(a), ObjectDef::Tablespace(b)) => a.name != b.name,
         // Bölüm tablosunun oid'i sınır değişiminde de (DETACH + ATTACH) korunur; kimlik değişmez, `created = None`.
         (ObjectDef::Partition(_), ObjectDef::Partition(_)) => false,
+        // Plan 39a Karar 17: yeniden adlandırma oid'i korur (yeni adla arama aynı oid'i bulur). User mapping'in kimliği
+        // (server + rol) alter'da değişemez (alan hatası): aranmaz.
+        (ObjectDef::ForeignDataWrapper(a), ObjectDef::ForeignDataWrapper(b)) => a.name != b.name,
+        (ObjectDef::ForeignServer(a), ObjectDef::ForeignServer(b)) => a.name != b.name,
+        (ObjectDef::UserMapping(_), ObjectDef::UserMapping(_)) => false,
+        (ObjectDef::ForeignTable(a), ObjectDef::ForeignTable(b)) => (&a.schema, &a.name) != (&b.schema, &b.name),
         _ => false,
     }
 }
@@ -498,6 +531,11 @@ fn read_only_refusal(req: &PlanRequest) -> Option<String> {
         ObjectDef::Policy(d) => (d.editable, &d.unsupported),
         ObjectDef::Tablespace(d) => (d.editable, &d.unsupported),
         ObjectDef::Partition(d) => (d.editable, &d.unsupported),
+        // Plan 39a (R5): eklentiye ait, okunamayan seçenekli, gizli anahtarlı, kalıtımlı/bölüm/üretilmiş kolonlu nesne.
+        ObjectDef::ForeignDataWrapper(d) => (d.editable, &d.unsupported),
+        ObjectDef::ForeignServer(d) => (d.editable, &d.unsupported),
+        ObjectDef::UserMapping(d) => (d.editable, &d.unsupported),
+        ObjectDef::ForeignTable(d) => (d.editable, &d.unsupported),
         _ => return None,
     };
     refuse(editable, unsupported.first())
@@ -509,7 +547,7 @@ fn read_only_reason(entry: Option<&str>) -> &'static str {
     const GENERIC: &str = "desteklenmeyen özellik";
     let Some(e) = entry else { return GENERIC };
     // (önek, gerekçe): ilk eşleşen kazanır; sabit girdiler kendi metniyle.
-    const PREFIXES: [(&str, &str); 46] = [
+    const PREFIXES: [(&str, &str); 51] = [
         ("LANGUAGE ", "desteklenmeyen dil (C/internal)"),
         ("BEGIN ATOMIC", "BEGIN ATOMIC (SQL standart gövde)"),
         ("AGGREGATE", "aggregate fonksiyonu"),
@@ -559,6 +597,12 @@ fn read_only_reason(entry: Option<&str>) -> &'static str {
         // Plan 36 bölüm yükleyicisi: bilinmeyen `partstrat`, ayrıştırılamayan sınır.
         ("bölümleme stratejisi ", "desteklenmeyen bölümleme stratejisi"),
         ("sınır ifadesi", "sınır ifadesi ayrıştırılamadı"),
+        // Plan 39a FDW ailesi yükleyicileri (Karar 12): girdiler anahtar/kolon adı taşır; gerekçe yalnız sabit metin.
+        ("seçenekler okunamadı", "seçenekler okunamadı (yetki)"),
+        ("gizli seçenek ", "desteklenmeyen gizli seçenek"),
+        ("INHERITS", "kalıtım"),
+        ("PARTITION OF", "bölüm (PARTITION OF)"),
+        ("üretilmiş kolon ", "üretilmiş kolon"),
         // Yükleyicinin `'<kod>' türü …` biçimleri (ilişki/tip/kısıt türü).
         ("'", ""),
     ];
@@ -822,6 +866,24 @@ fn hint_for(kind: ObjectKind, op: &str, ctx: HintCtx, sql: &str, code: &str) -> 
         ("55000", ObjectKind::Partition) if sql.contains(" DETACH PARTITION ") && sql.ends_with(" CONCURRENTLY") => {
             PARTITION_DETACH_CONCURRENTLY_HINT
         }
+        // Plan 39a Karar 15 (SQLSTATE'ler Task 6'da Docker'da sabitlendi): tür + başarısız ifade birlikte eşleşmeli.
+        // 42710 (yinelenen FDW/server/mapping) özel ipucu almaz: PG iletisi yeter.
+        ("42501", ObjectKind::ForeignDataWrapper)
+            if !acl_op && (sql.starts_with("CREATE FOREIGN DATA WRAPPER ") || sql.starts_with("ALTER FOREIGN DATA WRAPPER ")) =>
+        {
+            FDW_SUPERUSER_HINT
+        }
+        ("42501", ObjectKind::ForeignServer) if !acl_op && sql.starts_with("CREATE SERVER ") => SERVER_USAGE_HINT,
+        ("42501", ObjectKind::UserMapping)
+            if ["CREATE USER MAPPING ", "ALTER USER MAPPING ", "DROP USER MAPPING "].iter().any(|p| sql.starts_with(p)) =>
+        {
+            USER_MAPPING_PRIVILEGE_HINT
+        }
+        ("2BP01", ObjectKind::ForeignDataWrapper) if sql.starts_with("DROP FOREIGN DATA WRAPPER ") => FDW_DEPENDENTS_HINT,
+        ("2BP01", ObjectKind::ForeignServer) if sql.starts_with("DROP SERVER ") => FDW_DEPENDENTS_HINT,
+        ("HV00D", ObjectKind::ForeignDataWrapper | ObjectKind::ForeignServer | ObjectKind::UserMapping | ObjectKind::ForeignTable) => {
+            FDW_OPTION_HINT
+        }
         // Plan 20 Karar 15: yetki istekleri işleme (`op`) göre; genel 42501 kolundan önce.
         ("42501", _) if op == "privileges" => ACL_PRIVILEGE_HINT,
         ("42501", _) if op == "default_privileges" => DEFAULT_ACL_PRIVILEGE_HINT,
@@ -902,6 +964,35 @@ pub(crate) fn failure_payload_with(
     p
 }
 
+/// Sonucu belirsiz başarısızlığın yükü (`apply::unknown_outcome_payload`: sabit "sonuç belirsiz" ipucu). Savunma
+/// (Task 3 incelemesi): rol dışı gizli ifadede `failure_payload_with` ile aynı kural — ileti sabit, `detail` silinir.
+fn unknown_payload_for(kind: ObjectKind, failed: Option<&Statement>, e: &Error) -> ErrorPayload {
+    let mut p = apply::unknown_outcome_payload(e);
+    if failed.is_some_and(|s| s.redacted) && kind != ObjectKind::Role {
+        p.message = SECRET_FAILURE_MESSAGE.into();
+        p.detail = None;
+    }
+    p
+}
+
+/// Rol dışı gizli değer planı: rol dışı türde gizlenmiş (düz metin değer taşıyan) ifade var.
+fn secret_plan(kind: ObjectKind, statements: &[Statement]) -> bool {
+    kind != ObjectKind::Role && statements.iter().any(|s| s.redacted)
+}
+
+/// Gizli değer planında toplanan sunucu iletileri: önem derecesi ve SQLSTATE korunur, metin sabit `SECRET_MESSAGE_HIDDEN`
+/// olur, `detail`/`hint` silinir. İletiler ifadeye bağlanamaz (tek akış) ve sunucu tarafı kod (event trigger, FDW
+/// doğrulayıcısı) ifade metnini — dolayısıyla değeri — yankılayabilir. Sınır aşımı iletisi (kodsuz, yalnız sayı) kalır.
+fn scrub_secret_messages(messages: Vec<ServerMessage>) -> Vec<ServerMessage> {
+    messages
+        .into_iter()
+        .map(|m| match m.code {
+            None => m,
+            code => ServerMessage { severity: m.severity, code, message: SECRET_MESSAGE_HIDDEN.into(), detail: None, hint: None },
+        })
+        .collect()
+}
+
 /// Üyelik kümesi (rol, admin) farklı mı: PG 16+ salt okunur `inheritOption`/`setOption` karşılaştırılmaz.
 /// Yüklemede salt okunur (`unsupported`: başka grantor / birden çok grantor) listelenen üyelikler de VARDIR: süper
 /// kullanıcı olmayan bağlantının başarılı GRANT'ı kendi adıyla grantor olur ve oraya düşer (yanlış uyarı olmasın).
@@ -965,6 +1056,9 @@ fn default_acl_grants_differ(intended: &[Vec<AclGrant>], loaded: &DefaultAclDef)
 }
 
 const SCHEMA_NAME_SQL: &str = "SELECT nspname::text AS name FROM pg_namespace WHERE oid = $1";
+/// Plan 39a Karar 18: Server/User Mapping oluşturmanın üst nesnesi (FDW / server adı).
+const FDW_NAME_SQL: &str = "SELECT fdwname::text AS name FROM pg_foreign_data_wrapper WHERE oid = $1";
+const SERVER_NAME_SQL: &str = "SELECT srvname::text AS name FROM pg_foreign_server WHERE oid = $1";
 const TABLE_NAME_SQL: &str = "SELECT n.nspname::text AS schema, c.relname::text AS name \
      FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE c.oid = $1 AND c.relkind IN ('r', 'm', 'p')";
 
@@ -1211,6 +1305,9 @@ impl DdlManager {
         apply::drain_closed(&mut notices, &mut messages).await;
         drop(notices);
         let messages = messages.finish();
+        // Rol dışı gizli değer planında iletiler ifadeye bağlanamaz (tek akış); değeri yankılayabilecekleri için
+        // (ör. `current_query()` yazdıran event trigger) metinleri sabitlenir.
+        let messages = if secret_plan(kind, statements) { scrub_secret_messages(messages) } else { messages };
         // Arada (ör. Gezgin yenilemesi) açılmış bağlantı ve eski ad önbelleği de bırakılır.
         for &oid in &release {
             self.mgr.release_database(server, oid).await;
@@ -1253,7 +1350,7 @@ impl DdlManager {
                 let failed = statements.get(failed_index as usize);
                 let position = if failed.is_some_and(|s| s.redacted) { None } else { position };
                 let error = if outcome_unknown {
-                    apply::unknown_outcome_payload(&error)
+                    unknown_payload_for(kind, failed, &error)
                 } else {
                     failure_payload_with(kind, op, hint, failed, committed, &error)
                 };
@@ -1440,10 +1537,15 @@ impl DdlManager {
             ObjectDef::Partition(d) => (ObjectKind::Partition, FIND_PARTITION_SQL.into(), text(&[&d.schema, &d.name])),
             ObjectDef::Policy(d) => (ObjectKind::Policy, FIND_POLICY_SQL.into(), text(&[&d.schema, &d.table, &d.name])),
             ObjectDef::Tablespace(d) => (ObjectKind::Tablespace, FIND_TABLESPACE_SQL.into(), text(&[&d.name])),
-            // Geçici: oid araması Task 7'de (Plan 39a); en iyi çaba → `None`.
-            ObjectDef::ForeignDataWrapper(_) | ObjectDef::ForeignServer(_) | ObjectDef::UserMapping(_) | ObjectDef::ForeignTable(_) => {
-                return None;
+            // Plan 39a Karar 17.
+            ObjectDef::ForeignDataWrapper(d) => (ObjectKind::ForeignDataWrapper, FIND_FDW_SQL.into(), text(&[&d.name])),
+            ObjectDef::ForeignServer(d) => (ObjectKind::ForeignServer, FIND_FOREIGN_SERVER_SQL.into(), text(&[&d.name])),
+            ObjectDef::UserMapping(d) => {
+                let mut p = text(&[&d.server]);
+                p.push(FindParam::OptText(d.role.clone()));
+                (ObjectKind::UserMapping, FIND_USER_MAPPING_SQL.into(), p)
             }
+            ObjectDef::ForeignTable(d) => (ObjectKind::ForeignTable, FIND_FOREIGN_TABLE_SQL.into(), text(&[&d.schema, &d.name])),
         };
         let row = self
             .mgr
@@ -1750,9 +1852,70 @@ impl DdlManager {
                     }),
                 }
             }
-            // Geçici: varsayılanlar Task 7'de (Plan 39a).
-            ObjectKind::ForeignDataWrapper | ObjectKind::ForeignServer | ObjectKind::UserMapping | ObjectKind::ForeignTable => {
-                return invalid("henüz desteklenmiyor");
+            // Plan 39a Karar 18 (`parentOid` yalnız Server/User Mapping'de; yukarıda denetlendi).
+            ObjectKind::ForeignDataWrapper if ctx != CreateContext::default() => {
+                return invalid("Foreign data wrapper veritabanı düzeyinde oluşturulur (şema/tablo bağlamı olmadan).");
+            }
+            ObjectKind::ForeignDataWrapper => ObjectDef::ForeignDataWrapper(ForeignDataWrapperDef {
+                name: String::new(),
+                owner: None,
+                handler: None,
+                validator: None,
+                options: vec![],
+                comment: None,
+                editable: true,
+                unsupported: vec![],
+            }),
+            ObjectKind::ForeignServer => {
+                let (Some(fdw_oid), None, None) = (ctx.parent_oid, ctx.schema_oid, ctx.table_oid) else {
+                    return invalid("Server yalnızca bir FDW altında oluşturulabilir.");
+                };
+                let fdw = self.name_by_oid(server, database_oid, FDW_NAME_SQL, fdw_oid, "foreign data wrapper").await?;
+                ObjectDef::ForeignServer(ForeignServerDef {
+                    name: String::new(),
+                    fdw,
+                    server_type: None,
+                    version: None,
+                    owner: None,
+                    options: vec![],
+                    password: PasswordChange::Keep,
+                    password_set: false,
+                    comment: None,
+                    editable: true,
+                    unsupported: vec![],
+                })
+            }
+            ObjectKind::UserMapping => {
+                let (Some(server_oid), None, None) = (ctx.parent_oid, ctx.schema_oid, ctx.table_oid) else {
+                    return invalid("User mapping yalnızca bir server altında oluşturulabilir.");
+                };
+                let srv = self.name_by_oid(server, database_oid, SERVER_NAME_SQL, server_oid, "foreign server").await?;
+                ObjectDef::UserMapping(UserMappingDef {
+                    server: srv,
+                    role: None,
+                    options: vec![],
+                    password: PasswordChange::Keep,
+                    password_set: false,
+                    editable: true,
+                    unsupported: vec![],
+                })
+            }
+            ObjectKind::ForeignTable => {
+                let (Some(schema_oid), None) = (ctx.schema_oid, ctx.table_oid) else {
+                    return invalid("Foreign table yalnızca bir şema altında oluşturulabilir.");
+                };
+                let schema = self.schema_name(server, database_oid, schema_oid).await?;
+                ObjectDef::ForeignTable(ForeignTableDef {
+                    schema,
+                    name: String::new(),
+                    owner: None,
+                    server: String::new(),
+                    columns: vec![],
+                    options: vec![],
+                    comment: None,
+                    editable: true,
+                    unsupported: vec![],
+                })
             }
             ObjectKind::Partition => {
                 let Some(table_oid) = ctx.table_oid else {
@@ -1850,6 +2013,15 @@ impl DdlManager {
             .run(server, Target::Database(database_oid), move |c| async move { c.client.query_opt(SCHEMA_NAME_SQL, &[&oid]).await })
             .await?;
         row.map(|r| r.get("name")).ok_or_else(|| Error::NotFound("şema".into()))
+    }
+
+    /// Tek `name` sütunlu ad sorgusu (`$1` = oid); satır yok → `NotFound(what)`.
+    async fn name_by_oid(&self, server: Uuid, database_oid: u32, sql: &'static str, oid: u32, what: &str) -> Result<String> {
+        let row = self
+            .mgr
+            .run(server, Target::Database(database_oid), move |c| async move { c.client.query_opt(sql, &[&oid]).await })
+            .await?;
+        row.map(|r| lossy(&r, "name")).ok_or_else(|| Error::NotFound(what.into()))
     }
 
     async fn table_name(&self, server: Uuid, database_oid: u32, oid: u32) -> Result<(String, String)> {
@@ -2404,6 +2576,10 @@ mod tests {
             ObjectKind::Policy,
             ObjectKind::Partition,
             ObjectKind::Tablespace,
+            ObjectKind::ForeignDataWrapper,
+            ObjectKind::ForeignServer,
+            ObjectKind::UserMapping,
+            ObjectKind::ForeignTable,
         ];
         for k in kinds {
             for db in [None, Some(5)] {
@@ -2441,6 +2617,10 @@ mod tests {
             ObjectKind::Domain,
             ObjectKind::Policy,
             ObjectKind::Partition,
+            ObjectKind::ForeignDataWrapper,
+            ObjectKind::ForeignServer,
+            ObjectKind::UserMapping,
+            ObjectKind::ForeignTable,
         ] {
             assert_eq!(target_for(k, Some(5)).unwrap(), Target::Database(5), "{k:?}");
             assert!(matches!(target_for(k, None), Err(Error::Invalid(m)) if m == NEEDS_DATABASE), "{k:?}");
@@ -3258,6 +3438,335 @@ mod tests {
             }
         }
         assert_eq!(read_only_reason(Some("zz_gizli bilinmeyen")), generic);
+    }
+
+    // ---- Plan 39a Task 7: FDW ailesi yönetici entegrasyonu ----
+
+    fn fdw_def(name: &str) -> ForeignDataWrapperDef {
+        ForeignDataWrapperDef {
+            name: name.into(),
+            owner: None,
+            handler: None,
+            validator: None,
+            options: vec![],
+            comment: None,
+            editable: true,
+            unsupported: vec![],
+        }
+    }
+
+    fn srv_def(name: &str) -> ForeignServerDef {
+        ForeignServerDef {
+            name: name.into(),
+            fdw: "w".into(),
+            server_type: None,
+            version: None,
+            owner: None,
+            options: vec![],
+            password: PasswordChange::Keep,
+            password_set: false,
+            comment: None,
+            editable: true,
+            unsupported: vec![],
+        }
+    }
+
+    fn um_def(server: &str, role: Option<&str>) -> UserMappingDef {
+        UserMappingDef {
+            server: server.into(),
+            role: role.map(str::to_string),
+            options: vec![],
+            password: PasswordChange::Keep,
+            password_set: false,
+            editable: true,
+            unsupported: vec![],
+        }
+    }
+
+    fn ft_def(schema: &str, name: &str) -> ForeignTableDef {
+        ForeignTableDef {
+            schema: schema.into(),
+            name: name.into(),
+            owner: None,
+            server: "s".into(),
+            columns: vec![],
+            options: vec![],
+            comment: None,
+            editable: true,
+            unsupported: vec![],
+        }
+    }
+
+    #[test]
+    fn fdw_family_read_only_gate_uses_fixed_reasons() {
+        // (yükleyici girdisi, beklenen sabit gerekçe): ad/anahtar gerekçeye girmez.
+        let cases = [
+            ("gizli seçenek sslpassword", "desteklenmeyen gizli seçenek"),
+            ("gizli seçenek password ", "desteklenmeyen gizli seçenek"),
+            (crate::load::OPTIONS_UNREADABLE_REASON, "seçenekler okunamadı (yetki)"),
+            ("INHERITS (kalıtım)", "kalıtım"),
+            ("PARTITION OF (bölüm)", "bölüm (PARTITION OF)"),
+            ("üretilmiş kolon zz_gizli_kolon", "üretilmiş kolon"),
+            ("EXTENSION zz_gizli_eklenti (eklentiye ait)", "eklentiye ait"),
+            ("CHECK zz_gizli_kisit", "desteklenmeyen CHECK kısıtı"),
+        ];
+        for (entry, want) in cases {
+            assert_eq!(read_only_reason(Some(entry)), want, "{entry}");
+        }
+        let ro = |u: &str| (false, vec![u.to_string()]);
+        let mut w = fdw_def("zz_gizli_fdw");
+        (w.editable, w.unsupported) = ro("EXTENSION zz_gizli_eklenti (eklentiye ait)");
+        let mut s = srv_def("zz_gizli_srv");
+        (s.editable, s.unsupported) = ro("gizli seçenek sslpassword");
+        let mut m = um_def("zz_gizli_srv", Some("zz_gizli_rol"));
+        (m.editable, m.unsupported) = ro(crate::load::OPTIONS_UNREADABLE_REASON);
+        let mut t = ft_def("public", "zz_gizli_ft");
+        (t.editable, t.unsupported) = ro("üretilmiş kolon zz_gizli_kolon");
+        let defs = [ObjectDef::ForeignDataWrapper(w), ObjectDef::ForeignServer(s), ObjectDef::UserMapping(m), ObjectDef::ForeignTable(t)];
+        for def in defs {
+            let object = ObjectRef { kind: def.kind(), oid: 1 };
+            let alter = PlanRequest::Alter { object, old: def.clone(), new: def.clone() };
+            let drop = PlanRequest::Drop { object, def: def.clone(), cascade: true, force: false, concurrently: false };
+            for req in [&alter, &drop] {
+                let msg = read_only_refusal(req).unwrap_or_else(|| panic!("salt okunur reddedilmeli: {:?}", def.kind()));
+                assert!(msg.starts_with(READ_ONLY_PREFIX), "{msg}");
+                assert!(!msg.contains("zz_gizli") && !msg.contains("sslpassword"), "ad/anahtar yok: {msg}");
+                assert_eq!(crate::ddl_payload(&Error::Invalid(msg)).code, "invalid");
+            }
+            // Create geçer.
+            assert_eq!(read_only_refusal(&PlanRequest::Create { def: def.clone(), concurrently: false }), None);
+        }
+        // Düzenlenebilir nesne geçer.
+        let ok = ObjectDef::ForeignServer(srv_def("s"));
+        let drop = PlanRequest::Drop { object: ObjectRef { kind: ok.kind(), oid: 1 }, def: ok, cascade: false, force: false, concurrently: false };
+        assert_eq!(read_only_refusal(&drop), None);
+    }
+
+    #[test]
+    fn fdw_family_identity_changed() {
+        let w = |n: &str| ObjectDef::ForeignDataWrapper(fdw_def(n));
+        let s = |n: &str| ObjectDef::ForeignServer(srv_def(n));
+        let m = |r: Option<&str>| ObjectDef::UserMapping(um_def("s", r));
+        let t = |sc: &str, n: &str| ObjectDef::ForeignTable(ft_def(sc, n));
+        let cases = [
+            (w("a"), w("a"), false),
+            (w("a"), w("b"), true),
+            (s("a"), s("a"), false),
+            (s("a"), s("b"), true),
+            // Yorum/seçenek farkı kimliği değiştirmez.
+            (s("a"), ObjectDef::ForeignServer(ForeignServerDef { comment: Some("x".into()), ..srv_def("a") }), false),
+            // User mapping: kimlik alter'da değişmez (değişim alan hatası), hiçbir zaman aranmaz.
+            (m(None), m(Some("r")), false),
+            (m(Some("r")), m(Some("r")), false),
+            (t("public", "a"), t("public", "a"), false),
+            (t("public", "a"), t("public", "b"), true),
+            (t("public", "a"), t("s2", "a"), true),
+        ];
+        for (a, b, want) in cases {
+            assert_eq!(identity_changed(&a, &b), want, "{a:?} → {b:?}");
+        }
+    }
+
+    #[test]
+    fn fdw_family_hints() {
+        let none = HintCtx::default();
+        let h = |k, op: &str, sql: &str, code: &str| hint_for(k, op, none, sql, code);
+        let (w, s, m, t) = (ObjectKind::ForeignDataWrapper, ObjectKind::ForeignServer, ObjectKind::UserMapping, ObjectKind::ForeignTable);
+        type Case<'a> = (ObjectKind, &'a str, &'a str, &'a str, Option<&'a str>);
+        let cases: [Case; 20] = [
+            (w, "create", "CREATE FOREIGN DATA WRAPPER w", "42501", Some(FDW_SUPERUSER_HINT)),
+            (w, "alter", "ALTER FOREIGN DATA WRAPPER w OPTIONS (ADD a '1')", "42501", Some(FDW_SUPERUSER_HINT)),
+            // COMMENT/OWNER gibi diğer FDW ifadeleri genel yetki ipucunu alır.
+            (w, "alter", "COMMENT ON FOREIGN DATA WRAPPER w IS 'x'", "42501", Some(PRIVILEGE_HINT)),
+            (s, "create", "CREATE SERVER s FOREIGN DATA WRAPPER w", "42501", Some(SERVER_USAGE_HINT)),
+            (s, "alter", "ALTER SERVER s OWNER TO r", "42501", Some(PRIVILEGE_HINT)),
+            (m, "create", "CREATE USER MAPPING FOR PUBLIC SERVER s", "42501", Some(USER_MAPPING_PRIVILEGE_HINT)),
+            (m, "alter", "ALTER USER MAPPING FOR r SERVER s OPTIONS (ADD user 'u')", "42501", Some(USER_MAPPING_PRIVILEGE_HINT)),
+            (m, "drop", "DROP USER MAPPING FOR r SERVER s", "42501", Some(USER_MAPPING_PRIVILEGE_HINT)),
+            (w, "drop", "DROP FOREIGN DATA WRAPPER w", "2BP01", Some(FDW_DEPENDENTS_HINT)),
+            (s, "drop", "DROP SERVER s", "2BP01", Some(FDW_DEPENDENTS_HINT)),
+            // Aynı kod başka türün ifadesinde ipucu almaz.
+            (t, "drop", "DROP FOREIGN TABLE public.t", "2BP01", None),
+            (s, "drop", "DROP FOREIGN DATA WRAPPER w", "2BP01", None),
+            (w, "create", "CREATE FOREIGN DATA WRAPPER w OPTIONS (x '1')", "HV00D", Some(FDW_OPTION_HINT)),
+            (s, "create", "CREATE SERVER s FOREIGN DATA WRAPPER w OPTIONS (x '1')", "HV00D", Some(FDW_OPTION_HINT)),
+            (m, "alter", "ALTER USER MAPPING FOR PUBLIC SERVER s OPTIONS (ADD x '1')", "HV00D", Some(FDW_OPTION_HINT)),
+            (t, "create", "CREATE FOREIGN TABLE public.t () SERVER s OPTIONS (x '1')", "HV00D", Some(FDW_OPTION_HINT)),
+            (ObjectKind::Table, "create", "CREATE TABLE t ()", "HV00D", None),
+            // Yinelenen nesne: özel ipucu yok.
+            (w, "create", "CREATE FOREIGN DATA WRAPPER w", "42710", None),
+            (s, "create", "CREATE SERVER s FOREIGN DATA WRAPPER w", "42710", None),
+            (m, "create", "CREATE USER MAPPING FOR PUBLIC SERVER s", "42710", None),
+        ];
+        for (kind, op, sql, code, want) in cases {
+            assert_eq!(h(kind, op, sql, code), want, "{kind:?} {code} {sql}");
+            // PG ipucu varken kural ipucu eklenmez (PG'ninki korunur).
+            let st = stmt(sql, false);
+            let p = failure_payload_for(kind, op, Some(&st), 0, &q(code, Some("pg")));
+            assert_eq!(p.hint.as_deref(), Some("pg"), "{kind:?} {code} {sql}");
+        }
+        // Gizli ifade hatası: PG ipucu (değeri yankılayabilir) silinir, kural ipucu yine eklenir; ileti sabit.
+        let secret = secret_stmt("ALTER SERVER s OPTIONS (ADD password ********)");
+        let e = Error::Query {
+            sqlstate: Some("HV00D".into()),
+            message: format!("invalid option {MARKER}"),
+            detail: None,
+            hint: Some(format!("Valid options: {MARKER}")),
+        };
+        let p = failure_payload_for(s, "create", Some(&secret), 0, &e);
+        assert_eq!((p.message.as_str(), p.detail.as_deref(), p.hint.as_deref()), (SECRET_FAILURE_MESSAGE, None, Some(FDW_OPTION_HINT)));
+        // Metinler ad/değer taşımaz.
+        for t in [FDW_SUPERUSER_HINT, SERVER_USAGE_HINT, USER_MAPPING_PRIVILEGE_HINT, FDW_DEPENDENTS_HINT, FDW_OPTION_HINT] {
+            assert!(!t.contains(MARKER) && !t.is_empty());
+        }
+    }
+
+    #[test]
+    fn fdw_secret_never_reaches_debug_json_or_messages() {
+        let secret: Secret = serde_json::from_value(serde_json::json!(MARKER)).unwrap();
+        let o = ApplyOptions {
+            apply_id: Uuid::nil(),
+            lock_timeout_ms: 0,
+            expected_hash: "h".into(),
+            confirmed: false,
+            confirmed_production: false,
+            password: Some(secret.clone()),
+        };
+        assert!(!format!("{o:?}").contains(MARKER) && !serde_json::to_string(&o).unwrap().contains(MARKER));
+        // Gerçek üreticinin planı → çalıştırma listesi: `Debug` yer tutucudur.
+        let mk = |d: ObjectDef| PlanRequest::Create { def: d, concurrently: false };
+        let reqs = [
+            mk(ObjectDef::ForeignServer(ForeignServerDef { password: PasswordChange::Set, ..srv_def("zz_s") })),
+            mk(ObjectDef::UserMapping(UserMappingDef { password: PasswordChange::Set, ..um_def("zz_s", None) })),
+            mk(ObjectDef::UserMapping(UserMappingDef { password: PasswordChange::Set, ..um_def("zz_s", Some("app")) })),
+        ];
+        for req in &reqs {
+            let view = plan_view(req, 160000);
+            assert!(view.errors.is_empty(), "{:?}", view.errors);
+            assert!(!format!("{view:?}").contains(MARKER) && !serde_json::to_string(&view).unwrap().contains(MARKER));
+            password_gate(&view.statements, Some(&secret), request_def(req)).unwrap();
+            let exec = materialize(&view.statements, req, Some(&secret)).unwrap();
+            assert_eq!(exec.iter().filter(|e| matches!(e.sql, ExecSql::Secret(_))).count(), 1, "{req:?}");
+            assert!(!format!("{exec:?}").contains(MARKER), "çalıştırma listesi Debug'ında değer var");
+            // Değer eksik → SECRET_MISSING (kod role_password_missing).
+            let e = password_gate(&view.statements, None, request_def(req)).unwrap_err();
+            assert!(matches!(&e, Error::Invalid(m) if m == SECRET_MISSING));
+            assert_eq!(crate::ddl_payload(&e).code, "role_password_missing");
+        }
+        // Gizli ifadesiz planda değer → PASSWORD_NOT_USED.
+        let plain = mk(ObjectDef::ForeignServer(srv_def("zz_s")));
+        let view = plan_view(&plain, 160000);
+        let e = password_gate(&view.statements, Some(&secret), request_def(&plain)).unwrap_err();
+        assert!(matches!(&e, Error::Invalid(m) if m == PASSWORD_NOT_USED));
+        // Sonuç JSON'u: gizli ifade hatası (ileti sabit) ve sabitlenen iletiler.
+        let redacted = secret_stmt("ALTER SERVER zz_s OPTIONS (ADD password ********)");
+        let e = Error::Query { sqlstate: Some("HV00D".into()), message: MARKER.into(), detail: Some(MARKER.into()), hint: Some(MARKER.into()) };
+        let leaked = ServerMessage {
+            severity: "NOTICE".into(),
+            code: Some("00000".into()),
+            message: format!("sorgu: {MARKER}"),
+            detail: Some(MARKER.into()),
+            hint: Some(MARKER.into()),
+        };
+        let overflow = ServerMessage { severity: "INFO".into(), code: None, message: "3 ileti daha gösterilmedi".into(), detail: None, hint: None };
+        let statements = [stmt("CREATE SERVER zz_s FOREIGN DATA WRAPPER w", false), redacted.clone()];
+        assert!(secret_plan(ObjectKind::ForeignServer, &statements));
+        assert!(!secret_plan(ObjectKind::Role, &statements), "rol yolu (SCRAM doğrulayıcısı) değişmez");
+        assert!(!secret_plan(ObjectKind::ForeignServer, &statements[..1]));
+        let messages = scrub_secret_messages(vec![leaked, overflow.clone()]);
+        let hidden =
+            ServerMessage { severity: "NOTICE".into(), code: Some("00000".into()), message: SECRET_MESSAGE_HIDDEN.into(), detail: None, hint: None };
+        assert_eq!(messages, [hidden, overflow], "sınır aşımı iletisi (yalnız sayı) korunur");
+        let outcome = ApplyOutcome::Failed {
+            failed_index: 1,
+            committed: 0,
+            sqlstate: Some("HV00D".into()),
+            position: None,
+            error: failure_payload_for(ObjectKind::ForeignServer, "create", Some(&redacted), 0, &e),
+            created: None,
+            messages,
+        };
+        assert!(!serde_json::to_string(&outcome).unwrap().contains(MARKER) && !format!("{outcome:?}").contains(MARKER), "sonuçta değer var");
+        // Sonucu belirsiz kol da (savunma) gizli ifadede sabit ileti verir; rol ve gizli olmayan ifade değişmez.
+        let p = unknown_payload_for(ObjectKind::UserMapping, Some(&redacted), &e);
+        assert_eq!((p.message.as_str(), p.detail.as_deref()), (SECRET_FAILURE_MESSAGE, None));
+        assert!(p.hint.is_some() && !format!("{p:?}").contains(MARKER), "{p:?}");
+        let p = unknown_payload_for(ObjectKind::UserMapping, Some(&stmt("CREATE USER MAPPING FOR PUBLIC SERVER s", false)), &e);
+        assert_eq!(p.message, MARKER);
+        let p = unknown_payload_for(ObjectKind::Role, Some(&redacted), &e);
+        assert_eq!(p.message, MARKER);
+    }
+
+    #[tokio::test]
+    async fn fdw_family_defaults_refuse_bad_context_and_gates_refuse_before_connecting() {
+        use pgt_core::config::ServerConfig;
+        use pgt_core::registry::Registry;
+        let dir = tempfile::tempdir().unwrap();
+        let mut registry = Registry::load(dir.path().join("servers.json")).unwrap().registry;
+        let config = ServerConfig::new("x", "127.0.0.1", 1, "u");
+        let server = config.id;
+        registry.upsert(config).unwrap();
+        // Bağlantı yok: aşağıdaki her ret bağlantıdan önce gelmelidir (aksi bağlantı hatası olurdu).
+        let dm = DdlManager::new(Arc::new(ConnectionManager::new()), Arc::new(RwLock::new(registry)));
+        let ctx = |schema_oid, table_oid, parent_oid| CreateContext { schema_oid, table_oid, parent_oid };
+        let invalid = |r: Result<ObjectDef>| match r {
+            Err(Error::Invalid(m)) => {
+                assert_eq!(crate::ddl_payload(&Error::Invalid(m.clone())).code, "invalid", "kodsuz");
+                m
+            }
+            other => panic!("Invalid bekleniyordu: {other:?}"),
+        };
+        type Ctx = (Option<u32>, Option<u32>, Option<u32>);
+        let refused: [(ObjectKind, Ctx); 10] = [
+            (ObjectKind::ForeignDataWrapper, (None, None, Some(3))),
+            (ObjectKind::ForeignDataWrapper, (Some(2), None, None)),
+            (ObjectKind::ForeignTable, (Some(2), None, Some(3))),
+            (ObjectKind::ForeignTable, (None, None, None)),
+            (ObjectKind::ForeignTable, (Some(2), Some(4), None)),
+            (ObjectKind::ForeignServer, (None, None, None)),
+            (ObjectKind::ForeignServer, (Some(2), None, Some(3))),
+            (ObjectKind::UserMapping, (None, None, None)),
+            (ObjectKind::UserMapping, (None, Some(4), Some(3))),
+            // parentOid başka türde de reddedilir (Task 2 kapısı).
+            (ObjectKind::Schema, (None, None, Some(3))),
+        ];
+        for (kind, (s, t, p)) in refused {
+            let m = invalid(dm.defaults(server, Some(5), kind, ctx(s, t, p), None).await);
+            assert!(!m.is_empty(), "{kind:?}");
+        }
+        let m = invalid(dm.defaults(server, Some(5), ObjectKind::ForeignServer, ctx(None, None, None), None).await);
+        assert_eq!(m, "Server yalnızca bir FDW altında oluşturulabilir.");
+        // FDW bağlamsız: sorgusuz varsayılan.
+        let d = dm.defaults(server, Some(5), ObjectKind::ForeignDataWrapper, CreateContext::default(), None).await.unwrap();
+        assert_eq!(d, ObjectDef::ForeignDataWrapper(fdw_def("")));
+        // Veritabanı yok.
+        let r = dm.defaults(server, None::<u32>, ObjectKind::ForeignDataWrapper, CreateContext::default(), None).await;
+        assert!(matches!(r, Err(Error::Invalid(m)) if m == NEEDS_DATABASE));
+
+        // Eklentiye ait FDW (postgres_fdw) alter/drop: salt okunur reddi bağlantıdan önce.
+        let mut w = fdw_def("postgres_fdw");
+        (w.editable, w.unsupported) = (false, vec!["EXTENSION postgres_fdw (eklentiye ait)".into()]);
+        let object = ObjectRef { kind: ObjectKind::ForeignDataWrapper, oid: 1 };
+        let new = ObjectDef::ForeignDataWrapper(ForeignDataWrapperDef { comment: Some("x".into()), ..w.clone() });
+        let def = ObjectDef::ForeignDataWrapper(w);
+        let reqs = [
+            PlanRequest::Alter { object, old: def.clone(), new },
+            PlanRequest::Drop { object, def, cascade: true, force: false, concurrently: false },
+        ];
+        for req in reqs {
+            let o = ApplyOptions {
+                apply_id: Uuid::new_v4(),
+                lock_timeout_ms: 5000,
+                expected_hash: String::new(),
+                confirmed: true,
+                confirmed_production: true,
+                password: None,
+            };
+            match dm.apply(server, Some(5), &req, o).await {
+                Err(Error::Invalid(m)) => assert_eq!(m, format!("{READ_ONLY_PREFIX}eklentiye ait")),
+                other => panic!("salt okunur reddi bekleniyordu: {other:?}"),
+            }
+        }
     }
 
     #[test]

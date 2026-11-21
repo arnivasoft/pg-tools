@@ -789,3 +789,114 @@ async fn partition_logging_body(ts: TestServer) {
     let r = run(PlanRequest::Drop { object, def: loaded, cascade: false, force: false, concurrently: false }).await;
     assert!(matches!(r, Ok(ApplyOutcome::Applied { .. })), "{r:?}");
 }
+
+// ================================================================================================================
+// Plan 39a: FDW ailesi — günlükte gizli değer, ad ve seçenek değeri yok
+// ================================================================================================================
+
+const FDW_MARKER: &str = "pgt_gizli_parola_7f3";
+const FDW_NAME: &str = "pgt_iz_ad_q9";
+const FDW_VALUE: &str = "pgt_iz_deger_k4";
+
+#[tokio::test]
+async fn fdw_logging_is_secret_name_and_option_free() {
+    let buf = capture();
+    for ts in servers() {
+        guarded(fdw_logging_body(ts.clone()), cleanup(&ts, "m_logf")).await;
+        let out = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
+        // Yalnız tür/işlem/sayı/kod (metin yazdırılmaz: sızıntı varsa iletiyle yayılmasın).
+        for marker in ["DDL uygulandı", "DDL uygulanamadı", "ForeignDataWrapper", "ForeignServer", "UserMapping", "ForeignTable", "HV00D", "42710"] {
+            assert!(out.contains(marker), "günlükte {marker:?} yok");
+        }
+        for secret in [FDW_MARKER, FDW_NAME, FDW_VALUE] {
+            assert!(!out.contains(secret), "günlükte {secret:?} var");
+        }
+        if let Some(p) = ts.password.as_deref().filter(|p| !p.is_empty()) {
+            assert!(!out.contains(p), "günlükte parola var");
+        }
+    }
+}
+
+async fn fdw_logging_body(ts: TestServer) {
+    let env = setup(&ts, "m_logf").await;
+    let (dm, _dir) = manager(&ts.config, env.mgr.clone());
+    let (server, db) = (env.server, env.db_oid);
+    env.sql("CREATE EXTENSION postgres_fdw").await;
+    let opt = |name: &str| GenericOption { name: name.into(), value: FDW_VALUE.into(), original: None };
+    let run = |req: PlanRequest, password: Option<&'static str>| {
+        let dm = &dm;
+        async move {
+            let hash = dm.preview(server, db, &req).await.unwrap().hash;
+            let o = ApplyOptions { confirmed: true, password: password.map(secret), ..opts(&hash) };
+            dm.apply(server, db, &req, o).await
+        }
+    };
+    let fdw = format!("{FDW_NAME}_fdw");
+    let srv = |name: &str, fdw: &str| ForeignServerDef {
+        name: name.into(),
+        fdw: fdw.into(),
+        server_type: None,
+        version: None,
+        owner: None,
+        options: vec![opt("host")],
+        password: PasswordChange::Set,
+        password_set: false,
+        comment: Some(FDW_VALUE.into()),
+        editable: true,
+        unsupported: vec![],
+    };
+    let w = ForeignDataWrapperDef {
+        name: fdw.clone(),
+        owner: None,
+        handler: None,
+        validator: None,
+        options: vec![opt("o")],
+        comment: Some(FDW_VALUE.into()),
+        editable: true,
+        unsupported: vec![],
+    };
+    let r = run(create(ObjectDef::ForeignDataWrapper(w)), None).await;
+    assert!(matches!(r, Ok(ApplyOutcome::Applied { .. })), "fdw uygulanmalıydı");
+    let s = srv(&format!("{FDW_NAME}_srv"), &fdw);
+    let r = run(create(ObjectDef::ForeignServer(s.clone())), Some(FDW_MARKER)).await;
+    assert!(matches!(r, Ok(ApplyOutcome::Applied { .. })), "server uygulanmalıydı");
+    let m = UserMappingDef {
+        server: s.name.clone(),
+        role: None,
+        options: vec![opt("user")],
+        password: PasswordChange::Set,
+        password_set: false,
+        editable: true,
+        unsupported: vec![],
+    };
+    let r = run(create(ObjectDef::UserMapping(m)), Some(FDW_MARKER)).await;
+    assert!(matches!(r, Ok(ApplyOutcome::Applied { .. })), "mapping uygulanmalıydı");
+    let t = ForeignTableDef {
+        schema: "public".into(),
+        name: format!("{FDW_NAME}_ft"),
+        owner: None,
+        server: s.name.clone(),
+        columns: vec![ForeignColumnDef {
+            name: format!("{FDW_NAME}_kolon"),
+            type_name: "text".into(),
+            not_null: false,
+            default: Some(format!("'{FDW_VALUE}'::text")),
+            collation: None,
+            options: vec![opt("c")],
+            original: None,
+        }],
+        options: vec![opt("t")],
+        comment: Some(FDW_VALUE.into()),
+        editable: true,
+        unsupported: vec![],
+    };
+    let r = run(create(ObjectDef::ForeignTable(t)), None).await;
+    assert!(matches!(r, Ok(ApplyOutcome::Applied { .. })), "foreign table uygulanmalıydı");
+    // Yinelenen server (42710; PG iletisi adı içerir) ve postgres_fdw'de geçersiz `password` (HV00D; gizli ifade).
+    let r = run(create(ObjectDef::ForeignServer(s)), Some(FDW_MARKER)).await;
+    let Ok(ApplyOutcome::Failed { sqlstate, .. }) = r else { panic!("42710 bekleniyordu") };
+    assert_eq!(sqlstate.as_deref(), Some("42710"));
+    let r = run(create(ObjectDef::ForeignServer(srv(&format!("{FDW_NAME}_pg"), "postgres_fdw"))), Some(FDW_MARKER)).await;
+    let Ok(ApplyOutcome::Failed { sqlstate, .. }) = r else { panic!("HV00D bekleniyordu") };
+    assert_eq!(sqlstate.as_deref(), Some("HV00D"));
+}

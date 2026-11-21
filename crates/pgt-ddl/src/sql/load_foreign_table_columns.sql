@@ -2,6 +2,9 @@
 -- type_name: format_type (arama yolunda görünmeyen tip şema nitelikli). default: pg_get_expr (üretilmiş kolonda
 -- pg_attrdef üretilmiş ifadedir; yükleyici o kolonu salt okunur yapar). collation yalnızca tipin varsayılanından
 -- FARKLIysa. Kolon seçenekleri katalog sırasıyla iki paralel dizi; gizli anahtarın değeri SQL'de NULL'a çevrilir.
+-- Gizli anahtar sınaması: `password` + sonda yalnız harf/rakam/_ olmayan karakterler (boşluk, sekme, NBSP …). Rust
+-- `is_secret_key`'in (trim + ends_with) üst kümesidir: ham değer belleğe hiç girmez; fazladan NULL'lanan değeri
+-- yükleyici gizli sayar (salt okunur).
 SELECT a.attname::text AS name,
        format_type(a.atttypid, a.atttypmod)::text AS type_name,
        a.attnotnull AS not_null,
@@ -11,7 +14,7 @@ SELECT a.attname::text AS name,
        ARRAY(SELECT o.option_name::text
              FROM pg_options_to_table(a.attfdwoptions) WITH ORDINALITY o(option_name, option_value, n)
              ORDER BY o.n) AS option_names,
-       ARRAY(SELECT CASE WHEN lower(o.option_name) LIKE '%password' THEN NULL ELSE o.option_value::text END
+       ARRAY(SELECT CASE WHEN lower(o.option_name) ~ 'password[^[:alnum:]_]*$' THEN NULL ELSE o.option_value::text END
              FROM pg_options_to_table(a.attfdwoptions) WITH ORDINALITY o(option_name, option_value, n)
              ORDER BY o.n) AS option_values
 FROM pg_attribute a
