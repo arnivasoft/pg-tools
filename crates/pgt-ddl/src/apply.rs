@@ -17,6 +17,7 @@ use tokio_postgres::Client;
 use uuid::Uuid;
 
 use crate::build::role::PasswordStatement;
+use crate::secret::SecretStatement;
 use crate::error_codes::APPLY_ID_IN_USE;
 use crate::manager::ServerMessage;
 use crate::plan::Statement;
@@ -68,11 +69,13 @@ pub(crate) async fn open_apply_conn_as(mgr: &ConnectionManager, server: Uuid, ta
     Ok(conn)
 }
 
-/// Çalıştırma listesindeki ifade metni: plandaki ifade (ödünç) ya da gizlenmiş parola ifadesinin somutlaşmış hâli.
-/// İkincisi yalnızca bu listede yaşar (`PlanView`'e/özete/günlüğe girmez), düşerken sıfırlanır.
+/// Çalıştırma listesindeki ifade metni: plandaki ifade (ödünç), gizlenmiş rol parolası ifadesinin somutlaşmış hâli
+/// (SCRAM doğrulayıcısı) ya da rol dışı gizli değer ifadesinin somutlaşmış hâli (düz metin değer; Plan 39a Karar 6).
+/// Son ikisi yalnızca bu listede yaşar (`PlanView`'e/özete/günlüğe girmez), düşerken sıfırlanır.
 pub(crate) enum ExecSql<'a> {
     Plan(&'a str),
     Password(PasswordStatement),
+    Secret(SecretStatement),
 }
 
 /// Çalıştırılacak tek ifade. `Debug` gizlenmiş ifadenin metnini yazmaz.
@@ -93,6 +96,7 @@ impl<'a> ExecStatement<'a> {
         match &self.sql {
             ExecSql::Plan(s) => s,
             ExecSql::Password(p) => p.sql(),
+            ExecSql::Secret(p) => p.sql(),
         }
     }
 }

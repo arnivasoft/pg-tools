@@ -16,6 +16,7 @@ pub mod freesql;
 pub mod index;
 pub mod maintenance;
 pub mod matview;
+pub(crate) mod options;
 pub mod partition;
 pub mod pgtype;
 pub mod policy;
@@ -38,6 +39,27 @@ pub use sqlscan::{ScanResult, scan_semicolons};
 
 use crate::model::{DomainDef, FieldError, MatViewDef, ObjectDef, ObjectKind, PartitionDef, PolicyDef, TableDef, TablespaceDef, TriggerDef, ViewDef};
 use crate::plan::{Plan, Risk, Statement};
+use crate::secret::SecretSql;
+
+/// Rol dışı gizli değer ifadesinin notu (Plan 39a Karar 5).
+#[allow(dead_code)] // Plan 39a Task 4–5 (Server / User Mapping) kullanır.
+pub(crate) const SECRET_NOTE: &str = "Gizli değer; uygulamada girilen değer kullanılır.";
+/// Rol dışı gizli değer içeren planın uyarısı: rol parolasının aksine değer istemcide özetlenemez.
+#[allow(dead_code)] // Plan 39a Task 4–5 (Server / User Mapping) kullanır.
+pub(crate) const SECRET_PLAINTEXT_WARNING: &str =
+    "Değer sunucuya düz metin olarak gider; sunucu günlüğüne (log_statement) ve pg_stat_statements'a düşebilir.";
+
+/// Türün **tüm olası** gizli ifade biçimleri (Plan 39a Karar 6), isteğin yeni tanımının kimliğiyle. Materializer
+/// `Redacted` hâlinde plandaki gizli ifadeyle birebir eşit biçimin sırasını bulur ve aynı sıradaki `Value` biçimini
+/// çalıştırır; eşleşme yoksa reddeder. Biçimler deterministik olmalı ve `Redacted`/`Value` listeleri aynı uzunlukta,
+/// aynı sırada olmalıdır. Rol bu yolu kullanmaz (SCRAM yolu; `manager::materialize_for`).
+///
+/// Şimdilik tüm türlerde boştur: Server / User Mapping `[ADD, SET]` biçimleri Plan 39a Task 5'te, Subscription
+/// Plan 39b'de eklenir. Boş liste = bu türde gizli ifade somutlaşamaz (`INVALID_DEF`).
+pub(crate) fn secret_forms(def: &ObjectDef, v: SecretSql<'_>) -> Vec<String> {
+    let _ = (def, v);
+    Vec::new()
+}
 
 /// PG tanımlayıcı üst sınırı (BAYT, UTF-8).
 pub const MAX_IDENT_BYTES: usize = 63;

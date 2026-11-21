@@ -18,7 +18,7 @@ use super::{BuildCtx, check_ident, check_old_ident, check_text, err, stmt};
 use crate::model::{ConfigSetting, FieldError, PasswordChange, RoleDef, RoleMembership};
 use crate::plan::{Plan, REDACTED, Risk, Statement};
 use crate::quote::{quote_ident, quote_literal};
-use crate::secret::Secret;
+use crate::secret::{Secret, check_secret_value, zero};
 
 pub const RESERVED_MSG: &str = "Bu rol adı ayrılmıştır (public, none ve pg_ ile başlayan adlar PostgreSQL'e aittir).";
 pub const CONNECTION_LIMIT_MSG: &str = "Bağlantı sınırı -1 (sınırsız) ya da daha büyük olmalı.";
@@ -35,9 +35,8 @@ pub const MD5_RENAME_WARNING: &str = "MD5 ile saklanan parola ad değişince tem
 pub const NOLOGIN_NOTE: &str = "Mevcut oturumlar sürer; yeni girişler reddedilir";
 pub const REVOKE_NOTE: &str = "Bu rolün yetkileri kaybolur";
 pub const DROP_NOTE: &str = "Rolün sahip olduğu nesne ya da yetki varsa başarısız olur (REASSIGN OWNED / DROP OWNED gerekir)";
-pub const SECRET_EMPTY_MSG: &str = "Parola boş olamaz.";
-pub const SECRET_NUL_MSG: &str = "Parola NUL karakteri içeremez.";
-pub const SECRET_TOO_LONG_MSG: &str = "Parola en çok 1024 bayt olabilir.";
+/// Kabul kuralı iletileri ve parola üst sınırı genel gizli değer altyapısındadır (`crate::secret`); eski yollar korunur.
+pub use crate::secret::{MAX_SECRET_BYTES, SECRET_EMPTY_MSG, SECRET_NUL_MSG, SECRET_TOO_LONG_MSG};
 const VERIFIER_MSG: &str = "Parola özeti üretilemedi.";
 pub const RESERVED_MEMBER_MSG: &str = "public ve none üye olunacak rol olarak kullanılamaz.";
 pub const PREDEFINED_ALTER_MSG: &str = "Önceden tanımlı (pg_*) rolün adı, öznitelikleri, parolası ve ayarları \
@@ -86,15 +85,6 @@ impl Drop for PasswordStatement {
     }
 }
 
-fn zero(s: String) {
-    let mut b = s.into_bytes();
-    b.fill(0);
-    std::hint::black_box(&b);
-}
-
-/// Parola üst sınırı (bayt; ileti sabittir, uzunluğu yankılamaz).
-pub const MAX_SECRET_BYTES: usize = 1024;
-
 /// YALNIZCA uygulayıcı çağırır (kapılardan sonra, çalıştırma listesinde). Değer kabul kuralından geçer
 /// (`check_secret`), ardından psql `\password` / libpq `PQencryptPasswordConn` gibi istemcide SCRAM-SHA-256 ile
 /// özetlenir (rastgele tuz, 4096 tur, SASLprep); sunucuya, `log_min_error_statement` günlüğüne, `pg_stat_statements`'a
@@ -118,19 +108,10 @@ pub(crate) fn materialize_password(role: &str, secret: &Secret) -> Result<Passwo
     Ok(PasswordStatement(sql))
 }
 
-/// Parola değerinin kabul kuralı (uygulama kapısı): boş değil, NUL yok, ≤ `MAX_SECRET_BYTES`. İleti değeri (ya da
-/// uzunluğunu) taşımaz.
+/// Parola değerinin kabul kuralı (uygulama kapısı): genel `secret::check_secret_value` (boş değil, NUL yok,
+/// ≤ `MAX_SECRET_BYTES`). İleti değeri (ya da uzunluğunu) taşımaz.
 fn check_secret(secret: &Secret) -> Result<(), &'static str> {
-    let v = secret.expose();
-    if v.is_empty() {
-        Err(SECRET_EMPTY_MSG)
-    } else if v.contains('\0') {
-        Err(SECRET_NUL_MSG)
-    } else if v.len() > MAX_SECRET_BYTES {
-        Err(SECRET_TOO_LONG_MSG)
-    } else {
-        Ok(())
-    }
+    check_secret_value(secret, MAX_SECRET_BYTES)
 }
 
 /// PG `IsReservedName` + `public`/`none` (CREATE ROLE / RENAME TO 42939). Büyük/küçük harfe duyarlı: `Public`, `pgx`

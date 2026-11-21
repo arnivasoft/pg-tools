@@ -1,0 +1,10 @@
+---
+source: crates/pgt-ddl/src/build/options.rs
+expression: out
+---
+OPTIONS (host 'localhost', port '5432', dbname 'app')
+OPTIONS (b '2', a '1')
+OPTIONS (q 'it''s')
+OPTIONS ("path" E'C:\\veri\\x''y')
+OPTIONS ("Büyük Ad" 'değer', "select" 'x')
+OPTIONS ("boş" '')
