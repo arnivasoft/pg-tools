@@ -1,0 +1,17 @@
+---
+source: crates/pgt-ddl/src/build/user_mapping.rs
+expression: out
+---
+[Safe] CREATE USER MAPPING FOR PUBLIC SERVER srv
+
+[Safe] CREATE USER MAPPING FOR "Ünï" SERVER srv
+
+[Safe] CREATE USER MAPPING FOR app SERVER srv OPTIONS ("user" 'u')
+[Safe] ALTER USER MAPPING FOR app SERVER srv OPTIONS (ADD password ********)  -- Gizli değer; uygulamada girilen değer kullanılır.
+WARN: Değer sunucuya düz metin olarak gider; sunucu günlüğüne (log_statement) ve pg_stat_statements'a düşebilir.
+
+[Safe] CREATE USER MAPPING FOR PUBLIC SERVER "Benim Srv" OPTIONS ("user" 'it''s')
+
+[Safe] CREATE USER MAPPING FOR PUBLIC SERVER srv
+[Safe] ALTER USER MAPPING FOR PUBLIC SERVER srv OPTIONS (ADD password ********)  -- Gizli değer; uygulamada girilen değer kullanılır.
+WARN: Değer sunucuya düz metin olarak gider; sunucu günlüğüne (log_statement) ve pg_stat_statements'a düşebilir.

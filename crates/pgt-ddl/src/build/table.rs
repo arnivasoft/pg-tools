@@ -233,7 +233,7 @@ pub(crate) fn table_comment_sql(q: &str, comment: &Option<String>) -> String {
 
 /// Ad, `check_ident` kurallarını geçiyor mu (hata eklemeden). Yinelenme/eksiklik iletileri adı yalnızca geçerliyse
 /// içerir; geçersiz ad zaten kendi alanında tek hata alır.
-fn ident_ok(v: &str) -> bool {
+pub(crate) fn ident_ok(v: &str) -> bool {
     let mut t = vec![];
     check_ident("", v, &mut t);
     t.is_empty()

@@ -38,7 +38,12 @@ pub(crate) fn password_forms(name: &str, v: SecretSql<'_>) -> [String; 2] {
 
 /// Gizli parola ifadesi (`redacted`): `replace` → `SET` biçimi (eski tanımda parola var), aksi `ADD`.
 fn password_stmt(name: &str, replace: bool) -> Statement {
-    let [add, set] = password_forms(name, SecretSql::Redacted);
+    redacted_stmt(password_forms(name, SecretSql::Redacted), replace)
+}
+
+/// `[ADD, SET]` biçimlerinden (`Redacted` hâli) gizli ifade: `replace` → `SET`, aksi `ADD`. Safe, transaction içi, not
+/// `SECRET_NOTE`. User mapping üreticisi de kullanır.
+pub(super) fn redacted_stmt([add, set]: [String; 2], replace: bool) -> Statement {
     Statement {
         sql: if replace { set } else { add },
         risk: Risk::Safe,
@@ -81,7 +86,8 @@ pub fn validate(_ctx: &BuildCtx, d: &ForeignServerDef) -> Vec<FieldError> {
     e
 }
 
-fn plan(statements: Vec<Statement>) -> Plan {
+/// Gizli ifade varsa plan uyarısı `SECRET_PLAINTEXT_WARNING` (User mapping üreticisi de kullanır).
+pub(super) fn plan(statements: Vec<Statement>) -> Plan {
     let warnings = if statements.iter().any(|s| s.redacted) { vec![SECRET_PLAINTEXT_WARNING.into()] } else { vec![] };
     Plan { statements, warnings }
 }

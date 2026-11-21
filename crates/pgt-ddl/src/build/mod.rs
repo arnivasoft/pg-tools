@@ -14,6 +14,7 @@ pub mod domain;
 pub mod extension;
 pub mod fdw;
 pub mod foreign_server;
+pub mod foreign_table;
 pub mod freesql;
 pub mod index;
 pub mod maintenance;
@@ -35,13 +36,14 @@ pub mod tablespace;
 pub mod trigger;
 pub mod type_canon;
 pub mod type_syntax;
+pub mod user_mapping;
 pub mod view;
 
 pub use sqlscan::{ScanResult, scan_semicolons};
 
 use crate::model::{
-    DomainDef, FieldError, ForeignDataWrapperDef, ForeignServerDef, MatViewDef, ObjectDef, ObjectKind, PartitionDef, PolicyDef, TableDef,
-    TablespaceDef, TriggerDef, ViewDef,
+    DomainDef, FieldError, ForeignDataWrapperDef, ForeignServerDef, ForeignTableDef, MatViewDef, ObjectDef, ObjectKind, PartitionDef,
+    PolicyDef, TableDef, TablespaceDef, TriggerDef, UserMappingDef, ViewDef,
 };
 use crate::plan::{Plan, Risk, Statement};
 use crate::secret::SecretSql;
@@ -57,11 +59,12 @@ pub(crate) const SECRET_PLAINTEXT_WARNING: &str =
 /// çalıştırır; eşleşme yoksa reddeder. Biçimler deterministik olmalı ve `Redacted`/`Value` listeleri aynı uzunlukta,
 /// aynı sırada olmalıdır. Rol bu yolu kullanmaz (SCRAM yolu; `manager::materialize_for`).
 ///
-/// Server: `[ADD, SET]` biçimleri (`foreign_server::password_forms`). User Mapping Plan 39a Task 5'te, Subscription
-/// Plan 39b'de eklenir. Diğer türlerde boş liste = bu türde gizli ifade somutlaşamaz (`INVALID_DEF`).
+/// Server ve User Mapping: `[ADD, SET]` biçimleri (`foreign_server::password_forms`, `user_mapping::password_forms`;
+/// mapping kimliği server + rol). Subscription Plan 39b'de eklenir. Diğer türlerde boş liste = bu türde gizli ifade somutlaşamaz (`INVALID_DEF`).
 pub(crate) fn secret_forms(def: &ObjectDef, v: SecretSql<'_>) -> Vec<String> {
     match def {
         ObjectDef::ForeignServer(d) => foreign_server::password_forms(&d.name, v).into(),
+        ObjectDef::UserMapping(d) => user_mapping::password_forms(&d.server, d.role.as_deref(), v).into(),
         _ => Vec::new(),
     }
 }
@@ -238,10 +241,8 @@ pub fn validate(def: &ObjectDef, ctx: &BuildCtx) -> Vec<FieldError> {
         ObjectDef::Partition(d) => partition::validate(ctx, d),
         ObjectDef::ForeignDataWrapper(d) => fdw::validate(ctx, d),
         ObjectDef::ForeignServer(d) => foreign_server::validate(ctx, d),
-        // Geçici: doğrulayıcılar sonraki görevde (Plan 39a Task 5).
-        ObjectDef::UserMapping(_) | ObjectDef::ForeignTable(_) => {
-            vec![err("object", "henüz desteklenmiyor")]
-        }
+        ObjectDef::UserMapping(d) => user_mapping::validate(ctx, d),
+        ObjectDef::ForeignTable(d) => foreign_table::validate(ctx, d),
     }
 }
 
@@ -356,6 +357,8 @@ fn invalid_utf8_locked(d: &ObjectDef) -> bool {
         ObjectDef::Partition(d) => &d.unsupported,
         ObjectDef::ForeignDataWrapper(d) => &d.unsupported,
         ObjectDef::ForeignServer(d) => &d.unsupported,
+        ObjectDef::UserMapping(d) => &d.unsupported,
+        ObjectDef::ForeignTable(d) => &d.unsupported,
         _ => return false,
     };
     unsupported.iter().any(|u| u == crate::load::INVALID_UTF8_REASON)
@@ -396,6 +399,14 @@ fn droppable_despite_invalid_utf8(d: &ObjectDef) -> Option<ObjectDef> {
         }
         ObjectDef::ForeignServer(x) if only_reason(&x.unsupported) => {
             ObjectDef::ForeignServer(ForeignServerDef { unsupported: vec![], editable: true, ..x.clone() })
+        }
+        // User mapping: DROP yalnız server ve rol adını yazar (seçenekler ifadeye girmez).
+        ObjectDef::UserMapping(x) if only_reason(&x.unsupported) => {
+            ObjectDef::UserMapping(UserMappingDef { unsupported: vec![], editable: true, ..x.clone() })
+        }
+        // Foreign table: DROP yalnız şema/adı yazar (kolon tipi/varsayılanı ifadeye girmez).
+        ObjectDef::ForeignTable(x) if only_reason(&x.unsupported) => {
+            ObjectDef::ForeignTable(ForeignTableDef { unsupported: vec![], editable: true, ..x.clone() })
         }
         _ => return None,
     })
@@ -442,10 +453,8 @@ pub fn create(def: &ObjectDef, ctx: &BuildCtx) -> Result<Plan, Vec<FieldError>> 
         ObjectDef::Partition(d) => partition::create(ctx, d),
         ObjectDef::ForeignDataWrapper(d) => fdw::create(ctx, d),
         ObjectDef::ForeignServer(d) => foreign_server::create(ctx, d),
-        // Geçici: üreticiler sonraki görevde (Plan 39a Task 5); `validate` zaten reddeder.
-        ObjectDef::UserMapping(_) | ObjectDef::ForeignTable(_) => {
-            Err(vec![err("object", "henüz desteklenmiyor")])
-        }
+        ObjectDef::UserMapping(d) => user_mapping::create(ctx, d),
+        ObjectDef::ForeignTable(d) => foreign_table::create(ctx, d),
     }
 }
 
@@ -508,6 +517,10 @@ pub fn alter(old: &ObjectDef, new: &ObjectDef, ctx: &BuildCtx) -> Result<Plan, V
         // öğeleri), kimlik/bağlam (server'ın FDW'si, türü) değişmez, salt okunur kapısı.
         (ObjectDef::ForeignDataWrapper(o), ObjectDef::ForeignDataWrapper(n)) => return fdw::alter(ctx, o, n),
         (ObjectDef::ForeignServer(o), ObjectDef::ForeignServer(n)) => return foreign_server::alter(ctx, o, n),
+        // User Mapping / Foreign Table: aynı ilke; mapping'in server/rolü, foreign table'ın server'ı değişmez; foreign
+        // table kolonları `original` ile eşlenir.
+        (ObjectDef::UserMapping(o), ObjectDef::UserMapping(n)) => return user_mapping::alter(ctx, o, n),
+        (ObjectDef::ForeignTable(o), ObjectDef::ForeignTable(n)) => return foreign_table::alter(ctx, o, n),
         _ => {}
     }
     checked(new, ctx)?;
@@ -554,6 +567,9 @@ pub fn drop_with(def: &ObjectDef, o: DropOptions, ctx: &BuildCtx) -> Result<Plan
     if o.cascade && kind == ObjectKind::Partition {
         errs.push(err("cascade", "Bölüm ayırmada CASCADE yoktur."));
     }
+    if o.cascade && kind == ObjectKind::UserMapping {
+        errs.push(err("cascade", user_mapping::CASCADE_MSG));
+    }
     if !errs.is_empty() {
         return Err(errs);
     }
@@ -584,10 +600,9 @@ pub fn drop_with(def: &ObjectDef, o: DropOptions, ctx: &BuildCtx) -> Result<Plan
         // FDW / Server: CASCADE DataLoss (bağlı server, user mapping ve foreign table'lar da silinir).
         ObjectDef::ForeignDataWrapper(d) => fdw::drop(d, cascade),
         ObjectDef::ForeignServer(d) => foreign_server::drop(d, cascade),
-        // Geçici: üreticiler sonraki görevde (Plan 39a Task 5).
-        ObjectDef::UserMapping(_) | ObjectDef::ForeignTable(_) => {
-            Err(vec![err("object", "henüz desteklenmiyor")])
-        }
+        // User mapping CASCADE bilmez (yukarıda alan hatası); foreign table CASCADE DataLoss.
+        ObjectDef::UserMapping(d) => user_mapping::drop(d),
+        ObjectDef::ForeignTable(d) => foreign_table::drop(d, cascade),
     }
 }
 

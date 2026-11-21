@@ -1,0 +1,43 @@
+---
+source: crates/pgt-ddl/src/build/foreign_table.rs
+expression: out
+---
+# ad + şema
+[Safe] ALTER FOREIGN TABLE public.ft RENAME TO ft2
+[Safe] ALTER FOREIGN TABLE public.ft2 SET SCHEMA s2
+[Safe] ALTER FOREIGN TABLE s2.ft2 OPTIONS (SET schema_name 'r2')
+
+# kolon adı
+[Safe] ALTER FOREIGN TABLE public.ft RENAME COLUMN note TO memo
+
+# tip
+[Safe] ALTER FOREIGN TABLE public.ft ALTER COLUMN id TYPE bigint  -- Uzak veri dönüştürülmez; yalnız yerel tanım değişir.
+
+# yalnız collation
+[Safe] ALTER FOREIGN TABLE public.ft ALTER COLUMN "name" TYPE text COLLATE "POSIX"  -- Uzak veri dönüştürülmez; yalnız yerel tanım değişir.
+
+# collation kaldır
+[Safe] ALTER FOREIGN TABLE public.ft ALTER COLUMN "name" TYPE text  -- Uzak veri dönüştürülmez; yalnız yerel tanım değişir.
+
+# NOT NULL aç/kapat
+[Safe] ALTER FOREIGN TABLE public.ft ALTER COLUMN id DROP NOT NULL
+[Safe] ALTER FOREIGN TABLE public.ft ALTER COLUMN note SET NOT NULL
+
+# DEFAULT ekle/kaldır
+[Safe] ALTER FOREIGN TABLE public.ft ALTER COLUMN "name" DROP DEFAULT
+[Safe] ALTER FOREIGN TABLE public.ft ALTER COLUMN note SET DEFAULT ('-'
+)
+
+# kolon seçenekleri
+[Safe] ALTER FOREIGN TABLE public.ft ALTER COLUMN id OPTIONS (ADD x '1', SET column_name 'ID')
+
+# yeni kolon sonda
+[Safe] ALTER FOREIGN TABLE public.ft ADD COLUMN n integer NOT NULL DEFAULT (0
+)
+
+# kolon sil
+[Safe] ALTER FOREIGN TABLE public.ft DROP COLUMN "name"  -- Yalnız yerel tanımdan çıkar; uzak veri etkilenmez.
+
+# yorum + sahip
+[Safe] COMMENT ON FOREIGN TABLE public.ft IS NULL
+[Safe] ALTER FOREIGN TABLE public.ft OWNER TO o2
