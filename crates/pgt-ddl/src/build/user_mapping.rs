@@ -153,7 +153,7 @@ pub fn drop(d: &UserMappingDef) -> Result<Plan, Vec<FieldError>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::build::options::PASSWORD_FIELD_MSG;
+    use crate::build::options::{EQUALS_IN_NAME_MSG, PASSWORD_FIELD_MSG};
     use crate::build::{
         SECRET_NOTE, SECRET_PLAINTEXT_WARNING, alter as balter, assert_single_statements, create as bcreate, drop as bdrop,
         render, secret_forms,
@@ -282,6 +282,12 @@ mod tests {
             assert_eq!(e, one("options[1].name", PASSWORD_FIELD_MSG), "{key}");
             assert!(!format!("{e:?}").contains(MARKER));
         }
+        // Adında `=` olan seçenek gizli anahtar kuralını atlatamaz (`password=x` PG'de `password` olarak okunurdu).
+        let e = create_err(&UserMappingDef { options: vec![opt("user", "u"), opt("password=x", MARKER)], ..um() });
+        assert_eq!(e, one("options[1].name", EQUALS_IN_NAME_MSG));
+        assert!(!format!("{e:?}").contains(MARKER));
+        let e = alter_err(&loaded(), &UserMappingDef { options: vec![lopt("user", "u"), opt("password=x", MARKER)], ..loaded() });
+        assert_eq!(e, one("options[1].name", EQUALS_IN_NAME_MSG));
         assert_eq!(create_err(&UserMappingDef { password: PasswordChange::Clear, ..um() }), one("password", CREATE_CLEAR_MSG));
         assert_eq!(paths(&create_err(&UserMappingDef { server: "".into(), role: s("a\nb"), ..um() })), ["server", "role"]);
         assert_eq!(paths(&create_err(&UserMappingDef { options: vec![opt("a", "1"), opt("a", "2")], ..um() })), ["options[1].name"]);

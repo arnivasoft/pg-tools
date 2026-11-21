@@ -17,6 +17,10 @@ pub(crate) const PASSWORD_FIELD_MSG: &str = "Parola için parola alanını kulla
 pub(crate) const SECRET_FORBIDDEN_MSG: &str = "Gizli seçenekler buradan düzenlenemez.";
 pub(crate) const DUPLICATE_OPTION_MSG: &str = "Seçenek adı birden çok kez kullanılmış.";
 pub(crate) const VALUE_TOO_LONG_MSG: &str = "Seçenek değeri en çok 8192 bayt olabilir.";
+/// PG genel seçenekleri `ad=değer` olarak saklar; `pg_options_to_table` ve doğrulayıcılar ilk `=`'den böler. Adında
+/// `=` olan seçenek (ör. `password=x`) gizli anahtar denetimini atlatır, düz metin yazılır ve FDW onu başka bir ad
+/// olarak okur; gidiş-dönüş de bozulur (`a=b` → `a` / `b=…`). Bu yüzden yazılan adda `=` reddedilir.
+pub(crate) const EQUALS_IN_NAME_MSG: &str = "Seçenek adı '=' içeremez.";
 
 /// Gizli anahtarlı seçeneğin reddinde hangi iletinin verileceği (Karar 3): Server / User Mapping parola alanına
 /// yönlendirir; FDW / Foreign Table / kolon seçeneklerinde gizli anahtar hiç düzenlenemez.
@@ -41,7 +45,7 @@ fn written(old: &[GenericOption], o: &GenericOption) -> bool {
 /// ifadeye yazılan alanları doğrular; `settings::validate_written_settings` kalıbı). Değişmeyen yüklü öğe (uzun değer,
 /// alışılmadık ad, sızmış gizli anahtar) yorum gibi ilgisiz bir düzenlemeyi engellemez; `options_diff_sql` onu yazmaz.
 ///
-/// Yazılan öğe: ad `check_ident`, gizli anahtar yok, ad tekil (PG seçenek adları büyük/küçük harf duyarlıdır;
+/// Yazılan öğe: ad `check_ident`, adda `=` yok (`EQUALS_IN_NAME_MSG`), gizli anahtar yok, ad tekil (PG seçenek adları büyük/küçük harf duyarlıdır;
 /// karşılaştırma birebir — yazılan öğe, kendinden önceki ya da yazılmayan aynı adlı öğeyle çakışırsa hata alır), değer
 /// NUL içermez ve ≤ `MAX_OPTION_VALUE_BYTES`. Yollar `{path}[i].name` / `{path}[i].value` (ör. `options[0].name`,
 /// `columns[1].options[0].value`). İletiler ad ya da değer içermez.
@@ -61,7 +65,9 @@ pub(crate) fn validate_written_options(
         let before = errs.len();
         check_ident(&name_path, &o.name, errs);
         if errs.len() == before {
-            if is_secret_key(&o.name) {
+            if o.name.contains('=') {
+                errs.push(err(&name_path, EQUALS_IN_NAME_MSG));
+            } else if is_secret_key(&o.name) {
                 let msg = match secret {
                     SecretKeys::PasswordField => PASSWORD_FIELD_MSG,
                     SecretKeys::Forbidden => SECRET_FORBIDDEN_MSG,
@@ -270,6 +276,20 @@ mod tests {
                 assert!(e.iter().all(|(p, m)| !p.contains("pgt_gizli") && !m.contains("pgt_gizli")));
             }
         }
+        // Adda `=`: gizli anahtar denetimini atlatma ve gidiş-dönüş bozulması (I1); her iki türde aynı ileti, değer
+        // iletiye girmez. `=` gizli kuraldan önce denetlenir.
+        for key in ["password=x", "sslpassword=y", "a=b", "=", "x="] {
+            let list = [n("host", "h"), n(key, "pgt_gizli_parola_7f3")];
+            for s in [SecretKeys::PasswordField, SecretKeys::Forbidden] {
+                let e = errs(&list, s);
+                assert_eq!(e, vec![("options[1].name".to_string(), EQUALS_IN_NAME_MSG.to_string())], "{key}");
+                assert!(e.iter().all(|(p, m)| !p.contains("pgt_gizli") && !m.contains("pgt_gizli")));
+            }
+        }
+        // Değişiklikte de yazılan ad katıdır; kolon yolu öneki korunur.
+        let mut e = vec![];
+        validate_written_options("columns[0].options", &[o("a", "1")], &[o("a", "1"), n("b=c", "2")], SecretKeys::Forbidden, &mut e);
+        assert_eq!(e.iter().map(|f| (f.path.as_str(), f.message.as_str())).collect::<Vec<_>>(), [("columns[0].options[1].name", EQUALS_IN_NAME_MSG)]);
         // Kolon yolu öneki.
         let mut e = vec![];
         validate_options("columns[2].options", &[n("a", "1"), n("a", "2")], SecretKeys::Forbidden, &mut e);
@@ -277,6 +297,26 @@ mod tests {
         // Ad ve değer hataları birlikte raporlanır.
         let e = errs(&[n("", "a\0")], SecretKeys::Forbidden);
         assert_eq!(e.iter().map(|(p, _)| p.as_str()).collect::<Vec<_>>(), ["options[0].name", "options[0].value"]);
+    }
+
+    #[test]
+    fn equals_in_name_is_rejected_snapshot() {
+        // I1: User Mapping `password=x`, FDW `sslpassword=y`, foreign table kolonu `column_name=z`.
+        let cases: [(&str, &str, SecretKeys, Vec<GenericOption>); 3] = [
+            ("user mapping", "options", SecretKeys::PasswordField, vec![n("user", "u"), n("password=x", "pgt_gizli_parola_7f3")]),
+            ("fdw", "options", SecretKeys::Forbidden, vec![n("sslpassword=y", "pgt_gizli_parola_7f3")]),
+            ("foreign table kolon", "columns[1].options", SecretKeys::Forbidden, vec![n("column_name=z", "v")]),
+        ];
+        let mut out = String::new();
+        for (label, path, secret, opts) in &cases {
+            let mut e = vec![];
+            validate_options(path, opts, *secret, &mut e);
+            for f in &e {
+                out.push_str(&format!("{label}: {} -> {}\n", f.path, f.message));
+            }
+        }
+        assert!(!out.contains("pgt_gizli"));
+        insta::assert_snapshot!(out);
     }
 
     #[test]

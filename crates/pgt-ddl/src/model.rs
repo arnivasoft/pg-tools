@@ -1180,6 +1180,11 @@ pub struct UserMappingDef {
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
 pub struct ForeignColumnDef {
+    /// Salt okunur; yalnızca yüklemede dolar (`pg_attribute.attnum`), yeni kolonda `None`. Ağaçtaki kolon düğümünün
+    /// odağı (`DdlFocus::Column { id: attnum }`) bununla eşlenir (Plan 40). Üretici yok sayar; fark ölçütüne girmez.
+    #[serde(default)]
+    #[ts(type = "number | null")]
+    pub attnum: Option<i16>,
     pub name: String,
     pub type_name: String,
     pub not_null: bool,
@@ -1876,9 +1881,9 @@ mod tests {
         json!({
             "kind": "foreign_table", "schema": "public", "name": "ft", "owner": null, "server": "s",
             "columns": [
-                {"name": "a", "typeName": "integer", "notNull": true, "default": "1", "collation": null,
+                {"attnum": 1, "name": "a", "typeName": "integer", "notNull": true, "default": "1", "collation": null,
                  "options": [{"name": "column_name", "value": "aa", "original": "column_name"}], "original": "a"},
-                {"name": "b", "typeName": "text", "notNull": false, "default": null, "collation": "C", "options": [], "original": null}
+                {"attnum": null, "name": "b", "typeName": "text", "notNull": false, "default": null, "collation": "C", "options": [], "original": null}
             ],
             "options": [{"name": "table_name", "value": "t", "original": null}],
             "comment": null, "editable": false, "unsupported": ["CHECK c"]
@@ -1904,6 +1909,12 @@ mod tests {
         assert_eq!((s.server_type.as_deref(), s.password, s.password_set), (Some("pg"), PasswordChange::Set, true));
         let ObjectDef::ForeignTable(t) = serde_json::from_value(foreign_table_json()).unwrap() else { panic!() };
         assert_eq!((t.columns[0].type_name.as_str(), t.columns[1].original.as_deref()), ("integer", None));
+        assert_eq!((t.columns[0].attnum, t.columns[1].attnum), (Some(1), None));
+        // `attnum` eksikse `None` (`#[serde(default)]`; yeni kolon).
+        let mut v = foreign_table_json();
+        v["columns"][0].as_object_mut().unwrap().remove("attnum");
+        let ObjectDef::ForeignTable(t) = serde_json::from_value(v).unwrap() else { panic!() };
+        assert_eq!(t.columns[0].attnum, None);
         // Rollü mapping: ad rol adıdır.
         let mut v = mapping_json();
         v["role"] = json!("alice");

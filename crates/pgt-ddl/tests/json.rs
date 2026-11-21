@@ -133,7 +133,7 @@ fn defs() -> Vec<(ObjectKind, Value)> {
         (
             ObjectKind::ForeignTable,
             json!({"kind": "foreign_table", "schema": "public", "name": "ft", "owner": "me", "server": "s",
-                   "columns": [{"name": "id", "typeName": "bigint", "notNull": true, "default": null, "collation": null,
+                   "columns": [{"attnum": 1, "name": "id", "typeName": "bigint", "notNull": true, "default": null, "collation": null,
                                 "options": [], "original": "id"}],
                    "options": [{"name": "table_name", "value": "t", "original": "table_name"}],
                    "comment": null, "editable": true, "unsupported": []}),

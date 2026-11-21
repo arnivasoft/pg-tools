@@ -4,7 +4,12 @@ import type { GenericOption } from "./GenericOption";
 /**
  * Foreign table kolonu. `original` = yüklü kolon adı (yeni kolonda `None`).
  */
-export type ForeignColumnDef = { name: string, typeName: string, notNull: boolean, 
+export type ForeignColumnDef = { 
+/**
+ * Salt okunur; yalnızca yüklemede dolar (`pg_attribute.attnum`), yeni kolonda `None`. Ağaçtaki kolon düğümünün
+ * odağı (`DdlFocus::Column { id: attnum }`) bununla eşlenir (Plan 40). Üretici yok sayar; fark ölçütüne girmez.
+ */
+attnum: number | null, name: string, typeName: string, notNull: boolean, 
 /**
  * Serbest SQL ifadesi.
  */

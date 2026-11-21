@@ -6,7 +6,8 @@
 -- Gizli anahtar sınaması: `password` + sonda yalnız harf/rakam/_ olmayan karakterler (boşluk, sekme, NBSP …). Rust
 -- `is_secret_key`'in (trim + ends_with) üst kümesidir: ham değer belleğe hiç girmez; fazladan NULL'lanan değeri
 -- yükleyici gizli sayar (salt okunur).
-SELECT a.attname::text AS name,
+SELECT a.attnum,
+       a.attname::text AS name,
        format_type(a.atttypid, a.atttypmod)::text AS type_name,
        a.attnotnull AS not_null,
        pg_get_expr(d.adbin, d.adrelid) AS default_expr,

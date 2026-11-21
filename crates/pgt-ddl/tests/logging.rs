@@ -877,6 +877,7 @@ async fn fdw_logging_body(ts: TestServer) {
         owner: None,
         server: s.name.clone(),
         columns: vec![ForeignColumnDef {
+            attnum: None,
             name: format!("{FDW_NAME}_kolon"),
             type_name: "text".into(),
             not_null: false,

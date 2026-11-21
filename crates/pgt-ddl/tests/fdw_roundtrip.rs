@@ -125,7 +125,8 @@ fn norm_opts(v: &[GenericOption]) -> Vec<GenericOption> {
     v
 }
 
-/// Karşılaştırma biçimi: seçenek listeleri (kolonlarınki dahil) `norm_opts`, kolon `original = Some(ad)`.
+/// Karşılaştırma biçimi: seçenek listeleri (kolonlarınki dahil) `norm_opts`, kolon `original = Some(ad)`, kolon
+/// `attnum = None` (salt okunur yükleme alanı; beklenen tanımlarda yoktur, ayrıca sınanır).
 fn norm(d: &ObjectDef) -> ObjectDef {
     match d.clone() {
         ObjectDef::ForeignDataWrapper(mut x) => {
@@ -145,6 +146,7 @@ fn norm(d: &ObjectDef) -> ObjectDef {
             for c in &mut x.columns {
                 c.options = norm_opts(&c.options);
                 c.original = Some(c.name.clone());
+                c.attnum = None;
             }
             ObjectDef::ForeignTable(x)
         }
@@ -524,7 +526,7 @@ fn um(l: &ObjectDef) -> UserMappingDef {
 }
 
 fn col(name: &str, ty: &str) -> ForeignColumnDef {
-    ForeignColumnDef { name: name.into(), type_name: ty.into(), not_null: false, default: None, collation: None, options: vec![], original: None }
+    ForeignColumnDef { attnum: None, name: name.into(), type_name: ty.into(), not_null: false, default: None, collation: None, options: vec![], original: None }
 }
 
 fn ftable(schema: &str, name: &str, server: &str) -> ForeignTableDef {
@@ -644,6 +646,8 @@ async fn foreign_table_body(ts: TestServer) {
     let l = load_ok(&env, k, oid).await;
     let expected = ForeignTableDef { owner: Some(env.me.clone()), ..d.clone() };
     assert_eq!(norm(&l), norm(&ObjectDef::ForeignTable(expected)));
+    // `attnum` yüklemede dolar (Plan 40 odak eşlemesi).
+    assert_eq!(ftd(&l).columns.iter().map(|c| c.attnum).collect::<Vec<_>>(), [Some(1), Some(2)]);
     assert_noop(&env, &l);
     // Katalog sırası (b, a) korunur.
     let names: Vec<String> = ftd(&l).options.iter().map(|o| o.name.clone()).collect();
@@ -1171,3 +1175,60 @@ async fn secret_key_body(ts: TestServer) {
 }
 
 docker_test!(secret_key_test_matches_rust_rule, secret_key_body, "sk");
+
+/// Yükleyici SQL'leri (sabitler `load.rs`'de özel; aynı dosyalar). Kolon SQL'i PG 12'den önce ayrı sürümdür.
+const LOAD_FDW_SQL: &str = include_str!("../src/sql/load_fdw.sql");
+const LOAD_SERVER_SQL: &str = include_str!("../src/sql/load_foreign_server.sql");
+const LOAD_USER_MAPPING_SQL: &str = include_str!("../src/sql/load_user_mapping.sql");
+const LOAD_FOREIGN_TABLE_SQL: &str = include_str!("../src/sql/load_foreign_table.sql");
+const LOAD_FOREIGN_COLUMNS_SQL: &str = include_str!("../src/sql/load_foreign_table_columns.sql");
+const LOAD_FOREIGN_COLUMNS_PG10_SQL: &str = include_str!("../src/sql/load_foreign_table_columns.pg10.sql");
+
+/// Yükleyici SQL'ini doğrudan çalıştırır; `option_names` / `option_values` dizilerini (ilk satır) döndürür. Değerler
+/// yalnız NULL sınaması için okunur, hiçbir yere yazılmaz.
+async fn loader_options(env: &Env, sql: &str, oid: u32) -> Vec<(String, Option<String>)> {
+    let row = env.admin.query_one(sql, &[&oid]).await.unwrap();
+    let names: Vec<String> = row.get("option_names");
+    let values: Vec<Option<String>> = row.get("option_values");
+    assert_eq!(names.len(), values.len());
+    names.into_iter().zip(values).collect()
+}
+
+/// İnceleme M1'i ayırt eder: SQL'in kendisi sondaki boşluk/sekme/NBSP'li ve `password!` adlarının değerini NULL'a
+/// çevirmeli (ham değer istemciye hiç gelmemeli). Rust tarafı (`is_secret_key`, trim) değeri sonradan atsa da eski
+/// SQL yükleyici düzeyindeki `secret_key_body` sınamasını geçerdi; bu sınama geçmez.
+async fn secret_key_sql_body(ts: TestServer) {
+    let env = setup_in(&ts, PFX, "sq").await;
+    let cols_sql = if env.version >= 120000 { LOAD_FOREIGN_COLUMNS_SQL } else { LOAD_FOREIGN_COLUMNS_PG10_SQL };
+    for (i, name) in ["password ", "PassWord\t", "sslpassword\u{a0}", "password!"].into_iter().enumerate() {
+        let w = format!("pgt_fdw_sq{i}");
+        let q = quote_ident(name);
+        env.sql(&format!(
+            "CREATE FOREIGN DATA WRAPPER {w} OPTIONS ({q} '{MARKER}', keep 'k');
+             CREATE SERVER pgt_sq{i} FOREIGN DATA WRAPPER {w} OPTIONS ({q} '{MARKER}');
+             CREATE USER MAPPING FOR PUBLIC SERVER pgt_sq{i} OPTIONS ({q} '{MARKER}');
+             CREATE FOREIGN TABLE public.ft_sq{i} (a int OPTIONS ({q} '{MARKER}')) SERVER pgt_sq{i} OPTIONS ({q} '{MARKER}')"
+        ))
+        .await;
+        let t_oid = env.class_oid("public", &format!("ft_sq{i}")).await;
+        let cases = [
+            ("fdw", LOAD_FDW_SQL, fdw_oid(&env, &w).await),
+            ("server", LOAD_SERVER_SQL, server_oid(&env, &format!("pgt_sq{i}")).await),
+            ("user mapping", LOAD_USER_MAPPING_SQL, um_oid(&env, &format!("pgt_sq{i}"), None).await),
+            ("foreign table", LOAD_FOREIGN_TABLE_SQL, t_oid),
+            ("foreign kolon", cols_sql, t_oid),
+        ];
+        for (label, sql, oid) in cases {
+            let opts = loader_options(&env, sql, oid).await;
+            let secret: Vec<_> = opts.iter().filter(|(n, _)| n == name).collect();
+            assert_eq!(secret.len(), 1, "{i} {label}: gizli ad yüklenmeli");
+            assert!(secret[0].1.is_none(), "{i} {label}: gizli değer SQL'de NULL olmalı");
+            assert!(opts.iter().all(|(_, v)| v.as_deref() != Some(MARKER)), "{i} {label}");
+            if label == "fdw" {
+                assert!(opts.contains(&("keep".to_string(), Some("k".to_string()))), "{i}: gizli olmayan değer kalmalı");
+            }
+        }
+    }
+}
+
+docker_test!(secret_key_sql_nulls_value, secret_key_sql_body, "sq");

@@ -189,7 +189,7 @@ pub fn drop(d: &ForeignDataWrapperDef, cascade: bool) -> Result<Plan, Vec<FieldE
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::build::options::{PASSWORD_FIELD_MSG, SECRET_FORBIDDEN_MSG};
+    use crate::build::options::{EQUALS_IN_NAME_MSG, PASSWORD_FIELD_MSG, SECRET_FORBIDDEN_MSG};
     use crate::build::{alter as balter, assert_single_statements, create as bcreate, drop as bdrop, render};
     use crate::model::{GenericOption, ObjectDef};
 
@@ -315,6 +315,10 @@ mod tests {
         }
         let e = create_err(&ForeignDataWrapperDef { options: vec![opt("a", "1"), opt("a", "2")], ..f() });
         assert_eq!(e[0].0, "options[1].name");
+        // Adında `=`: `sslpassword=y` Forbidden kuralını atlatamaz.
+        let e = create_err(&ForeignDataWrapperDef { options: vec![opt("x", "1"), opt("sslpassword=y", MARKER)], ..f() });
+        assert_eq!(e, vec![("options[1].name".to_string(), EQUALS_IN_NAME_MSG.to_string())]);
+        assert!(!format!("{e:?}").contains(MARKER));
     }
 
     #[test]

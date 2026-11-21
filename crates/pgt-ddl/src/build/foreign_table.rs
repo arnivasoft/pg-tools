@@ -393,7 +393,7 @@ pub fn drop(d: &ForeignTableDef, cascade: bool) -> Result<Plan, Vec<FieldError>>
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::build::options::SECRET_FORBIDDEN_MSG;
+    use crate::build::options::{EQUALS_IN_NAME_MSG, SECRET_FORBIDDEN_MSG};
     use crate::build::{alter as balter, assert_single_statements, create as bcreate, drop as bdrop, render};
     use crate::model::{GenericOption, ObjectDef};
 
@@ -411,6 +411,7 @@ mod tests {
     }
     fn col(name: &str, ty: &str) -> ForeignColumnDef {
         ForeignColumnDef {
+            attnum: None,
             name: name.into(),
             type_name: ty.into(),
             not_null: false,
@@ -541,6 +542,12 @@ mod tests {
             one("columns[1].options[1].name", SECRET_FORBIDDEN_MSG)
         );
         assert_eq!(create_err(&ForeignTableDef { options: vec![opt("password", "p")], ..ft() }), one("options[0].name", SECRET_FORBIDDEN_MSG));
+        // Adında `=`: kolon ve tablo seçeneklerinde aynı ret.
+        assert_eq!(
+            create_err(&c(ForeignColumnDef { options: vec![opt("column_name=x", "p")], ..col("b", "int") })),
+            one("columns[1].options[0].name", EQUALS_IN_NAME_MSG)
+        );
+        assert_eq!(create_err(&ForeignTableDef { options: vec![opt("a=b", "v")], ..ft() }), one("options[0].name", EQUALS_IN_NAME_MSG));
         assert_eq!(paths(&create_err(&ForeignTableDef { schema: "pg_catalog".into(), name: "".into(), server: "".into(), ..ft() })), ["schema", "name", "server"]);
         assert_eq!(paths(&create_err(&ForeignTableDef { owner: s("a\nb"), comment: s("\0"), ..ft() })), ["owner", "comment"]);
         // Saldırı: varsayılan ifadeden çıkış.
@@ -714,6 +721,12 @@ mod tests {
             d.owner = None;
         });
         assert!(alter_ok(&l, &n).statements.is_empty());
+        // `attnum` (salt okunur yükleme alanı) üreticide yok sayılır: eski ya da yeni tarafta farklı olması fark değildir.
+        let numbered = with(&l, |d| d.columns.iter_mut().zip(1..).for_each(|(c, i)| c.attnum = Some(i)));
+        assert!(alter_ok(&numbered, &l).statements.is_empty());
+        assert!(alter_ok(&l, &numbered).statements.is_empty());
+        assert!(alter_ok(&numbered, &with(&numbered, |d| d.columns[0].attnum = Some(7))).statements.is_empty());
+        assert_eq!(create_ok(&numbered).statements[0].sql, create_ok(&l).statements[0].sql);
         // Yalnız yorum düzenlemesi: yüklü alışılmadık tip/varsayılan (düz `\`) doğrulanmaz.
         let odd = with(&l, |d| {
             d.columns[1].default = s("'a\\b'");

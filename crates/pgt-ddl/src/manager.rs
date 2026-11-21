@@ -133,7 +133,8 @@ pub struct ApplyOptions {
     pub confirmed: bool,
     /// Üretim sunucusunda veri kaybı olan plan için ek (ad yazarak) onay.
     pub confirmed_production: bool,
-    /// Rol parolası (`PasswordChange::Set`); yalnızca uygulamada gelir, `Debug`/`Serialize` değeri yazmaz.
+    /// Rol parolası ya da gizli seçenek değeri (Server/User Mapping `password`; `PasswordChange::Set`); yalnızca
+    /// uygulamada gelir, `Debug`/`Serialize` değeri yazmaz.
     #[serde(default)]
     #[ts(type = "string | null")]
     pub password: Option<Secret>,
@@ -417,7 +418,8 @@ pub const SERVER_USAGE_HINT: &str =
 /// Plan 39a Karar 15: user mapping yetkisizliği (42501).
 pub const USER_MAPPING_PRIVILEGE_HINT: &str =
     "Kullanıcı eşlemesi için server'ın sahibi olmanız ya da kendi rolünüz için server üzerinde USAGE yetkiniz olmalı.";
-/// Plan 39a Karar 15: FDW/server silmede bağlı nesneler (2BP01).
+/// Plan 39a Karar 15: FDW/server silmede bağlı nesneler (2BP01). PG burada her zaman kendi (CASCADE öneren) ipucunu
+/// verir; bu yüzden `override_hint_for`'da onun yerine geçer.
 pub const FDW_DEPENDENTS_HINT: &str = "Bu nesneye bağlı server, user mapping ya da foreign table var; önce onları silin ya da \
      CASCADE kullanın (bağlı nesneler de silinir).";
 /// Plan 39a Karar 15: FDW doğrulayıcısının tanımadığı seçenek (HV00D; Task 6'da Docker'da sabitlendi).
@@ -879,8 +881,6 @@ fn hint_for(kind: ObjectKind, op: &str, ctx: HintCtx, sql: &str, code: &str) -> 
         {
             USER_MAPPING_PRIVILEGE_HINT
         }
-        ("2BP01", ObjectKind::ForeignDataWrapper) if sql.starts_with("DROP FOREIGN DATA WRAPPER ") => FDW_DEPENDENTS_HINT,
-        ("2BP01", ObjectKind::ForeignServer) if sql.starts_with("DROP SERVER ") => FDW_DEPENDENTS_HINT,
         ("HV00D", ObjectKind::ForeignDataWrapper | ObjectKind::ForeignServer | ObjectKind::UserMapping | ObjectKind::ForeignTable) => {
             FDW_OPTION_HINT
         }
@@ -915,6 +915,10 @@ fn override_hint_for(kind: ObjectKind, op: &str, sql: &str, code: &str, pg_hint:
         }
         ("2BP01", ObjectKind::Type) if op == "alter" && sql.starts_with("ALTER TYPE ") && sql.contains(" ATTRIBUTE ") => TYPED_TABLE_HINT,
         ("42P13", _) if routine && pg_hint && sql.starts_with("CREATE OR REPLACE ") => OR_REPLACE_HINT,
+        // Plan 39a Karar 15: PG 2BP01'de her zaman İngilizce CASCADE ipucu verir; Türkçe karşılığı (bağlı nesnelerin de
+        // silineceği uyarısıyla) geçer. Tür + başarısız ifade birlikte eşleşmeli.
+        ("2BP01", ObjectKind::ForeignDataWrapper) if sql.starts_with("DROP FOREIGN DATA WRAPPER ") => FDW_DEPENDENTS_HINT,
+        ("2BP01", ObjectKind::ForeignServer) if sql.starts_with("DROP SERVER ") => FDW_DEPENDENTS_HINT,
         _ => return None,
     })
 }
@@ -924,22 +928,31 @@ fn override_hint_for(kind: ObjectKind, op: &str, sql: &str, code: &str, pg_hint:
 /// doğrulayıcı izi taşıyorsa sabit iletiyle değiştirilir (savunma; konum zaten `None`).
 #[cfg(test)]
 pub(crate) fn failure_payload_for(kind: ObjectKind, op: &str, failed: Option<&Statement>, committed: u32, e: &Error) -> ErrorPayload {
-    failure_payload_with(kind, op, HintCtx::default(), failed, committed, e)
+    failure_payload_with(kind, op, HintCtx::default(), false, failed, committed, e)
 }
 
-/// `failure_payload_for` + istek bağlamı (`HintCtx`).
+/// Rol dışı gizli değer yükü sabitlenmeli mi: başarısız ifade gizli ya da plan gizli değer planı (`secret_plan`).
+/// NOTICE süzgeci gibi plan genelindedir (Task 7 incelemesi: iletiler plan genelinde sabitlenirken hata yükü yalnız
+/// gizli ifadede sabitleniyordu); rol planı (SCRAM doğrulayıcısı yolu) etkilenmez.
+fn scrub_secret_payload(kind: ObjectKind, secret: bool, failed: Option<&Statement>) -> bool {
+    kind != ObjectKind::Role && (secret || failed.is_some_and(|s| s.redacted))
+}
+
+/// `failure_payload_for` + istek bağlamı (`HintCtx`) ve planın gizli değer planı olup olmadığı (`secret`).
 pub(crate) fn failure_payload_with(
     kind: ObjectKind,
     op: &str,
     ctx: HintCtx,
+    secret: bool,
     failed: Option<&Statement>,
     committed: u32,
     e: &Error,
 ) -> ErrorPayload {
     let mut p = apply::failure_payload(e);
-    if failed.is_some_and(|s| s.redacted) && kind != ObjectKind::Role {
+    if scrub_secret_payload(kind, secret, failed) {
         // Plan 39a Karar 7: rol dışı gizli ifade düz metin değer taşır; sunucu iletisi/ayrıntısı/ipucu onu (ya da
-        // seçenek/bağlantı parçalarını) yankılayabilir → her zaman sabit ileti. Kural ipucu aşağıda yine eklenir.
+        // seçenek/bağlantı parçalarını) yankılayabilir → her zaman sabit ileti. Gizli değer planında başarısız ifade
+        // gizli olmasa da aynı kural (NOTICE süzgeciyle tutarlı). Kural ipucu aşağıda yine eklenir.
         p.message = SECRET_FAILURE_MESSAGE.into();
         p.detail = None;
         p.hint = None;
@@ -965,10 +978,11 @@ pub(crate) fn failure_payload_with(
 }
 
 /// Sonucu belirsiz başarısızlığın yükü (`apply::unknown_outcome_payload`: sabit "sonuç belirsiz" ipucu). Savunma
-/// (Task 3 incelemesi): rol dışı gizli ifadede `failure_payload_with` ile aynı kural — ileti sabit, `detail` silinir.
-fn unknown_payload_for(kind: ObjectKind, failed: Option<&Statement>, e: &Error) -> ErrorPayload {
+/// (Task 3 incelemesi): rol dışı gizli ifadede ya da gizli değer planında `failure_payload_with` ile aynı kural —
+/// ileti sabit, `detail` silinir.
+fn unknown_payload_for(kind: ObjectKind, secret: bool, failed: Option<&Statement>, e: &Error) -> ErrorPayload {
     let mut p = apply::unknown_outcome_payload(e);
-    if failed.is_some_and(|s| s.redacted) && kind != ObjectKind::Role {
+    if scrub_secret_payload(kind, secret, failed) {
         p.message = SECRET_FAILURE_MESSAGE.into();
         p.detail = None;
     }
@@ -1307,7 +1321,8 @@ impl DdlManager {
         let messages = messages.finish();
         // Rol dışı gizli değer planında iletiler ifadeye bağlanamaz (tek akış); değeri yankılayabilecekleri için
         // (ör. `current_query()` yazdıran event trigger) metinleri sabitlenir.
-        let messages = if secret_plan(kind, statements) { scrub_secret_messages(messages) } else { messages };
+        let secret = secret_plan(kind, statements);
+        let messages = if secret { scrub_secret_messages(messages) } else { messages };
         // Arada (ör. Gezgin yenilemesi) açılmış bağlantı ve eski ad önbelleği de bırakılır.
         for &oid in &release {
             self.mgr.release_database(server, oid).await;
@@ -1350,9 +1365,9 @@ impl DdlManager {
                 let failed = statements.get(failed_index as usize);
                 let position = if failed.is_some_and(|s| s.redacted) { None } else { position };
                 let error = if outcome_unknown {
-                    unknown_payload_for(kind, failed, &error)
+                    unknown_payload_for(kind, secret, failed, &error)
                 } else {
-                    failure_payload_with(kind, op, hint, failed, committed, &error)
+                    failure_payload_with(kind, op, hint, secret, failed, committed, &error)
                 };
                 // Kısmi uygulama: oluşturulan/yeniden adlandırılan nesne yine de bulunur (ör. CREATE DATABASE kalıcı).
                 let created = match created_after_failure(&created, committed) {
@@ -3573,7 +3588,7 @@ mod tests {
         let h = |k, op: &str, sql: &str, code: &str| hint_for(k, op, none, sql, code);
         let (w, s, m, t) = (ObjectKind::ForeignDataWrapper, ObjectKind::ForeignServer, ObjectKind::UserMapping, ObjectKind::ForeignTable);
         type Case<'a> = (ObjectKind, &'a str, &'a str, &'a str, Option<&'a str>);
-        let cases: [Case; 20] = [
+        let cases: [Case; 18] = [
             (w, "create", "CREATE FOREIGN DATA WRAPPER w", "42501", Some(FDW_SUPERUSER_HINT)),
             (w, "alter", "ALTER FOREIGN DATA WRAPPER w OPTIONS (ADD a '1')", "42501", Some(FDW_SUPERUSER_HINT)),
             // COMMENT/OWNER gibi diğer FDW ifadeleri genel yetki ipucunu alır.
@@ -3583,9 +3598,7 @@ mod tests {
             (m, "create", "CREATE USER MAPPING FOR PUBLIC SERVER s", "42501", Some(USER_MAPPING_PRIVILEGE_HINT)),
             (m, "alter", "ALTER USER MAPPING FOR r SERVER s OPTIONS (ADD user 'u')", "42501", Some(USER_MAPPING_PRIVILEGE_HINT)),
             (m, "drop", "DROP USER MAPPING FOR r SERVER s", "42501", Some(USER_MAPPING_PRIVILEGE_HINT)),
-            (w, "drop", "DROP FOREIGN DATA WRAPPER w", "2BP01", Some(FDW_DEPENDENTS_HINT)),
-            (s, "drop", "DROP SERVER s", "2BP01", Some(FDW_DEPENDENTS_HINT)),
-            // Aynı kod başka türün ifadesinde ipucu almaz.
+            // 2BP01 FDW/server silmesi `override_hint_for`'dadır (aşağıda); aynı kod başka türün ifadesinde ipucu almaz.
             (t, "drop", "DROP FOREIGN TABLE public.t", "2BP01", None),
             (s, "drop", "DROP FOREIGN DATA WRAPPER w", "2BP01", None),
             (w, "create", "CREATE FOREIGN DATA WRAPPER w OPTIONS (x '1')", "HV00D", Some(FDW_OPTION_HINT)),
@@ -3605,6 +3618,19 @@ mod tests {
             let p = failure_payload_for(kind, op, Some(&st), 0, &q(code, Some("pg")));
             assert_eq!(p.hint.as_deref(), Some("pg"), "{kind:?} {code} {sql}");
         }
+        // 2BP01 FDW/server silmesi: PG her zaman kendi CASCADE ipucunu verir; Türkçe ipucu onun yerine geçer (PG ipucu
+        // yokken de eklenir). Başka türün ifadesinde PG ipucu korunur.
+        for (kind, sql) in [(w, "DROP FOREIGN DATA WRAPPER w"), (s, "DROP SERVER s"), (s, "DROP SERVER s CASCADE")] {
+            assert_eq!(hint_for(kind, "drop", none, sql, "2BP01"), None, "{sql}");
+            for pg in [Some("Use DROP ... CASCADE to drop the dependent objects too."), None] {
+                let p = failure_payload_for(kind, "drop", Some(&stmt(sql, false)), 0, &q("2BP01", pg));
+                assert_eq!(p.hint.as_deref(), Some(FDW_DEPENDENTS_HINT), "{kind:?} {sql} {pg:?}");
+            }
+        }
+        for (kind, sql) in [(t, "DROP FOREIGN TABLE public.t"), (s, "DROP FOREIGN DATA WRAPPER w"), (w, "DROP SERVER s")] {
+            let p = failure_payload_for(kind, "drop", Some(&stmt(sql, false)), 0, &q("2BP01", Some("pg")));
+            assert_eq!(p.hint.as_deref(), Some("pg"), "{kind:?} {sql}");
+        }
         // Gizli ifade hatası: PG ipucu (değeri yankılayabilir) silinir, kural ipucu yine eklenir; ileti sabit.
         let secret = secret_stmt("ALTER SERVER s OPTIONS (ADD password ********)");
         let e = Error::Query {
@@ -3619,6 +3645,35 @@ mod tests {
         for t in [FDW_SUPERUSER_HINT, SERVER_USAGE_HINT, USER_MAPPING_PRIVILEGE_HINT, FDW_DEPENDENTS_HINT, FDW_OPTION_HINT] {
             assert!(!t.contains(MARKER) && !t.is_empty());
         }
+    }
+
+    #[test]
+    fn secret_plan_scrubs_every_failing_statement_payload() {
+        // Gizli değer planında (NOTICE süzgeci gibi plan genelinde) gizli OLMAYAN başarısız ifadenin yükü de sabitlenir:
+        // ileti sabit, detail/PG ipucu silinir; kural ipucu yine eklenir.
+        let plain = stmt("CREATE SERVER s FOREIGN DATA WRAPPER w", false);
+        let e = Error::Query {
+            sqlstate: Some("HV00D".into()),
+            message: format!("invalid option {MARKER}"),
+            detail: Some(format!("detay {MARKER}")),
+            hint: Some(format!("Valid options: {MARKER}")),
+        };
+        for kind in [ObjectKind::ForeignServer, ObjectKind::UserMapping] {
+            let p = failure_payload_with(kind, "create", HintCtx::default(), true, Some(&plain), 0, &e);
+            assert_eq!((p.message.as_str(), p.detail.as_deref(), p.hint.as_deref()), (SECRET_FAILURE_MESSAGE, None, Some(FDW_OPTION_HINT)), "{kind:?}");
+            assert!(!format!("{p:?}").contains(MARKER));
+            let p = unknown_payload_for(kind, true, Some(&plain), &e);
+            assert_eq!((p.message.as_str(), p.detail.as_deref()), (SECRET_FAILURE_MESSAGE, None), "{kind:?}");
+            assert!(!format!("{p:?}").contains(MARKER));
+            // Gizli değer planı değilse ileti olduğu gibi kalır.
+            let p = failure_payload_with(kind, "create", HintCtx::default(), false, Some(&plain), 0, &e);
+            assert_eq!(p.message, format!("invalid option {MARKER}"));
+            assert_eq!(unknown_payload_for(kind, false, Some(&plain), &e).message, format!("invalid option {MARKER}"));
+        }
+        // Rol planı etkilenmez (`secret_plan` rolde zaten `false`; savunma: bayrak gelse bile).
+        let p = failure_payload_with(ObjectKind::Role, "alter", HintCtx::default(), true, Some(&plain), 0, &e);
+        assert_eq!((p.message, p.detail), (format!("invalid option {MARKER}"), Some(format!("detay {MARKER}"))));
+        assert_eq!(unknown_payload_for(ObjectKind::Role, true, Some(&plain), &e).message, format!("invalid option {MARKER}"));
     }
 
     #[test]
@@ -3688,12 +3743,12 @@ mod tests {
         };
         assert!(!serde_json::to_string(&outcome).unwrap().contains(MARKER) && !format!("{outcome:?}").contains(MARKER), "sonuçta değer var");
         // Sonucu belirsiz kol da (savunma) gizli ifadede sabit ileti verir; rol ve gizli olmayan ifade değişmez.
-        let p = unknown_payload_for(ObjectKind::UserMapping, Some(&redacted), &e);
+        let p = unknown_payload_for(ObjectKind::UserMapping, false, Some(&redacted), &e);
         assert_eq!((p.message.as_str(), p.detail.as_deref()), (SECRET_FAILURE_MESSAGE, None));
         assert!(p.hint.is_some() && !format!("{p:?}").contains(MARKER), "{p:?}");
-        let p = unknown_payload_for(ObjectKind::UserMapping, Some(&stmt("CREATE USER MAPPING FOR PUBLIC SERVER s", false)), &e);
+        let p = unknown_payload_for(ObjectKind::UserMapping, false, Some(&stmt("CREATE USER MAPPING FOR PUBLIC SERVER s", false)), &e);
         assert_eq!(p.message, MARKER);
-        let p = unknown_payload_for(ObjectKind::Role, Some(&redacted), &e);
+        let p = unknown_payload_for(ObjectKind::Role, false, Some(&redacted), &e);
         assert_eq!(p.message, MARKER);
     }
 
@@ -3806,7 +3861,7 @@ mod tests {
             (ObjectKind::Trigger, "drop", "DROP TRIGGER t ON public.x", "2BP01", none, None),
         ];
         for (kind, op, sql, code, ctx, want) in cases {
-            let p = failure_payload_with(kind, op, ctx, Some(&stmt(sql, false)), 0, &q(code, None));
+            let p = failure_payload_with(kind, op, ctx, false, Some(&stmt(sql, false)), 0, &q(code, None));
             assert_eq!(p.hint.as_deref(), want, "{kind:?} {op} {code} {sql}");
         }
         // PG'nin kendi ipucu: CASCADE ya da SQL öneren ipuçları bu akışlarda yanıltıcıdır → bizimki geçer; diğerleri korunur.
@@ -3816,10 +3871,10 @@ mod tests {
             (ObjectKind::Function, "alter", "CREATE OR REPLACE FUNCTION public.f() RETURNS void", "42P13", OR_REPLACE_HINT),
             (ObjectKind::Procedure, "alter", "CREATE OR REPLACE PROCEDURE public.p()", "42P13", OR_REPLACE_HINT),
         ] {
-            let p = failure_payload_with(kind, op, none, Some(&stmt(sql, false)), 0, &q(code, Some("Use CASCADE")));
+            let p = failure_payload_with(kind, op, none, false, Some(&stmt(sql, false)), 0, &q(code, Some("Use CASCADE")));
             assert_eq!(p.hint.as_deref(), Some(want), "{kind:?} {code}");
         }
-        let p = failure_payload_with(ObjectKind::Function, "drop", none, Some(&stmt("DROP FUNCTION f()", false)), 0, &q("2BP01", Some("pg")));
+        let p = failure_payload_with(ObjectKind::Function, "drop", none, false, Some(&stmt("DROP FUNCTION f()", false)), 0, &q("2BP01", Some("pg")));
         assert_eq!(p.hint.as_deref(), Some("pg"));
         // İpuçları SQL/ad/değer taşımaz.
         for h in [ROUTINE_REBUILD_DEPENDENTS_HINT, OR_REPLACE_HINT, ROUTINE_KIND_HINT, TYPED_TABLE_HINT, TYPE_COLUMN_RETYPE_HINT, LEAKPROOF_HINT] {

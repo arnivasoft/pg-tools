@@ -2041,6 +2041,7 @@ fn parse_foreign_table((head, cols): (Vec<Row>, Vec<Row>)) -> Result<ObjectDef> 
             }
             let (options, _) = loaded_options(c, false, &mut unsupported);
             ForeignColumnDef {
+                attnum: Some(c.get("attnum")),
                 original: Some(name.clone()),
                 name,
                 type_name: lossy(c, "type_name"),
