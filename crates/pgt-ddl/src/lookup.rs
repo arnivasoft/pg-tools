@@ -65,6 +65,14 @@ pub enum LookupRequest {
         #[ts(type = "number")]
         parent_oid: u32,
     },
+    /// FDW handler fonksiyonları (Plan 39a; dönüşü `fdw_handler`, argümansız): value = fonksiyon adı, detail = şema.
+    /// Veritabanı kapsamlı, en çok 5000.
+    FdwHandlers,
+    /// FDW doğrulayıcı fonksiyonları (Plan 39a; argümanlar `(text[], oid)`): value = fonksiyon adı, detail = şema.
+    /// Veritabanı kapsamlı, en çok 5000.
+    FdwValidators,
+    /// Foreign server'lar (Plan 39a; foreign table seçicisi): value = server adı, detail = FDW adı. Veritabanı kapsamlı.
+    ForeignServers,
 }
 
 impl LookupRequest {
@@ -225,6 +233,10 @@ pub(crate) async fn lookup_at(mgr: &ConnectionManager, server: Uuid, target: Tar
         LookupRequest::Languages => items(&fetch(mgr, server, db, &LANGUAGES, vec![]).await?),
         LookupRequest::TriggerFunctions { schema } => items(&fetch(mgr, server, db, &TRIGGER_FUNCTIONS, vec![schema]).await?),
         LookupRequest::AttachableTables { parent_oid } => items(&fetch(mgr, server, db, &ATTACHABLE_TABLES, vec![Some(parent_oid.to_string())]).await?),
+        // Geçici: gövdeler Task 6'da (Plan 39a).
+        LookupRequest::FdwHandlers | LookupRequest::FdwValidators | LookupRequest::ForeignServers => {
+            return Err(pgt_core::Error::Invalid("henüz desteklenmiyor".to_string()));
+        }
     })
 }
 
@@ -255,6 +267,9 @@ mod tests {
             ("encodings", LookupRequest::Encodings),
             ("template_databases", LookupRequest::TemplateDatabases),
             ("settings", LookupRequest::Settings),
+            ("fdw_handlers", LookupRequest::FdwHandlers),
+            ("fdw_validators", LookupRequest::FdwValidators),
+            ("foreign_servers", LookupRequest::ForeignServers),
         ] {
             assert_eq!(serde_json::to_value(&req).unwrap(), serde_json::json!({ "kind": kind }));
         }
@@ -285,6 +300,9 @@ mod tests {
             LookupRequest::TriggerFunctions { schema: None },
             LookupRequest::TriggerFunctions { schema: Some("app".into()) },
             LookupRequest::AttachableTables { parent_oid: 5 },
+            LookupRequest::FdwHandlers,
+            LookupRequest::FdwValidators,
+            LookupRequest::ForeignServers,
         ];
         assert!(!per_db.iter().any(LookupRequest::server_wide));
     }

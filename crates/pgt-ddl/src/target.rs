@@ -8,6 +8,9 @@
 //! Fonksiyon `…/sch:S/fn:F`, procedure `proc:P`, trigger fonksiyonu `tfn:F` (Function), tip `typ:T`, domain `dom:D`
 //! (koleksiyonları `functions`/`procedures`/`trigfuncs`/`types`/`domains`; `trigfuncs`'tan oluşturma `preset` taşır);
 //! trigger `…/tbl:T/trg:G` (bölüm tablosu dahil; koleksiyonu `triggers`, oluşturmada `tableOid = T`).
+//! FDW ailesi (Plan 39a): FDW `db:D/fdw:F` (koleksiyonu `fdws`), server `db:D/fdw:F/fsrv:S` (koleksiyonu `fservers`,
+//! oluşturmada `parentOid = F`), user mapping `…/fsrv:S/um:U` (koleksiyonu `umaps`, oluşturmada `parentOid = S`),
+//! foreign table `…/sch:N/ftbl:O` (koleksiyonu `ftables`) ve kolonu `…/ftbl:O/col:A` (foreign table'ı `focus` ile).
 //! Görünüm/materialized view kolonları ve diğer her düğüm boştur.
 
 use pgt_catalog::node::{Coll, NodeId, Seg};
@@ -87,6 +90,35 @@ fn table_at(path: &[Seg], i: usize) -> Option<u32> {
     }
 }
 
+/// `path[i]` geçerli konumdaki FDW mi: veritabanının hemen altında.
+fn fdw_at(path: &[Seg], i: usize) -> Option<u32> {
+    match (path.get(i), i.checked_sub(1).and_then(|p| path.get(p))) {
+        (Some(Seg::ForeignDataWrapper(f)), Some(Seg::Db(_))) => Some(*f),
+        _ => None,
+    }
+}
+
+/// `path[i]` geçerli konumdaki server mı: geçerli konumdaki bir FDW'nin hemen altında.
+fn server_at(path: &[Seg], i: usize) -> Option<u32> {
+    match path.get(i) {
+        Some(Seg::ForeignServer(s)) if i.checked_sub(1).and_then(|p| fdw_at(path, p)).is_some() => Some(*s),
+        _ => None,
+    }
+}
+
+/// `path[i]` geçerli konumdaki foreign table mı: şemanın hemen altında.
+fn foreign_table_at(path: &[Seg], i: usize) -> Option<u32> {
+    match (path.get(i), i.checked_sub(1).and_then(|p| path.get(p))) {
+        (Some(Seg::ForeignTable(t)), Some(Seg::Schema(_))) => Some(*t),
+        _ => None,
+    }
+}
+
+/// "Yeni …" bağlamı: üst nesneli oluşturma (Server → FDW oid'i, User Mapping → server oid'i).
+fn create_with_parent(kind: ObjectKind, parent_oid: u32) -> Option<DdlCreate> {
+    Some(DdlCreate { kind, context: CreateContext { schema_oid: None, table_oid: None, parent_oid: Some(parent_oid) }, preset: None })
+}
+
 /// Düğüm kimliğini çözer; bozuk kimlik ya da sunucuya ait olmayan (kök/grup) düğüm → `Error::Invalid`.
 pub fn target_of(node_id: &str) -> Result<DdlTarget> {
     let id = NodeId::parse(node_id)?;
@@ -96,11 +128,16 @@ pub fn target_of(node_id: &str) -> Result<DdlTarget> {
     let database_oid = path.iter().find_map(|s| if let Seg::Db(o) = s { Some(*o) } else { None });
     let mut t = DdlTarget { server_id: server, database_oid, object: None, create: None, focus: None, refresh_node_id: None, partition: None, tables_refresh_node_id: None };
     let obj = |kind, oid| Some(ObjectRef { kind, oid });
-    let create = |kind, schema_oid, table_oid| Some(DdlCreate { kind, context: CreateContext { schema_oid, table_oid }, preset: None });
+    let create =
+        |kind, schema_oid, table_oid| Some(DdlCreate { kind, context: CreateContext { schema_oid, table_oid, parent_oid: None }, preset: None });
     let last = path.len().checked_sub(1);
     let prev = path.len().checked_sub(2).map(|i| path[i]);
     // Üst tablo (kolon/kısıt düğümünün hemen üstündeki, ağaçta geçerli konumdaki tablo).
     let parent_table = path.len().checked_sub(2).and_then(|i| table_at(path, i));
+    // Üst nesneler: koleksiyonun ya da nesnenin hemen üstündeki, ağaçta geçerli konumdaki FDW / server / foreign table.
+    let parent_fdw = path.len().checked_sub(2).and_then(|i| fdw_at(path, i));
+    let parent_server = path.len().checked_sub(2).and_then(|i| server_at(path, i));
+    let parent_foreign_table = path.len().checked_sub(2).and_then(|i| foreign_table_at(path, i));
     match path.last().copied() {
         Some(Seg::Schema(oid)) => t.object = obj(ObjectKind::Schema, oid),
         Some(Seg::Sequence(oid)) => t.object = obj(ObjectKind::Sequence, oid),
@@ -119,6 +156,9 @@ pub fn target_of(node_id: &str) -> Result<DdlTarget> {
         Some(Seg::Column(attnum)) if attnum > 0 => {
             if let Some(tbl) = parent_table {
                 t.object = obj(ObjectKind::Table, tbl);
+                t.focus = Some(DdlFocus::Column { id: attnum as u32 });
+            } else if let Some(ft) = parent_foreign_table {
+                t.object = obj(ObjectKind::ForeignTable, ft);
                 t.focus = Some(DdlFocus::Column { id: attnum as u32 });
             }
         }
@@ -209,6 +249,46 @@ pub fn target_of(node_id: &str) -> Result<DdlTarget> {
                 t.create = create(ObjectKind::Partition, Some(s), Some(tbl));
             }
         }
+        // FDW ailesi (Plan 39a): FDW veritabanı altında, server FDW altında, user mapping server altında.
+        Some(Seg::ForeignDataWrapper(_)) => {
+            if let Some(f) = last.and_then(|i| fdw_at(path, i)) {
+                t.object = obj(ObjectKind::ForeignDataWrapper, f);
+            }
+        }
+        Some(Seg::Coll(Coll::ForeignDataWrappers)) if matches!(prev, Some(Seg::Db(_))) => {
+            t.create = create(ObjectKind::ForeignDataWrapper, None, None)
+        }
+        Some(Seg::ForeignServer(_)) => {
+            if let Some(s) = last.and_then(|i| server_at(path, i)) {
+                t.object = obj(ObjectKind::ForeignServer, s);
+            }
+        }
+        Some(Seg::Coll(Coll::ForeignServers)) => {
+            if let Some(f) = parent_fdw {
+                t.create = create_with_parent(ObjectKind::ForeignServer, f);
+            }
+        }
+        Some(Seg::UserMapping(oid)) => {
+            if parent_server.is_some() {
+                t.object = obj(ObjectKind::UserMapping, oid);
+            }
+        }
+        Some(Seg::Coll(Coll::UserMappings)) => {
+            if let Some(s) = parent_server {
+                t.create = create_with_parent(ObjectKind::UserMapping, s);
+            }
+        }
+        // Foreign table: yalnızca şema altında.
+        Some(Seg::ForeignTable(_)) => {
+            if let Some(ft) = last.and_then(|i| foreign_table_at(path, i)) {
+                t.object = obj(ObjectKind::ForeignTable, ft);
+            }
+        }
+        Some(Seg::Coll(Coll::ForeignTables)) => {
+            if let Some(Seg::Schema(s)) = prev {
+                t.create = create(ObjectKind::ForeignTable, Some(s), None);
+            }
+        }
         Some(Seg::Coll(Coll::Indexes)) => {
             // Şema, yoldaki en yakın `Schema` parçasıdır; tablo koleksiyonun hemen üstündeki parçadır.
             if let Some(Seg::Table(tbl)) = prev
@@ -274,6 +354,10 @@ pub fn target_of(node_id: &str) -> Result<DdlTarget> {
             ObjectKind::Tablespace => Coll::Tablespaces,
             // Hedef eşlemesi bölümü `Table` olarak verir; `Partition` yalnızca `partition` alanında.
             ObjectKind::Partition => Coll::Partitions,
+            ObjectKind::ForeignDataWrapper => Coll::ForeignDataWrappers,
+            ObjectKind::ForeignServer => Coll::ForeignServers,
+            ObjectKind::UserMapping => Coll::UserMappings,
+            ObjectKind::ForeignTable => Coll::ForeignTables,
         };
         t.refresh_node_id = Some(id.parent().child(Seg::Coll(coll)).to_string());
     }
@@ -300,7 +384,56 @@ mod tests {
         Some(ObjectRef { kind, oid })
     }
     fn cr(kind: ObjectKind, schema_oid: Option<u32>, table_oid: Option<u32>) -> Option<DdlCreate> {
-        Some(DdlCreate { kind, context: CreateContext { schema_oid, table_oid }, preset: None })
+        Some(DdlCreate { kind, context: CreateContext { schema_oid, table_oid, parent_oid: None }, preset: None })
+    }
+
+    #[test]
+    fn fdw_family_nodes() {
+        let s = |p: &str| Some(format!("srv:{U}/{p}"));
+        // (düğüm, nesne, oluşturma, odak, yenilenecek düğüm)
+        let cases = [
+            ("db:5/fdws", None, cr(ObjectKind::ForeignDataWrapper, None, None), None, s("db:5/fdws")),
+            ("db:5/fdw:1", obj(ObjectKind::ForeignDataWrapper, 1), None, None, s("db:5/fdws")),
+            ("db:5/fdw:1/fservers", None, create_with_parent(ObjectKind::ForeignServer, 1), None, s("db:5/fdw:1/fservers")),
+            ("db:5/fdw:1/fsrv:2", obj(ObjectKind::ForeignServer, 2), None, None, s("db:5/fdw:1/fservers")),
+            ("db:5/fdw:1/fsrv:2/umaps", None, create_with_parent(ObjectKind::UserMapping, 2), None, s("db:5/fdw:1/fsrv:2/umaps")),
+            ("db:5/fdw:1/fsrv:2/um:3", obj(ObjectKind::UserMapping, 3), None, None, s("db:5/fdw:1/fsrv:2/umaps")),
+            ("db:5/sch:2200/ftables", None, cr(ObjectKind::ForeignTable, Some(2200), None), None, s("db:5/sch:2200/ftables")),
+            ("db:5/sch:2200/ftbl:4", obj(ObjectKind::ForeignTable, 4), None, None, s("db:5/sch:2200/ftables")),
+            (
+                "db:5/sch:2200/ftbl:4/col:1",
+                obj(ObjectKind::ForeignTable, 4),
+                None,
+                Some(DdlFocus::Column { id: 1 }),
+                s("db:5/sch:2200/ftbl:4"),
+            ),
+        ];
+        for (p, object, create, focus, refresh) in cases {
+            let x = t(p);
+            assert_eq!((x.object, x.create, x.focus, x.database_oid), (object, create, focus, Some(5)), "{p}");
+            assert_eq!((x.partition, x.tables_refresh_node_id), (None, None), "{p}");
+            assert_eq!(x.refresh_node_id, refresh, "{p}");
+            let id = x.refresh_node_id.unwrap();
+            assert_eq!(NodeId::parse(&id).unwrap().to_string(), id, "{p}");
+        }
+        // Yardımcı: yalnızca `parentOid` dolu.
+        assert_eq!(
+            create_with_parent(ObjectKind::ForeignServer, 7).unwrap().context,
+            CreateContext { schema_oid: None, table_oid: None, parent_oid: Some(7) }
+        );
+    }
+
+    #[test]
+    fn parent_oid_is_serialized_only_when_set() {
+        let v = serde_json::to_value(t("db:5/fdw:1/fservers")).unwrap();
+        assert_eq!(
+            v["create"],
+            serde_json::json!({"kind": "foreign_server", "context": {"schemaOid": null, "tableOid": null, "parentOid": 1}, "preset": null})
+        );
+        let v = serde_json::to_value(t("db:5/fdw:1/fsrv:2/umaps")).unwrap();
+        assert_eq!((v["create"]["kind"].clone(), v["create"]["context"]["parentOid"].clone()), (serde_json::json!("user_mapping"), serde_json::json!(2)));
+        let v = serde_json::to_value(t("db:5/sch:2200/ftables")).unwrap();
+        assert_eq!(v["create"], serde_json::json!({"kind": "foreign_table", "context": {"schemaOid": 2200, "tableOid": null}, "preset": null}));
     }
 
     #[test]
@@ -309,7 +442,7 @@ mod tests {
         let s = |p: &str| Some(format!("srv:{U}/{p}"));
         let trig_fn = Some(DdlCreate {
             kind: ObjectKind::Function,
-            context: CreateContext { schema_oid: Some(2200), table_oid: None },
+            context: CreateContext { schema_oid: Some(2200), table_oid: None, parent_oid: None },
             preset: Some(CreatePreset::TriggerFunction),
         });
         let cases = [
@@ -577,21 +710,37 @@ mod tests {
             "",
             "db:5/sch:2200/tbl:24576/columns",
             "db:5/sch:2200/tbl:24576/constraints",
-            // FDW / server / user mapping / foreign table / publication / subscription (Plan 38) designer hedefi üretmez.
-            "db:5/fdws",
-            "db:5/fdw:1",
-            "db:5/fdw:1/fservers",
-            "db:5/fdw:1/fsrv:2",
-            "db:5/fdw:1/fsrv:2/umaps",
-            "db:5/fdw:1/fsrv:2/um:3",
-            "db:5/sch:2200/ftables",
-            "db:5/sch:2200/ftbl:4",
+            // Foreign table kolon koleksiyonu ve publication / subscription (Plan 39b) designer hedefi üretmez.
             "db:5/sch:2200/ftbl:4/columns",
-            "db:5/sch:2200/ftbl:4/col:1",
             "db:5/pubs",
             "db:5/pub:5",
             "db:5/subs",
             "db:5/sub:6",
+            // FDW ailesi yalnızca geçerli konumda: server FDW altında, mapping server altında, foreign table şema altında.
+            "db:5/fsrv:2",
+            "db:5/um:3",
+            "db:5/fdw:1/um:3",
+            "db:5/ftbl:4",
+            "db:5/sch:2200/fdws",
+            "db:5/sch:2200/ftbl:4/col:0",
+            "fdw:1",
+            "fdws",
+            "db:5/sch:2200/fdw:1",
+            "db:5/sch:2200/fdw:1/fsrv:2",
+            "db:5/sch:2200/fdw:1/fservers",
+            "db:5/fservers",
+            "db:5/umaps",
+            "db:5/fsrv:2/um:3",
+            "db:5/fsrv:2/umaps",
+            "db:5/fdw:1/fsrv:2/um:3/um:4",
+            "db:5/fdw:1/ftbl:4",
+            "db:5/ftables",
+            "db:5/sch:2200/tbl:1/ftbl:4",
+            "db:5/sch:2200/tbl:1/ftables",
+            "db:5/ftbl:4/col:1",
+            "fdw:1/fsrv:2",
+            "fdw:1/fservers",
+            "sch:2200/ftbl:4",
             // Bölüm koleksiyonu yalnızca bir (bölüm) tablonun altında geçerlidir.
             "db:5/tbl:1/partitions",
             "db:5/sch:2200/partitions",

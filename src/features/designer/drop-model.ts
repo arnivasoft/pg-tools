@@ -26,13 +26,16 @@ export function dropRequest(
 
 /**
  * Silme diyaloğunun sunduğu seçenekler (Plan 14 sözleşmesi): Database → yalnızca `WITH (FORCE)` (PG 13+; CASCADE alan
- * hatasıdır); Role/Policy/Tablespace/Partition → yalnızca CONCURRENTLY (ayırma: CASCADE/FORCE yok); diğer türler → yalnızca CASCADE. Diyalog yalnızca sunulan kutuları çizer, denetleyici de
- * sunulmayanı değiştirmez.
+ * hatasıdır); Partition → yalnızca CONCURRENTLY (ayırma: CASCADE/FORCE yok); Role/Policy/Tablespace/User Mapping →
+ * hiçbiri (User Mapping silmede CASCADE yoktur, Plan 39a); diğer türler (FDW/Server/Foreign Table dahil) → yalnızca
+ * CASCADE. Diyalog yalnızca sunulan kutuları çizer, denetleyici de sunulmayanı değiştirmez.
  */
 export function dropOptionsFor(kind: ObjectKind): { cascade: boolean; force: boolean; concurrently: boolean } {
   if (kind === "database") return { cascade: false, force: true, concurrently: false };
   if (kind === "partition") return { cascade: false, force: false, concurrently: true };
-  if (kind === "role" || kind === "policy" || kind === "tablespace") return { cascade: false, force: false, concurrently: false };
+  if (kind === "role" || kind === "policy" || kind === "tablespace" || kind === "user_mapping") {
+    return { cascade: false, force: false, concurrently: false };
+  }
   return { cascade: true, force: false, concurrently: false };
 }
 

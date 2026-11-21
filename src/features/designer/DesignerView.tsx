@@ -21,6 +21,8 @@ import SqlPreview from "./SqlPreview";
 const viewForm = lazy(() => import("./ViewForm"));
 // Function ve Procedure aynı parçayı paylaşır (RoutineForm-*.js; `model.kind`'e göre).
 const routineForm = lazy(() => import("./RoutineForm"));
+// Geçici koruma (Plan 39a): FDW/Server/User Mapping/Foreign Table formları Plan 40'ta gelir; menüde de eylem yok.
+const formMissing: Component = () => <p class="p-3 text-muted">{tdes.view.formMissing}</p>;
 const FORMS: Record<ObjectKind, FormEntry> = {
   schema: { view: lazy(() => import("./SchemaForm")), paths: FORM_PATHS.schema },
   extension: { view: lazy(() => import("./ExtensionForm")), paths: FORM_PATHS.extension },
@@ -39,6 +41,10 @@ const FORMS: Record<ObjectKind, FormEntry> = {
   policy: { view: lazy(() => import("./PolicyForm")), paths: FORM_PATHS.policy },
   tablespace: { view: lazy(() => import("./TablespaceForm")), paths: FORM_PATHS.tablespace },
   partition: { view: lazy(() => import("./PartitionForm")), paths: FORM_PATHS.partition },
+  foreign_data_wrapper: { view: formMissing, paths: FORM_PATHS.foreign_data_wrapper },
+  foreign_server: { view: formMissing, paths: FORM_PATHS.foreign_server },
+  user_mapping: { view: formMissing, paths: FORM_PATHS.user_mapping },
+  foreign_table: { view: formMissing, paths: FORM_PATHS.foreign_table },
 };
 
 // Plan 22: yetki sekmelerinin formları (`variant !== "object"`; ayrı tembel parçalar, kendi prop tipleriyle). Hata yolları

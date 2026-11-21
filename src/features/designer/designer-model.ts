@@ -63,6 +63,10 @@ const KIND_LABELS: Record<ObjectKind, string> = {
   policy: "Politika",
   tablespace: "Tablespace",
   partition: "Bölüm",
+  foreign_data_wrapper: "Foreign Data Wrapper",
+  foreign_server: "Foreign Server",
+  user_mapping: "User Mapping",
+  foreign_table: "Foreign Table",
 };
 export function kindLabel(kind: ObjectKind): string {
   return KIND_LABELS[kind];
@@ -90,7 +94,8 @@ export function scriptActionsEnabled(view: PlanView | null): { copy: boolean; op
 /**
  * Başlıkta/mesajlarda görünen ad; şema altındaki türler (sequence, indeks, tablo, view, MV, function, procedure, type,
  * domain) şema nitelikli, trigger tablosuyla (`şema.tablo.ad`), ad boşsa boş. Yetki tanımları: acl → nesne adı
- * (`şema.ad`, imza varsa `ad(imza)`); default_acl → rol (şema kapsamında ` / şema`).
+ * (`şema.ad`, imza varsa `ad(imza)`); default_acl → rol (şema kapsamında ` / şema`). User mapping'in adı yoktur: rol
+ * ya da `PUBLIC` (arka uç `ObjectDef::name()` ile aynı); foreign table şema nitelikli.
  */
 export function defName(def: DesignerDef): string {
   if (!isObjectDef(def)) {
@@ -98,6 +103,7 @@ export function defName(def: DesignerDef): string {
     const base = def.schema === null ? def.name : `${def.schema}.${def.name}`;
     return def.signature === null ? base : `${base}(${def.signature})`;
   }
+  if (def.kind === "user_mapping") return def.role ?? "PUBLIC";
   if (!def.name) return "";
   switch (def.kind) {
     case "sequence":
@@ -109,6 +115,7 @@ export function defName(def: DesignerDef): string {
     case "procedure":
     case "type":
     case "domain":
+    case "foreign_table":
       return `${def.schema}.${def.name}`;
     case "trigger":
     case "policy":

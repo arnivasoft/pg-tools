@@ -205,6 +205,11 @@ pub struct CreateContext {
     pub schema_oid: Option<u32>,
     #[ts(type = "number | null")]
     pub table_oid: Option<u32>,
+    /// Üst nesne (Plan 39a): Server oluşturmada FDW oid'i, User Mapping oluşturmada server oid'i. TS'de isteğe bağlı;
+    /// `None` iken JSON'a yazılmaz (mevcut çağrılar değişmez).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(type = "number", optional)]
+    pub parent_oid: Option<u32>,
 }
 
 /// İptal isteğinin yutulmasına karşı yeniden gönderme: sayı ve aralık.
@@ -1355,6 +1360,10 @@ impl DdlManager {
             ObjectDef::Partition(d) => (ObjectKind::Partition, FIND_PARTITION_SQL.into(), text(&[&d.schema, &d.name])),
             ObjectDef::Policy(d) => (ObjectKind::Policy, FIND_POLICY_SQL.into(), text(&[&d.schema, &d.table, &d.name])),
             ObjectDef::Tablespace(d) => (ObjectKind::Tablespace, FIND_TABLESPACE_SQL.into(), text(&[&d.name])),
+            // Geçici: oid araması Task 7'de (Plan 39a); en iyi çaba → `None`.
+            ObjectDef::ForeignDataWrapper(_) | ObjectDef::ForeignServer(_) | ObjectDef::UserMapping(_) | ObjectDef::ForeignTable(_) => {
+                return None;
+            }
         };
         let row = self
             .mgr
@@ -1449,6 +1458,10 @@ impl DdlManager {
         let invalid = |m: &str| Err(Error::Invalid(m.to_string()));
         if preset.is_some() && kind != ObjectKind::Function {
             return invalid("Bu ön ayar yalnızca fonksiyon için geçerlidir.");
+        }
+        // Üst nesne bağlamı yalnızca Server (FDW oid'i) ve User Mapping (server oid'i) oluşturmada (Plan 39a Karar 14).
+        if ctx.parent_oid.is_some() && !matches!(kind, ObjectKind::ForeignServer | ObjectKind::UserMapping) {
+            return invalid("Üst nesne bağlamı yalnızca server ve user mapping oluşturmada kullanılır.");
         }
         // Sunucu kapsamlı türlerde kullanılmaz (bakım veritabanı); diğerlerinde zorunlu.
         let database_oid = match target_for(kind, database_oid.into())? {
@@ -1656,6 +1669,10 @@ impl DdlManager {
                         unsupported: vec![],
                     }),
                 }
+            }
+            // Geçici: varsayılanlar Task 7'de (Plan 39a).
+            ObjectKind::ForeignDataWrapper | ObjectKind::ForeignServer | ObjectKind::UserMapping | ObjectKind::ForeignTable => {
+                return invalid("henüz desteklenmiyor");
             }
             ObjectKind::Partition => {
                 let Some(table_oid) = ctx.table_oid else {
@@ -2199,7 +2216,7 @@ mod tests {
         };
         assert_eq!(serde_json::to_value(partial).unwrap()["created"], json!({"kind": "database", "oid": 9}));
         let c: CreateContext = serde_json::from_value(json!({"schemaOid": 5, "tableOid": null})).unwrap();
-        assert_eq!(c, CreateContext { schema_oid: Some(5), table_oid: None });
+        assert_eq!(c, CreateContext { schema_oid: Some(5), table_oid: None, parent_oid: None });
     }
 
     #[test]

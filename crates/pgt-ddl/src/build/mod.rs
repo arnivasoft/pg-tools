@@ -209,6 +209,10 @@ pub fn validate(def: &ObjectDef, ctx: &BuildCtx) -> Vec<FieldError> {
         ObjectDef::Policy(d) => policy::validate(ctx, d),
         ObjectDef::Tablespace(d) => tablespace::validate(ctx, d),
         ObjectDef::Partition(d) => partition::validate(ctx, d),
+        // Geçici: doğrulayıcılar sonraki görevlerde (Plan 39a Task 4–5).
+        ObjectDef::ForeignDataWrapper(_) | ObjectDef::ForeignServer(_) | ObjectDef::UserMapping(_) | ObjectDef::ForeignTable(_) => {
+            vec![err("object", "henüz desteklenmiyor")]
+        }
     }
 }
 
@@ -280,6 +284,20 @@ pub(crate) fn validate_identity(def: &ObjectDef) -> Vec<FieldError> {
         ObjectDef::Partition(d) => {
             check_old_schema_ident("parentSchema", &d.parent_schema, &mut e);
             check_old_ident("parentTable", &d.parent_table, &mut e);
+            check_old_schema_ident("schema", &d.schema, &mut e);
+            check_old_ident("name", &d.name, &mut e);
+        }
+        // FDW ailesi (Plan 39a): yüklü adlar yalnızca `quote_ident`/`qualified` ile yerleşir; gevşek eski taraf.
+        ObjectDef::ForeignDataWrapper(d) => check_old_ident("name", &d.name, &mut e),
+        ObjectDef::ForeignServer(d) => check_old_ident("name", &d.name, &mut e),
+        // User mapping: kimliği server + rol (`None` = PUBLIC).
+        ObjectDef::UserMapping(d) => {
+            check_old_ident("server", &d.server, &mut e);
+            if let Some(r) = &d.role {
+                check_old_ident("role", r, &mut e);
+            }
+        }
+        ObjectDef::ForeignTable(d) => {
             check_old_schema_ident("schema", &d.schema, &mut e);
             check_old_ident("name", &d.name, &mut e);
         }
@@ -380,6 +398,10 @@ pub fn create(def: &ObjectDef, ctx: &BuildCtx) -> Result<Plan, Vec<FieldError>> 
         ObjectDef::Policy(d) => policy::create(ctx, d),
         ObjectDef::Tablespace(d) => tablespace::create(ctx, d),
         ObjectDef::Partition(d) => partition::create(ctx, d),
+        // Geçici: üreticiler sonraki görevlerde (Plan 39a Task 4–5); `validate` zaten reddeder.
+        ObjectDef::ForeignDataWrapper(_) | ObjectDef::ForeignServer(_) | ObjectDef::UserMapping(_) | ObjectDef::ForeignTable(_) => {
+            Err(vec![err("object", "henüz desteklenmiyor")])
+        }
     }
 }
 
@@ -511,6 +533,10 @@ pub fn drop_with(def: &ObjectDef, o: DropOptions, ctx: &BuildCtx) -> Result<Plan
         ObjectDef::Tablespace(d) => tablespace::drop(d),
         // Bölüm silinmez, ayrılır (tablo kalır); CONCURRENTLY yalnız burada anlamlıdır.
         ObjectDef::Partition(d) => partition::detach(ctx, d, o.concurrently),
+        // Geçici: üreticiler sonraki görevlerde (Plan 39a Task 4–5).
+        ObjectDef::ForeignDataWrapper(_) | ObjectDef::ForeignServer(_) | ObjectDef::UserMapping(_) | ObjectDef::ForeignTable(_) => {
+            Err(vec![err("object", "henüz desteklenmiyor")])
+        }
     }
 }
 

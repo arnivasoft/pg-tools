@@ -214,6 +214,10 @@ fn kind_label(k: ObjectKind) -> &'static str {
         ObjectKind::Policy => "Politika",
         ObjectKind::Tablespace => "Tablespace",
         ObjectKind::Partition => "Bölüm",
+        ObjectKind::ForeignDataWrapper => "FDW",
+        ObjectKind::ForeignServer => "Foreign Server",
+        ObjectKind::UserMapping => "User Mapping",
+        ObjectKind::ForeignTable => "Foreign Table",
     }
 }
 
@@ -237,6 +241,11 @@ fn kind_rank(k: ObjectKind) -> u8 {
         ObjectKind::Policy => 14,
         ObjectKind::Tablespace => 15,
         ObjectKind::Partition => 16,
+        // FDW ailesi şema karşılaştırmasına girmez (Plan 39a Karar 20); sıra yalnız derleme uyumu için.
+        ObjectKind::ForeignDataWrapper => 17,
+        ObjectKind::ForeignServer => 18,
+        ObjectKind::UserMapping => 19,
+        ObjectKind::ForeignTable => 20,
     }
 }
 
