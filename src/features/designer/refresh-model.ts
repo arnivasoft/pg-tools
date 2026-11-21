@@ -23,13 +23,19 @@ const schemaOf = (d: object | null): string | null => {
   return typeof v === "string" ? v : null;
 };
 
+/** Tanımın adı; adı olmayan tür (User Mapping, Plan 39a) → null. */
+const nameOf = (d: object | null): string | null => {
+  const v = d === null ? undefined : (d as { name?: unknown }).name;
+  return typeof v === "string" ? v : null;
+};
+
 /** Başlık güncellemesi: create→alter ya da ad/şema değişiminde `tdes.tab.edit(kindLabel, after.name)`; aksi halde null. */
 export function titleAfterApply(info: AppliedInfo): string | null {
-  const name = info.after.name;
+  const name = nameOf(info.after);
   if (!name) return null;
   const title = tdes.tab.edit(kindLabel(info.kind), name);
   if (info.mode === "create" || !info.before) return title;
-  return info.before.name !== name || schemaOf(info.before) !== schemaOf(info.after) ? title : null;
+  return nameOf(info.before) !== name || schemaOf(info.before) !== schemaOf(info.after) ? title : null;
 }
 
 /**
@@ -71,7 +77,7 @@ export function extraRefreshIds(tree: TreeState, ctx: OpenContext | null, info: 
     let tableId = ctx.tableNodeId && tree.nodes.has(ctx.tableNodeId) ? ctx.tableNodeId : null;
     if (tableId === null && ctx.collectionNodeId) {
       // Create'ten dönüşen sekme: tablo düğümü koleksiyon çocukları arasında etiketle bulunur (kimlik ayrıştırılmaz).
-      const names = [info.after.name, info.before?.name];
+      const names = [nameOf(info.after) ?? undefined, nameOf(info.before) ?? undefined];
       tableId = kids(ctx.collectionNodeId).find((c) => kindOf(c) === "table" && names.includes(tree.nodes.get(c)?.label)) ?? null;
     }
     if (tableId !== null) {

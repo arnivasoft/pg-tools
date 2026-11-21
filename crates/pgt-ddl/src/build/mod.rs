@@ -12,10 +12,14 @@ pub mod default_acl;
 pub mod database;
 pub mod domain;
 pub mod extension;
+pub mod fdw;
+pub mod foreign_server;
+pub mod foreign_table;
 pub mod freesql;
 pub mod index;
 pub mod maintenance;
 pub mod matview;
+pub(crate) mod options;
 pub mod partition;
 pub mod pgtype;
 pub mod policy;
@@ -32,12 +36,38 @@ pub mod tablespace;
 pub mod trigger;
 pub mod type_canon;
 pub mod type_syntax;
+pub mod user_mapping;
 pub mod view;
 
 pub use sqlscan::{ScanResult, scan_semicolons};
 
-use crate::model::{DomainDef, FieldError, MatViewDef, ObjectDef, ObjectKind, PartitionDef, PolicyDef, TableDef, TablespaceDef, TriggerDef, ViewDef};
+use crate::model::{
+    DomainDef, FieldError, ForeignDataWrapperDef, ForeignServerDef, ForeignTableDef, MatViewDef, ObjectDef, ObjectKind, PartitionDef,
+    PolicyDef, TableDef, TablespaceDef, TriggerDef, UserMappingDef, ViewDef,
+};
 use crate::plan::{Plan, Risk, Statement};
+use crate::secret::SecretSql;
+
+/// Rol dışı gizli değer ifadesinin notu (Plan 39a Karar 5).
+pub(crate) const SECRET_NOTE: &str = "Gizli değer; uygulamada girilen değer kullanılır.";
+/// Rol dışı gizli değer içeren planın uyarısı: rol parolasının aksine değer istemcide özetlenemez.
+pub(crate) const SECRET_PLAINTEXT_WARNING: &str =
+    "Değer sunucuya düz metin olarak gider; sunucu günlüğüne (log_statement) ve pg_stat_statements'a düşebilir.";
+
+/// Türün **tüm olası** gizli ifade biçimleri (Plan 39a Karar 6), isteğin yeni tanımının kimliğiyle. Materializer
+/// `Redacted` hâlinde plandaki gizli ifadeyle birebir eşit biçimin sırasını bulur ve aynı sıradaki `Value` biçimini
+/// çalıştırır; eşleşme yoksa reddeder. Biçimler deterministik olmalı ve `Redacted`/`Value` listeleri aynı uzunlukta,
+/// aynı sırada olmalıdır. Rol bu yolu kullanmaz (SCRAM yolu; `manager::materialize_for`).
+///
+/// Server ve User Mapping: `[ADD, SET]` biçimleri (`foreign_server::password_forms`, `user_mapping::password_forms`;
+/// mapping kimliği server + rol). Subscription Plan 39b'de eklenir. Diğer türlerde boş liste = bu türde gizli ifade somutlaşamaz (`INVALID_DEF`).
+pub(crate) fn secret_forms(def: &ObjectDef, v: SecretSql<'_>) -> Vec<String> {
+    match def {
+        ObjectDef::ForeignServer(d) => foreign_server::password_forms(&d.name, v).into(),
+        ObjectDef::UserMapping(d) => user_mapping::password_forms(&d.server, d.role.as_deref(), v).into(),
+        _ => Vec::new(),
+    }
+}
 
 /// PG tanımlayıcı üst sınırı (BAYT, UTF-8).
 pub const MAX_IDENT_BYTES: usize = 63;
@@ -209,6 +239,10 @@ pub fn validate(def: &ObjectDef, ctx: &BuildCtx) -> Vec<FieldError> {
         ObjectDef::Policy(d) => policy::validate(ctx, d),
         ObjectDef::Tablespace(d) => tablespace::validate(ctx, d),
         ObjectDef::Partition(d) => partition::validate(ctx, d),
+        ObjectDef::ForeignDataWrapper(d) => fdw::validate(ctx, d),
+        ObjectDef::ForeignServer(d) => foreign_server::validate(ctx, d),
+        ObjectDef::UserMapping(d) => user_mapping::validate(ctx, d),
+        ObjectDef::ForeignTable(d) => foreign_table::validate(ctx, d),
     }
 }
 
@@ -283,6 +317,24 @@ pub(crate) fn validate_identity(def: &ObjectDef) -> Vec<FieldError> {
             check_old_schema_ident("schema", &d.schema, &mut e);
             check_old_ident("name", &d.name, &mut e);
         }
+        // FDW ailesi (Plan 39a): yüklü adlar yalnızca `quote_ident`/`qualified` ile yerleşir; gevşek eski taraf.
+        ObjectDef::ForeignDataWrapper(d) => check_old_ident("name", &d.name, &mut e),
+        // Server: FDW adı drop'a girmez ama kimliğin parçasıdır (bağlamdan gelir; boş/NUL yüklü değer reddedilir).
+        ObjectDef::ForeignServer(d) => {
+            check_old_ident("name", &d.name, &mut e);
+            check_old_ident("fdw", &d.fdw, &mut e);
+        }
+        // User mapping: kimliği server + rol (`None` = PUBLIC).
+        ObjectDef::UserMapping(d) => {
+            check_old_ident("server", &d.server, &mut e);
+            if let Some(r) = &d.role {
+                check_old_ident("role", r, &mut e);
+            }
+        }
+        ObjectDef::ForeignTable(d) => {
+            check_old_schema_ident("schema", &d.schema, &mut e);
+            check_old_ident("name", &d.name, &mut e);
+        }
     }
     e
 }
@@ -303,6 +355,10 @@ fn invalid_utf8_locked(d: &ObjectDef) -> bool {
         ObjectDef::Policy(d) => &d.unsupported,
         ObjectDef::Tablespace(d) => &d.unsupported,
         ObjectDef::Partition(d) => &d.unsupported,
+        ObjectDef::ForeignDataWrapper(d) => &d.unsupported,
+        ObjectDef::ForeignServer(d) => &d.unsupported,
+        ObjectDef::UserMapping(d) => &d.unsupported,
+        ObjectDef::ForeignTable(d) => &d.unsupported,
         _ => return false,
     };
     unsupported.iter().any(|u| u == crate::load::INVALID_UTF8_REASON)
@@ -336,6 +392,21 @@ fn droppable_despite_invalid_utf8(d: &ObjectDef) -> Option<ObjectDef> {
         // Bölüm: ayırma yalnız (geçerli UTF-8) şema/ad yazar; sınır metni ifadeye girmez.
         ObjectDef::Partition(x) if only_reason(&x.unsupported) => {
             ObjectDef::Partition(PartitionDef { unsupported: vec![], editable: true, ..x.clone() })
+        }
+        // FDW / Server: DROP yalnız (geçerli UTF-8) adı yazar.
+        ObjectDef::ForeignDataWrapper(x) if only_reason(&x.unsupported) => {
+            ObjectDef::ForeignDataWrapper(ForeignDataWrapperDef { unsupported: vec![], editable: true, ..x.clone() })
+        }
+        ObjectDef::ForeignServer(x) if only_reason(&x.unsupported) => {
+            ObjectDef::ForeignServer(ForeignServerDef { unsupported: vec![], editable: true, ..x.clone() })
+        }
+        // User mapping: DROP yalnız server ve rol adını yazar (seçenekler ifadeye girmez).
+        ObjectDef::UserMapping(x) if only_reason(&x.unsupported) => {
+            ObjectDef::UserMapping(UserMappingDef { unsupported: vec![], editable: true, ..x.clone() })
+        }
+        // Foreign table: DROP yalnız şema/adı yazar (kolon tipi/varsayılanı ifadeye girmez).
+        ObjectDef::ForeignTable(x) if only_reason(&x.unsupported) => {
+            ObjectDef::ForeignTable(ForeignTableDef { unsupported: vec![], editable: true, ..x.clone() })
         }
         _ => return None,
     })
@@ -380,6 +451,10 @@ pub fn create(def: &ObjectDef, ctx: &BuildCtx) -> Result<Plan, Vec<FieldError>> 
         ObjectDef::Policy(d) => policy::create(ctx, d),
         ObjectDef::Tablespace(d) => tablespace::create(ctx, d),
         ObjectDef::Partition(d) => partition::create(ctx, d),
+        ObjectDef::ForeignDataWrapper(d) => fdw::create(ctx, d),
+        ObjectDef::ForeignServer(d) => foreign_server::create(ctx, d),
+        ObjectDef::UserMapping(d) => user_mapping::create(ctx, d),
+        ObjectDef::ForeignTable(d) => foreign_table::create(ctx, d),
     }
 }
 
@@ -438,6 +513,14 @@ pub fn alter(old: &ObjectDef, new: &ObjectDef, ctx: &BuildCtx) -> Result<Plan, V
         // Domain kendi doğrulamasını yapar: temel tip/collation create-only, kısıtlar `original` ile eşlenir, yalnızca
         // değişen/yazılan alanlar, salt okunur kapısı.
         (ObjectDef::Domain(o), ObjectDef::Domain(n)) => return domain::alter(ctx, o, n),
+        // FDW / Server kendi doğrulamasını yapar: yalnızca değişen/yazılan alanlar (seçeneklerde yalnız ADD/SET
+        // öğeleri), kimlik/bağlam (server'ın FDW'si, türü) değişmez, salt okunur kapısı.
+        (ObjectDef::ForeignDataWrapper(o), ObjectDef::ForeignDataWrapper(n)) => return fdw::alter(ctx, o, n),
+        (ObjectDef::ForeignServer(o), ObjectDef::ForeignServer(n)) => return foreign_server::alter(ctx, o, n),
+        // User Mapping / Foreign Table: aynı ilke; mapping'in server/rolü, foreign table'ın server'ı değişmez; foreign
+        // table kolonları `original` ile eşlenir.
+        (ObjectDef::UserMapping(o), ObjectDef::UserMapping(n)) => return user_mapping::alter(ctx, o, n),
+        (ObjectDef::ForeignTable(o), ObjectDef::ForeignTable(n)) => return foreign_table::alter(ctx, o, n),
         _ => {}
     }
     checked(new, ctx)?;
@@ -484,6 +567,9 @@ pub fn drop_with(def: &ObjectDef, o: DropOptions, ctx: &BuildCtx) -> Result<Plan
     if o.cascade && kind == ObjectKind::Partition {
         errs.push(err("cascade", "Bölüm ayırmada CASCADE yoktur."));
     }
+    if o.cascade && kind == ObjectKind::UserMapping {
+        errs.push(err("cascade", user_mapping::CASCADE_MSG));
+    }
     if !errs.is_empty() {
         return Err(errs);
     }
@@ -511,6 +597,12 @@ pub fn drop_with(def: &ObjectDef, o: DropOptions, ctx: &BuildCtx) -> Result<Plan
         ObjectDef::Tablespace(d) => tablespace::drop(d),
         // Bölüm silinmez, ayrılır (tablo kalır); CONCURRENTLY yalnız burada anlamlıdır.
         ObjectDef::Partition(d) => partition::detach(ctx, d, o.concurrently),
+        // FDW / Server: CASCADE DataLoss (bağlı server, user mapping ve foreign table'lar da silinir).
+        ObjectDef::ForeignDataWrapper(d) => fdw::drop(d, cascade),
+        ObjectDef::ForeignServer(d) => foreign_server::drop(d, cascade),
+        // User mapping CASCADE bilmez (yukarıda alan hatası); foreign table CASCADE DataLoss.
+        ObjectDef::UserMapping(d) => user_mapping::drop(d),
+        ObjectDef::ForeignTable(d) => foreign_table::drop(d, cascade),
     }
 }
 
@@ -657,6 +749,58 @@ mod tests {
         let ObjectDef::Domain(d) = &dom else { unreachable!() };
         let changed = ObjectDef::Domain(DomainDef { comment: Some("x".into()), ..d.clone() });
         assert_eq!(paths(alter(&dom, &changed, &ctx()).unwrap_err()), ro, "drop dışı kilitli kalır");
+    }
+
+    #[test]
+    fn invalid_utf8_fdw_and_server_drop_by_name_only() {
+        let reason = vec![crate::load::INVALID_UTF8_REASON.to_string()];
+        let ro = vec![("object".to_string(), routine::READ_ONLY_MSG.to_string())];
+        let paths = |e: Vec<FieldError>| e.into_iter().map(|e| (e.path, e.message)).collect::<Vec<_>>();
+        let w = ForeignDataWrapperDef {
+            name: "w".into(),
+            owner: None,
+            handler: None,
+            validator: None,
+            options: vec![],
+            comment: Some("a\u{FFFD}".into()),
+            editable: false,
+            unsupported: reason.clone(),
+        };
+        let s = ForeignServerDef {
+            name: "s".into(),
+            fdw: "w".into(),
+            server_type: None,
+            version: Some("a\u{FFFD}".into()),
+            owner: None,
+            options: vec![],
+            password: crate::model::PasswordChange::Keep,
+            password_set: false,
+            comment: None,
+            editable: false,
+            unsupported: reason.clone(),
+        };
+        let cases = [
+            (ObjectDef::ForeignDataWrapper(w.clone()), "DROP FOREIGN DATA WRAPPER w"),
+            (ObjectDef::ForeignServer(s.clone()), "DROP SERVER s"),
+        ];
+        for (d, sql) in &cases {
+            assert!(invalid_utf8_locked(d));
+            let p = drop(d, false, &ctx()).unwrap();
+            assert_eq!(p.statements[0].sql, *sql);
+            assert_eq!(p.risk(), Risk::Destructive);
+            let p = drop(d, true, &ctx()).unwrap();
+            assert_eq!((p.statements[0].sql.clone(), p.risk()), (format!("{sql} CASCADE"), Risk::DataLoss));
+            assert_eq!(paths(create(d, &ctx()).unwrap_err()), ro);
+            assert!(alter(d, d, &ctx()).unwrap().statements.is_empty());
+        }
+        let changed = ObjectDef::ForeignDataWrapper(ForeignDataWrapperDef { comment: None, ..w.clone() });
+        assert_eq!(paths(alter(&cases[0].0, &changed, &ctx()).unwrap_err()), ro);
+        // Başka gerekçe de varsa (eklentiye ait) drop kilitli kalır.
+        let ext = ForeignDataWrapperDef { unsupported: vec![reason[0].clone(), "EXTENSION e (eklentiye ait)".into()], ..w };
+        assert_eq!(paths(drop(&ObjectDef::ForeignDataWrapper(ext), false, &ctx()).unwrap_err()), ro);
+        // Server kimliği FDW adını da içerir (boş yüklü değer reddedilir).
+        let bad = ForeignServerDef { fdw: "".into(), editable: true, unsupported: vec![], ..s };
+        assert_eq!(paths(drop(&ObjectDef::ForeignServer(bad), false, &ctx()).unwrap_err())[0].0, "fdw");
     }
 
     #[test]

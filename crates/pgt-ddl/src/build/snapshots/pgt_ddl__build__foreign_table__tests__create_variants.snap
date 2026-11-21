@@ -1,0 +1,23 @@
+---
+source: crates/pgt-ddl/src/build/foreign_table.rs
+expression: out
+---
+[Safe] CREATE FOREIGN TABLE public.ft (
+  id integer OPTIONS (column_name 'id') NOT NULL,
+  "name" text COLLATE "C" DEFAULT ('x'
+)
+) SERVER srv OPTIONS (schema_name 'remote', table_name 't')
+
+[Safe] CREATE FOREIGN TABLE public.ft () SERVER srv
+
+[Safe] CREATE FOREIGN TABLE "Şema".ft (
+  id integer OPTIONS (column_name 'id') NOT NULL,
+  "name" text COLLATE "C" DEFAULT ('x'
+)
+) SERVER srv OPTIONS (schema_name 'remote', table_name 't')
+[Safe] COMMENT ON FOREIGN TABLE "Şema".ft IS 'yorum'
+[Safe] ALTER FOREIGN TABLE "Şema".ft OWNER TO "Bob"
+
+[Safe] CREATE FOREIGN TABLE public.ft (
+  a numeric(10, 2)[]
+) SERVER "Benim Srv"

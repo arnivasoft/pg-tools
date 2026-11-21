@@ -1,0 +1,22 @@
+---
+source: crates/pgt-ddl/src/build/user_mapping.rs
+expression: out
+---
+# seçenek
+[Safe] ALTER USER MAPPING FOR app SERVER srv OPTIONS (ADD opt 'x', SET "user" 'u2')
+
+# parola set (tanımlı)
+[Safe] ALTER USER MAPPING FOR app SERVER srv OPTIONS (SET password ********)  -- Gizli değer; uygulamada girilen değer kullanılır.
+WARN: Değer sunucuya düz metin olarak gider; sunucu günlüğüne (log_statement) ve pg_stat_statements'a düşebilir.
+
+# parola set (tanımsız)
+[Safe] ALTER USER MAPPING FOR app SERVER srv OPTIONS (ADD password ********)  -- Gizli değer; uygulamada girilen değer kullanılır.
+WARN: Değer sunucuya düz metin olarak gider; sunucu günlüğüne (log_statement) ve pg_stat_statements'a düşebilir.
+
+# parola clear
+[Safe] ALTER USER MAPPING FOR app SERVER srv OPTIONS (DROP password)
+
+# PUBLIC seçenek + parola
+[Safe] ALTER USER MAPPING FOR PUBLIC SERVER srv OPTIONS (DROP "user")
+[Safe] ALTER USER MAPPING FOR PUBLIC SERVER srv OPTIONS (SET password ********)  -- Gizli değer; uygulamada girilen değer kullanılır.
+WARN: Değer sunucuya düz metin olarak gider; sunucu günlüğüne (log_statement) ve pg_stat_statements'a düşebilir.

@@ -22,6 +22,16 @@ pub const APPLY_ID_IN_USE: &str = "Bu uygulama kimliği zaten kullanımda.";
 /// Plan gizlenmiş parola ifadesi içeriyor ama `ApplyOptions.password` gelmedi (pgt-core bağlantı `password_required`
 /// koduyla karışmasın diye ayrı ad).
 pub const ROLE_PASSWORD_MISSING: &str = "Bu plan rol parolası ayarlıyor; parola girilmedi.";
+/// Rol dışı türde (Server / User Mapping) plan gizli değer ifadesi içeriyor ama `ApplyOptions.password` gelmedi. Kodu
+/// yine `role_password_missing`'dir (arayüz eşlemesi değişmez; Plan 39a Karar 7).
+pub const SECRET_MISSING: &str = "Bu plan gizli bir değer (parola) ayarlıyor; değer girilmedi.";
+/// Rol dışı türde gizli değer içeren ifade başarısız oldu: sunucu iletisi seçenek/bağlantı parçalarını yankılayabilir,
+/// bu yüzden ileti her zaman bu sabittir (`detail`/`hint` silinir; Plan 39a Karar 7). Kodlu değildir (hata yükü).
+pub const SECRET_FAILURE_MESSAGE: &str = "Gizli değer içeren ifade uygulanamadı; ayrıntılar gizlendi.";
+/// Rol dışı gizli değer içeren planın uygulamasında toplanan sunucu iletisinin (NOTICE/WARNING …) yerine geçen metin:
+/// iletiler ifadeye bağlanamaz ve sunucu tarafı kod (ör. event trigger) ifade metnini yankılayabilir. Önem derecesi ve
+/// SQLSTATE korunur, `detail`/`hint` silinir. Kodlu değildir.
+pub const SECRET_MESSAGE_HIDDEN: &str = "Gizli değer içeren planda sunucu iletisi gizlendi.";
 /// Parola gönderildi ama planda gizlenmiş ifade yok; kodlu değildir (düz `invalid`).
 pub const PASSWORD_NOT_USED: &str = "Bu planda parola kullanılmıyor.";
 /// Bakım veritabanının kendisi hedeflendi; kodlu değildir (düz `invalid`).
@@ -90,6 +100,7 @@ impl DdlErrorCode {
             m if m == PLAN_CHANGED => (Self::PlanChanged, PLAN_CHANGED),
             m if m == INVALID_DEF => (Self::InvalidDef, INVALID_DEF),
             m if m == ROLE_PASSWORD_MISSING => (Self::RolePasswordMissing, ROLE_PASSWORD_MISSING),
+            m if m == SECRET_MISSING => (Self::RolePasswordMissing, SECRET_MISSING),
             m if m == ROW_CONFLICT_MESSAGE => (Self::RowConflict, ROW_CONFLICT_MESSAGE),
             _ => return None,
         })
@@ -145,6 +156,16 @@ mod tests {
             assert!(!p.message.contains("Geçersiz ayar"), "{}", p.message);
             assert_eq!(p.message, marker);
         }
+    }
+
+    #[test]
+    fn secret_missing_shares_the_role_password_code() {
+        let p = ddl_payload(&Error::Invalid(SECRET_MISSING.into()));
+        assert_eq!((p.code.as_str(), p.message.as_str()), ("role_password_missing", SECRET_MISSING));
+        assert_eq!(DdlErrorCode::from_marker(SECRET_MISSING).map(|(c, _)| c), Some(DdlErrorCode::RolePasswordMissing));
+        // Hata yükü iletisi kod değildir; düz `invalid` olarak da eşleşmez (yalnız yük metnidir).
+        assert_eq!(ddl_payload(&Error::Invalid(SECRET_FAILURE_MESSAGE.into())).code, "invalid");
+        assert_eq!(DDL_ERROR_CODES.len(), 7);
     }
 
     #[test]

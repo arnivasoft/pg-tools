@@ -2,7 +2,7 @@
 //!
 //! Kapı sırası (`apply`; yalnızca (4) havuzdaki katalog bağlantısında tek gidiş-dönüş yapar, hiçbiri uygulama
 //! bağlantısı açmaz): (1) kayıtsız sunucu, (2) `read_only_lock`, (2b) salt okunur nesne (`editable = false`
-//! Function/Procedure/Trigger/Type/Domain'de alter/drop → kodsuz `invalid`, genel gerekçeyle), (2a) hedef çözümü (`target_for`: Database/Role →
+//! Function/Procedure/Trigger/Type/Domain/Policy/Tablespace/Partition/FDW/Foreign Server/User Mapping/Foreign Table'da alter/drop → kodsuz `invalid`, genel gerekçeyle), (2a) hedef çözümü (`target_for`: Database/Role →
 //! bakım veritabanı; veritabanı kapsamlı türde `database_oid` yok → `Invalid`), (3) plan üretimi (geçersiz tanım /
 //! boş plan), (4) nesne denetimi (yalnızca alter/drop: istemcinin `old`/`def`'i, `object`'in sunucudaki güncel
 //! tanımına eşit olmalı; fark → `plan_changed`; yükleme hataları — yok/sistem nesnesi/identity dizisi — olduğu gibi
@@ -44,14 +44,15 @@ use crate::build::{self, BuildCtx, role};
 use crate::error_codes::{
     CONFIRMATION_REQUIRED, INVALID_DEF, LOCKED_MESSAGE, MAINTENANCE_DATABASE, MAINTENANCE_TEMPLATE, NO_CHANGES,
     PASSWORD_NOT_USED,
-    PLAN_CHANGED, PRODUCTION_CONFIRMATION_REQUIRED, ROLE_PASSWORD_MISSING,
+    PLAN_CHANGED, PRODUCTION_CONFIRMATION_REQUIRED, ROLE_PASSWORD_MISSING, SECRET_FAILURE_MESSAGE, SECRET_MESSAGE_HIDDEN,
+    SECRET_MISSING,
 };
 use crate::load::{self, ObjectRef};
 use crate::lookup::{self, LookupItem, LookupRequest};
 use crate::maintenance::{MaintenanceOp, MaintenanceProgress, MaintenanceTarget};
 use crate::model::*;
 use crate::plan::{PlanView, Risk, Statement};
-use crate::secret::Secret;
+use crate::secret::{MAX_SECRET_BYTES, Secret, SecretSql, SecretStatement, check_secret_value, zero};
 use crate::target::CreatePreset;
 use pgt_core::pgtext::lossy;
 
@@ -132,7 +133,8 @@ pub struct ApplyOptions {
     pub confirmed: bool,
     /// Üretim sunucusunda veri kaybı olan plan için ek (ad yazarak) onay.
     pub confirmed_production: bool,
-    /// Rol parolası (`PasswordChange::Set`); yalnızca uygulamada gelir, `Debug`/`Serialize` değeri yazmaz.
+    /// Rol parolası ya da gizli seçenek değeri (Server/User Mapping `password`; `PasswordChange::Set`); yalnızca
+    /// uygulamada gelir, `Debug`/`Serialize` değeri yazmaz.
     #[serde(default)]
     #[ts(type = "string | null")]
     pub password: Option<Secret>,
@@ -205,6 +207,11 @@ pub struct CreateContext {
     pub schema_oid: Option<u32>,
     #[ts(type = "number | null")]
     pub table_oid: Option<u32>,
+    /// Üst nesne (Plan 39a): Server oluşturmada FDW oid'i, User Mapping oluşturmada server oid'i. TS'de isteğe bağlı;
+    /// `None` iken JSON'a yazılmaz (mevcut çağrılar değişmez).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(type = "number", optional)]
+    pub parent_oid: Option<u32>,
 }
 
 /// İptal isteğinin yutulmasına karşı yeniden gönderme: sayı ve aralık.
@@ -256,11 +263,23 @@ const FIND_TRIGGER_SQL: &str = "SELECT t.oid FROM pg_trigger t JOIN pg_class c O
 /// Type/Domain: şema + ad + `typtype` (`$3`: e/c/r/d).
 const FIND_TYPE_SQL: &str = "SELECT t.oid FROM pg_type t JOIN pg_namespace n ON n.oid = t.typnamespace \
      WHERE n.nspname = $1 AND t.typname = $2 AND t.typtype::text = $3";
+/// Plan 39a Karar 17: FDW ve server adla (veritabanı kapsamlı).
+const FIND_FDW_SQL: &str = "SELECT oid FROM pg_foreign_data_wrapper WHERE fdwname = $1";
+const FIND_FOREIGN_SERVER_SQL: &str = "SELECT oid FROM pg_foreign_server WHERE srvname = $1";
+/// User mapping: server adı + rol (`$2` NULL → PUBLIC, `umuser = 0`). `pg_user_mapping` herkese açık değildir;
+/// kimlik (`umid`) `pg_user_mappings` görünümünden okunur (yükleyicinin `ObjectRef.oid`'i).
+const FIND_USER_MAPPING_SQL: &str = "SELECT u.umid FROM pg_user_mappings u JOIN pg_foreign_server s ON s.oid = u.srvid \
+     WHERE s.srvname = $1 AND u.umuser = CASE WHEN $2::text IS NULL THEN 0::oid \
+     ELSE (SELECT r.oid FROM pg_roles r WHERE r.rolname = $2::text) END";
+const FIND_FOREIGN_TABLE_SQL: &str = "SELECT c.oid FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace \
+     WHERE n.nspname = $1 AND c.relname = $2 AND c.relkind = 'f'";
 
 /// `find_created` sorgu parametresi.
 #[derive(Clone)]
 enum FindParam {
     Text(String),
+    /// NULL olabilen metin (User Mapping rolü: `None` = PUBLIC).
+    OptText(Option<String>),
     List(Vec<String>),
 }
 
@@ -268,6 +287,7 @@ impl FindParam {
     fn as_sql(&self) -> &(dyn tokio_postgres::types::ToSql + Sync) {
         match self {
             FindParam::Text(s) => s,
+            FindParam::OptText(s) => s,
             FindParam::List(v) => v,
         }
     }
@@ -390,6 +410,20 @@ pub const PARTITION_DETACH_CONCURRENTLY_HINT: &str =
 pub const TABLESPACE_IN_USE_HINT: &str = "Bu konum zaten bir tablespace tarafından kullanılıyor; boş ve kullanılmayan bir dizin seçin.";
 /// Plan 24: transaction bloğu içinde çalıştırılamaz (25001). Bakım ifadeleri transaction dışıdır; beklenmez, savunma.
 pub const MAINTENANCE_TX_HINT: &str = "Bu bakım işlemi transaction bloğu içinde çalıştırılamaz; yeniden deneyin.";
+/// Plan 39a Karar 15: FDW oluşturma/değiştirme süper kullanıcı ister (42501).
+pub const FDW_SUPERUSER_HINT: &str = "Foreign data wrapper oluşturmak ve değiştirmek süper kullanıcı yetkisi ister.";
+/// Plan 39a Karar 15: `CREATE SERVER` FDW üzerinde USAGE ister (42501).
+pub const SERVER_USAGE_HINT: &str =
+    "Server oluşturmak için FDW üzerinde USAGE yetkisi gerekir (GRANT USAGE ON FOREIGN DATA WRAPPER …).";
+/// Plan 39a Karar 15: user mapping yetkisizliği (42501).
+pub const USER_MAPPING_PRIVILEGE_HINT: &str =
+    "Kullanıcı eşlemesi için server'ın sahibi olmanız ya da kendi rolünüz için server üzerinde USAGE yetkiniz olmalı.";
+/// Plan 39a Karar 15: FDW/server silmede bağlı nesneler (2BP01). PG burada her zaman kendi (CASCADE öneren) ipucunu
+/// verir; bu yüzden `override_hint_for`'da onun yerine geçer.
+pub const FDW_DEPENDENTS_HINT: &str = "Bu nesneye bağlı server, user mapping ya da foreign table var; önce onları silin ya da \
+     CASCADE kullanın (bağlı nesneler de silinir).";
+/// Plan 39a Karar 15: FDW doğrulayıcısının tanımadığı seçenek (HV00D; Task 6'da Docker'da sabitlendi).
+pub const FDW_OPTION_HINT: &str = "Seçenek bu FDW'nin doğrulayıcısı tarafından tanınmıyor.";
 
 /// Çağıran gelecek düşerse sunucudaki ifadeyi iptal eder (`armed` yalnızca çalıştırıcı bitince kapanır).
 pub(crate) struct CancelOnDrop {
@@ -439,6 +473,12 @@ fn identity_changed(old: &ObjectDef, new: &ObjectDef) -> bool {
         (ObjectDef::Tablespace(a), ObjectDef::Tablespace(b)) => a.name != b.name,
         // Bölüm tablosunun oid'i sınır değişiminde de (DETACH + ATTACH) korunur; kimlik değişmez, `created = None`.
         (ObjectDef::Partition(_), ObjectDef::Partition(_)) => false,
+        // Plan 39a Karar 17: yeniden adlandırma oid'i korur (yeni adla arama aynı oid'i bulur). User mapping'in kimliği
+        // (server + rol) alter'da değişemez (alan hatası): aranmaz.
+        (ObjectDef::ForeignDataWrapper(a), ObjectDef::ForeignDataWrapper(b)) => a.name != b.name,
+        (ObjectDef::ForeignServer(a), ObjectDef::ForeignServer(b)) => a.name != b.name,
+        (ObjectDef::UserMapping(_), ObjectDef::UserMapping(_)) => false,
+        (ObjectDef::ForeignTable(a), ObjectDef::ForeignTable(b)) => (&a.schema, &a.name) != (&b.schema, &b.name),
         _ => false,
     }
 }
@@ -493,6 +533,11 @@ fn read_only_refusal(req: &PlanRequest) -> Option<String> {
         ObjectDef::Policy(d) => (d.editable, &d.unsupported),
         ObjectDef::Tablespace(d) => (d.editable, &d.unsupported),
         ObjectDef::Partition(d) => (d.editable, &d.unsupported),
+        // Plan 39a (R5): eklentiye ait, okunamayan seçenekli, gizli anahtarlı, kalıtımlı/bölüm/üretilmiş kolonlu nesne.
+        ObjectDef::ForeignDataWrapper(d) => (d.editable, &d.unsupported),
+        ObjectDef::ForeignServer(d) => (d.editable, &d.unsupported),
+        ObjectDef::UserMapping(d) => (d.editable, &d.unsupported),
+        ObjectDef::ForeignTable(d) => (d.editable, &d.unsupported),
         _ => return None,
     };
     refuse(editable, unsupported.first())
@@ -504,7 +549,7 @@ fn read_only_reason(entry: Option<&str>) -> &'static str {
     const GENERIC: &str = "desteklenmeyen özellik";
     let Some(e) = entry else { return GENERIC };
     // (önek, gerekçe): ilk eşleşen kazanır; sabit girdiler kendi metniyle.
-    const PREFIXES: [(&str, &str); 46] = [
+    const PREFIXES: [(&str, &str); 51] = [
         ("LANGUAGE ", "desteklenmeyen dil (C/internal)"),
         ("BEGIN ATOMIC", "BEGIN ATOMIC (SQL standart gövde)"),
         ("AGGREGATE", "aggregate fonksiyonu"),
@@ -554,6 +599,12 @@ fn read_only_reason(entry: Option<&str>) -> &'static str {
         // Plan 36 bölüm yükleyicisi: bilinmeyen `partstrat`, ayrıştırılamayan sınır.
         ("bölümleme stratejisi ", "desteklenmeyen bölümleme stratejisi"),
         ("sınır ifadesi", "sınır ifadesi ayrıştırılamadı"),
+        // Plan 39a FDW ailesi yükleyicileri (Karar 12): girdiler anahtar/kolon adı taşır; gerekçe yalnız sabit metin.
+        ("seçenekler okunamadı", "seçenekler okunamadı (yetki)"),
+        ("gizli seçenek ", "desteklenmeyen gizli seçenek"),
+        ("INHERITS", "kalıtım"),
+        ("PARTITION OF", "bölüm (PARTITION OF)"),
+        ("üretilmiş kolon ", "üretilmiş kolon"),
         // Yükleyicinin `'<kod>' türü …` biçimleri (ilişki/tip/kısıt türü).
         ("'", ""),
     ];
@@ -657,13 +708,29 @@ fn database_to_release(req: &PlanRequest) -> Option<u32> {
     }
 }
 
-/// (9) Parola kapısı: gizlenmiş ifade ↔ `ApplyOptions.password` birlikte olmalı.
-fn password_gate(statements: &[Statement], password: Option<&Secret>) -> Result<()> {
+/// (9) Parola kapısı: gizlenmiş ifade ↔ `ApplyOptions.password` birlikte olmalı. Eksik değer iletisi isteğin türüne
+/// göre: rol (ya da tanımsız) → `ROLE_PASSWORD_MISSING`, rol dışı → `SECRET_MISSING` (ikisinin kodu da
+/// `role_password_missing`; Plan 39a Karar 7).
+fn password_gate(statements: &[Statement], password: Option<&Secret>, req_def: Option<&ObjectDef>) -> Result<()> {
+    let missing = if secret_def(req_def).is_some() { SECRET_MISSING } else { ROLE_PASSWORD_MISSING };
     match (statements.iter().any(|s| s.redacted), password) {
-        (true, None) => Err(Error::Invalid(ROLE_PASSWORD_MISSING.into())),
+        (true, None) => Err(Error::Invalid(missing.into())),
         (false, Some(_)) => Err(Error::Invalid(PASSWORD_NOT_USED.into())),
         _ => Ok(()),
     }
+}
+
+/// İsteğin gizli ifadenin ait olabileceği tanımı: `Create.def` ya da `Alter.new` (diğer istekler gizli ifade üretmez).
+fn request_def(req: &PlanRequest) -> Option<&ObjectDef> {
+    match req {
+        PlanRequest::Create { def, .. } | PlanRequest::Alter { new: def, .. } => Some(def),
+        _ => None,
+    }
+}
+
+/// Rol dışı tanım (genel gizli değer yolu); rol ya da tanımsız → `None` (Plan 15 SCRAM yolu).
+fn secret_def(req_def: Option<&ObjectDef>) -> Option<&ObjectDef> {
+    req_def.filter(|d| d.kind() != ObjectKind::Role)
 }
 
 /// İstekteki (yeni) rol adı: gizlenmiş parola ifadesinin ait olabileceği tek rol.
@@ -676,11 +743,23 @@ fn password_role(req: &PlanRequest) -> Option<&str> {
 
 /// (10) Çalıştırma listesi: gizlenmiş ifade, istekteki rol adı ve parolayla somutlaşır (`role::materialize_password`:
 /// kabul kuralı + istemci tarafı SCRAM-SHA-256); diğerleri plandaki metni ödünç alır. Plan (`PlanView`) değişmez.
+/// Rol dışı türlerde gizli ifade `build::secret_forms` biçimlerinden biriyle birebir eşleşmeli (Karar 6;
+/// `materialize_secret`).
 pub(crate) fn materialize<'a>(statements: &'a [Statement], req: &PlanRequest, secret: Option<&Secret>) -> Result<Vec<ExecStatement<'a>>> {
-    materialize_for(statements, password_role(req), secret)
+    materialize_for(statements, request_def(req), password_role(req), secret)
 }
 
-fn materialize_for<'a>(statements: &'a [Statement], role: Option<&str>, secret: Option<&Secret>) -> Result<Vec<ExecStatement<'a>>> {
+/// `req_def`: isteğin (yeni) tanımı. Rol ya da `None` → Plan 15 rol yolu (`role` + SCRAM; davranış değişmez); diğer
+/// türler → genel gizli değer yolu.
+pub(crate) fn materialize_for<'a>(
+    statements: &'a [Statement],
+    req_def: Option<&ObjectDef>,
+    role: Option<&str>,
+    secret: Option<&Secret>,
+) -> Result<Vec<ExecStatement<'a>>> {
+    if let Some(def) = secret_def(req_def) {
+        return materialize_secret(statements, secret, |v| build::secret_forms(def, v));
+    }
     statements
         .iter()
         .map(|s| {
@@ -696,6 +775,51 @@ fn materialize_for<'a>(statements: &'a [Statement], role: Option<&str>, secret: 
             Ok(ExecStatement { sql: ExecSql::Password(password), transactional: s.transactional, redacted: true })
         })
         .collect()
+}
+
+/// Rol dışı gizli değer yolu (Plan 39a Karar 6). `forms`: türün tüm olası gizli ifade biçimleri (`build::secret_forms`).
+/// Kurallar: plandaki gizlenmiş ifade sayısı ≤ 1 (aksi `INVALID_DEF`); gizli ifade yoksa değer de gelmemeli
+/// (`PASSWORD_NOT_USED`); varsa değer gelmeli (`SECRET_MISSING`); ifade metni `forms(Redacted)` içinden birine
+/// **birebir** eşit olmalı (aksi `INVALID_DEF`: planda başka gizli metin somutlaşmaz), değer kabul kuralından geçmeli
+/// (`check_secret_value`, sabit iletiler); çalıştırma metni aynı sıradaki `forms(Value)` biçimidir (`SecretStatement`).
+/// Seçilmeyen biçimler sıfırlanır. Hiçbir ileti değeri, uzunluğunu ya da metni taşımaz.
+fn materialize_secret<'a>(
+    statements: &'a [Statement],
+    secret: Option<&Secret>,
+    forms: impl Fn(SecretSql<'_>) -> Vec<String>,
+) -> Result<Vec<ExecStatement<'a>>> {
+    let invalid = || Error::Invalid(INVALID_DEF.into());
+    let mut redacted = statements.iter().enumerate().filter(|(_, s)| s.redacted);
+    let target = redacted.next();
+    if redacted.next().is_some() {
+        return Err(invalid());
+    }
+    let Some((at, target)) = target else {
+        if secret.is_some() {
+            return Err(Error::Invalid(PASSWORD_NOT_USED.into()));
+        }
+        return Ok(statements.iter().map(ExecStatement::plain).collect());
+    };
+    let Some(secret) = secret else { return Err(Error::Invalid(SECRET_MISSING.into())) };
+    let shapes = forms(SecretSql::Redacted);
+    let Some(i) = shapes.iter().position(|f| *f == target.sql) else { return Err(invalid()) };
+    check_secret_value(secret, MAX_SECRET_BYTES).map_err(|m| Error::Invalid(m.into()))?;
+    let mut values = forms(SecretSql::Value(secret));
+    if values.len() != shapes.len() {
+        values.into_iter().for_each(zero);
+        return Err(invalid());
+    }
+    let chosen = SecretStatement::new(values.swap_remove(i));
+    values.into_iter().for_each(zero);
+    let mut chosen = Some(chosen);
+    Ok(statements
+        .iter()
+        .enumerate()
+        .map(|(j, s)| match chosen.take_if(|_| j == at) {
+            Some(st) => ExecStatement { sql: ExecSql::Secret(st), transactional: s.transactional, redacted: true },
+            None => ExecStatement::plain(s),
+        })
+        .collect())
 }
 
 /// İfadeye ve SQLSTATE'e göre ipucu (Karar 1/8/9, inceleme m-2: kod tek başına yetmez, başarısız ifade de eşleşmeli).
@@ -744,6 +868,22 @@ fn hint_for(kind: ObjectKind, op: &str, ctx: HintCtx, sql: &str, code: &str) -> 
         ("55000", ObjectKind::Partition) if sql.contains(" DETACH PARTITION ") && sql.ends_with(" CONCURRENTLY") => {
             PARTITION_DETACH_CONCURRENTLY_HINT
         }
+        // Plan 39a Karar 15 (SQLSTATE'ler Task 6'da Docker'da sabitlendi): tür + başarısız ifade birlikte eşleşmeli.
+        // 42710 (yinelenen FDW/server/mapping) özel ipucu almaz: PG iletisi yeter.
+        ("42501", ObjectKind::ForeignDataWrapper)
+            if !acl_op && (sql.starts_with("CREATE FOREIGN DATA WRAPPER ") || sql.starts_with("ALTER FOREIGN DATA WRAPPER ")) =>
+        {
+            FDW_SUPERUSER_HINT
+        }
+        ("42501", ObjectKind::ForeignServer) if !acl_op && sql.starts_with("CREATE SERVER ") => SERVER_USAGE_HINT,
+        ("42501", ObjectKind::UserMapping)
+            if ["CREATE USER MAPPING ", "ALTER USER MAPPING ", "DROP USER MAPPING "].iter().any(|p| sql.starts_with(p)) =>
+        {
+            USER_MAPPING_PRIVILEGE_HINT
+        }
+        ("HV00D", ObjectKind::ForeignDataWrapper | ObjectKind::ForeignServer | ObjectKind::UserMapping | ObjectKind::ForeignTable) => {
+            FDW_OPTION_HINT
+        }
         // Plan 20 Karar 15: yetki istekleri işleme (`op`) göre; genel 42501 kolundan önce.
         ("42501", _) if op == "privileges" => ACL_PRIVILEGE_HINT,
         ("42501", _) if op == "default_privileges" => DEFAULT_ACL_PRIVILEGE_HINT,
@@ -775,6 +915,10 @@ fn override_hint_for(kind: ObjectKind, op: &str, sql: &str, code: &str, pg_hint:
         }
         ("2BP01", ObjectKind::Type) if op == "alter" && sql.starts_with("ALTER TYPE ") && sql.contains(" ATTRIBUTE ") => TYPED_TABLE_HINT,
         ("42P13", _) if routine && pg_hint && sql.starts_with("CREATE OR REPLACE ") => OR_REPLACE_HINT,
+        // Plan 39a Karar 15: PG 2BP01'de her zaman İngilizce CASCADE ipucu verir; Türkçe karşılığı (bağlı nesnelerin de
+        // silineceği uyarısıyla) geçer. Tür + başarısız ifade birlikte eşleşmeli.
+        ("2BP01", ObjectKind::ForeignDataWrapper) if sql.starts_with("DROP FOREIGN DATA WRAPPER ") => FDW_DEPENDENTS_HINT,
+        ("2BP01", ObjectKind::ForeignServer) if sql.starts_with("DROP SERVER ") => FDW_DEPENDENTS_HINT,
         _ => return None,
     })
 }
@@ -784,20 +928,35 @@ fn override_hint_for(kind: ObjectKind, op: &str, sql: &str, code: &str, pg_hint:
 /// doğrulayıcı izi taşıyorsa sabit iletiyle değiştirilir (savunma; konum zaten `None`).
 #[cfg(test)]
 pub(crate) fn failure_payload_for(kind: ObjectKind, op: &str, failed: Option<&Statement>, committed: u32, e: &Error) -> ErrorPayload {
-    failure_payload_with(kind, op, HintCtx::default(), failed, committed, e)
+    failure_payload_with(kind, op, HintCtx::default(), false, failed, committed, e)
 }
 
-/// `failure_payload_for` + istek bağlamı (`HintCtx`).
+/// Rol dışı gizli değer yükü sabitlenmeli mi: başarısız ifade gizli ya da plan gizli değer planı (`secret_plan`).
+/// NOTICE süzgeci gibi plan genelindedir (Task 7 incelemesi: iletiler plan genelinde sabitlenirken hata yükü yalnız
+/// gizli ifadede sabitleniyordu); rol planı (SCRAM doğrulayıcısı yolu) etkilenmez.
+fn scrub_secret_payload(kind: ObjectKind, secret: bool, failed: Option<&Statement>) -> bool {
+    kind != ObjectKind::Role && (secret || failed.is_some_and(|s| s.redacted))
+}
+
+/// `failure_payload_for` + istek bağlamı (`HintCtx`) ve planın gizli değer planı olup olmadığı (`secret`).
 pub(crate) fn failure_payload_with(
     kind: ObjectKind,
     op: &str,
     ctx: HintCtx,
+    secret: bool,
     failed: Option<&Statement>,
     committed: u32,
     e: &Error,
 ) -> ErrorPayload {
     let mut p = apply::failure_payload(e);
-    if failed.is_some_and(|s| s.redacted) {
+    if scrub_secret_payload(kind, secret, failed) {
+        // Plan 39a Karar 7: rol dışı gizli ifade düz metin değer taşır; sunucu iletisi/ayrıntısı/ipucu onu (ya da
+        // seçenek/bağlantı parçalarını) yankılayabilir → her zaman sabit ileti. Gizli değer planında başarısız ifade
+        // gizli olmasa da aynı kural (NOTICE süzgeciyle tutarlı). Kural ipucu aşağıda yine eklenir.
+        p.message = SECRET_FAILURE_MESSAGE.into();
+        p.detail = None;
+        p.hint = None;
+    } else if failed.is_some_and(|s| s.redacted) {
         let leaks = |v: &Option<String>| v.as_deref().is_some_and(|t| t.contains("SCRAM-SHA-256$"));
         if p.message.contains("SCRAM-SHA-256$") || leaks(&p.detail) || leaks(&p.hint) {
             p.message = REDACTED_FAILURE_MESSAGE.into();
@@ -816,6 +975,36 @@ pub(crate) fn failure_payload_with(
         p.hint = Some(PARTIAL_APPLY_HINT.into());
     }
     p
+}
+
+/// Sonucu belirsiz başarısızlığın yükü (`apply::unknown_outcome_payload`: sabit "sonuç belirsiz" ipucu). Savunma
+/// (Task 3 incelemesi): rol dışı gizli ifadede ya da gizli değer planında `failure_payload_with` ile aynı kural —
+/// ileti sabit, `detail` silinir.
+fn unknown_payload_for(kind: ObjectKind, secret: bool, failed: Option<&Statement>, e: &Error) -> ErrorPayload {
+    let mut p = apply::unknown_outcome_payload(e);
+    if scrub_secret_payload(kind, secret, failed) {
+        p.message = SECRET_FAILURE_MESSAGE.into();
+        p.detail = None;
+    }
+    p
+}
+
+/// Rol dışı gizli değer planı: rol dışı türde gizlenmiş (düz metin değer taşıyan) ifade var.
+fn secret_plan(kind: ObjectKind, statements: &[Statement]) -> bool {
+    kind != ObjectKind::Role && statements.iter().any(|s| s.redacted)
+}
+
+/// Gizli değer planında toplanan sunucu iletileri: önem derecesi ve SQLSTATE korunur, metin sabit `SECRET_MESSAGE_HIDDEN`
+/// olur, `detail`/`hint` silinir. İletiler ifadeye bağlanamaz (tek akış) ve sunucu tarafı kod (event trigger, FDW
+/// doğrulayıcısı) ifade metnini — dolayısıyla değeri — yankılayabilir. Sınır aşımı iletisi (kodsuz, yalnız sayı) kalır.
+fn scrub_secret_messages(messages: Vec<ServerMessage>) -> Vec<ServerMessage> {
+    messages
+        .into_iter()
+        .map(|m| match m.code {
+            None => m,
+            code => ServerMessage { severity: m.severity, code, message: SECRET_MESSAGE_HIDDEN.into(), detail: None, hint: None },
+        })
+        .collect()
 }
 
 /// Üyelik kümesi (rol, admin) farklı mı: PG 16+ salt okunur `inheritOption`/`setOption` karşılaştırılmaz.
@@ -881,6 +1070,9 @@ fn default_acl_grants_differ(intended: &[Vec<AclGrant>], loaded: &DefaultAclDef)
 }
 
 const SCHEMA_NAME_SQL: &str = "SELECT nspname::text AS name FROM pg_namespace WHERE oid = $1";
+/// Plan 39a Karar 18: Server/User Mapping oluşturmanın üst nesnesi (FDW / server adı).
+const FDW_NAME_SQL: &str = "SELECT fdwname::text AS name FROM pg_foreign_data_wrapper WHERE oid = $1";
+const SERVER_NAME_SQL: &str = "SELECT srvname::text AS name FROM pg_foreign_server WHERE oid = $1";
 const TABLE_NAME_SQL: &str = "SELECT n.nspname::text AS schema, c.relname::text AS name \
      FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE c.oid = $1 AND c.relkind IN ('r', 'm', 'p')";
 
@@ -1041,7 +1233,7 @@ impl DdlManager {
         // (8)
         check_lock_timeout(opts.lock_timeout_ms)?;
         // (9) + (10)
-        password_gate(&view.statements, opts.password.as_ref())?;
+        password_gate(&view.statements, opts.password.as_ref(), request_def(req))?;
         let exec = materialize(&view.statements, req, opts.password.as_ref())?;
         let created = match req {
             PlanRequest::Create { def, .. } => Some(def.clone()),
@@ -1127,6 +1319,10 @@ impl DdlManager {
         apply::drain_closed(&mut notices, &mut messages).await;
         drop(notices);
         let messages = messages.finish();
+        // Rol dışı gizli değer planında iletiler ifadeye bağlanamaz (tek akış); değeri yankılayabilecekleri için
+        // (ör. `current_query()` yazdıran event trigger) metinleri sabitlenir.
+        let secret = secret_plan(kind, statements);
+        let messages = if secret { scrub_secret_messages(messages) } else { messages };
         // Arada (ör. Gezgin yenilemesi) açılmış bağlantı ve eski ad önbelleği de bırakılır.
         for &oid in &release {
             self.mgr.release_database(server, oid).await;
@@ -1169,9 +1365,9 @@ impl DdlManager {
                 let failed = statements.get(failed_index as usize);
                 let position = if failed.is_some_and(|s| s.redacted) { None } else { position };
                 let error = if outcome_unknown {
-                    apply::unknown_outcome_payload(&error)
+                    unknown_payload_for(kind, secret, failed, &error)
                 } else {
-                    failure_payload_with(kind, op, hint, failed, committed, &error)
+                    failure_payload_with(kind, op, hint, secret, failed, committed, &error)
                 };
                 // Kısmi uygulama: oluşturulan/yeniden adlandırılan nesne yine de bulunur (ör. CREATE DATABASE kalıcı).
                 let created = match created_after_failure(&created, committed) {
@@ -1211,10 +1407,11 @@ impl DdlManager {
         lock_timeout_ms: u32,
         password: Option<(&str, &Secret)>,
     ) -> Result<ApplyOutcome> {
-        let exec = materialize_for(statements, password.map(|p| p.0), password.map(|p| p.1))?;
+        let exec = materialize_for(statements, None, password.map(|p| p.0), password.map(|p| p.1))?;
         let job = Job {
             op,
-            kind: ObjectKind::Schema,
+            // Parola verilen test planı rol yoludur (`materialize_for(None, …)`); hata yükü de rol kuralını izler.
+            kind: if password.is_some() { ObjectKind::Role } else { ObjectKind::Schema },
             target,
             lock_timeout_ms,
             apply_id,
@@ -1355,6 +1552,15 @@ impl DdlManager {
             ObjectDef::Partition(d) => (ObjectKind::Partition, FIND_PARTITION_SQL.into(), text(&[&d.schema, &d.name])),
             ObjectDef::Policy(d) => (ObjectKind::Policy, FIND_POLICY_SQL.into(), text(&[&d.schema, &d.table, &d.name])),
             ObjectDef::Tablespace(d) => (ObjectKind::Tablespace, FIND_TABLESPACE_SQL.into(), text(&[&d.name])),
+            // Plan 39a Karar 17.
+            ObjectDef::ForeignDataWrapper(d) => (ObjectKind::ForeignDataWrapper, FIND_FDW_SQL.into(), text(&[&d.name])),
+            ObjectDef::ForeignServer(d) => (ObjectKind::ForeignServer, FIND_FOREIGN_SERVER_SQL.into(), text(&[&d.name])),
+            ObjectDef::UserMapping(d) => {
+                let mut p = text(&[&d.server]);
+                p.push(FindParam::OptText(d.role.clone()));
+                (ObjectKind::UserMapping, FIND_USER_MAPPING_SQL.into(), p)
+            }
+            ObjectDef::ForeignTable(d) => (ObjectKind::ForeignTable, FIND_FOREIGN_TABLE_SQL.into(), text(&[&d.schema, &d.name])),
         };
         let row = self
             .mgr
@@ -1449,6 +1655,10 @@ impl DdlManager {
         let invalid = |m: &str| Err(Error::Invalid(m.to_string()));
         if preset.is_some() && kind != ObjectKind::Function {
             return invalid("Bu ön ayar yalnızca fonksiyon için geçerlidir.");
+        }
+        // Üst nesne bağlamı yalnızca Server (FDW oid'i) ve User Mapping (server oid'i) oluşturmada (Plan 39a Karar 14).
+        if ctx.parent_oid.is_some() && !matches!(kind, ObjectKind::ForeignServer | ObjectKind::UserMapping) {
+            return invalid("Üst nesne bağlamı yalnızca server ve user mapping oluşturmada kullanılır.");
         }
         // Sunucu kapsamlı türlerde kullanılmaz (bakım veritabanı); diğerlerinde zorunlu.
         let database_oid = match target_for(kind, database_oid.into())? {
@@ -1657,6 +1867,71 @@ impl DdlManager {
                     }),
                 }
             }
+            // Plan 39a Karar 18 (`parentOid` yalnız Server/User Mapping'de; yukarıda denetlendi).
+            ObjectKind::ForeignDataWrapper if ctx != CreateContext::default() => {
+                return invalid("Foreign data wrapper veritabanı düzeyinde oluşturulur (şema/tablo bağlamı olmadan).");
+            }
+            ObjectKind::ForeignDataWrapper => ObjectDef::ForeignDataWrapper(ForeignDataWrapperDef {
+                name: String::new(),
+                owner: None,
+                handler: None,
+                validator: None,
+                options: vec![],
+                comment: None,
+                editable: true,
+                unsupported: vec![],
+            }),
+            ObjectKind::ForeignServer => {
+                let (Some(fdw_oid), None, None) = (ctx.parent_oid, ctx.schema_oid, ctx.table_oid) else {
+                    return invalid("Server yalnızca bir FDW altında oluşturulabilir.");
+                };
+                let fdw = self.name_by_oid(server, database_oid, FDW_NAME_SQL, fdw_oid, "foreign data wrapper").await?;
+                ObjectDef::ForeignServer(ForeignServerDef {
+                    name: String::new(),
+                    fdw,
+                    server_type: None,
+                    version: None,
+                    owner: None,
+                    options: vec![],
+                    password: PasswordChange::Keep,
+                    password_set: false,
+                    comment: None,
+                    editable: true,
+                    unsupported: vec![],
+                })
+            }
+            ObjectKind::UserMapping => {
+                let (Some(server_oid), None, None) = (ctx.parent_oid, ctx.schema_oid, ctx.table_oid) else {
+                    return invalid("User mapping yalnızca bir server altında oluşturulabilir.");
+                };
+                let srv = self.name_by_oid(server, database_oid, SERVER_NAME_SQL, server_oid, "foreign server").await?;
+                ObjectDef::UserMapping(UserMappingDef {
+                    server: srv,
+                    role: None,
+                    options: vec![],
+                    password: PasswordChange::Keep,
+                    password_set: false,
+                    editable: true,
+                    unsupported: vec![],
+                })
+            }
+            ObjectKind::ForeignTable => {
+                let (Some(schema_oid), None) = (ctx.schema_oid, ctx.table_oid) else {
+                    return invalid("Foreign table yalnızca bir şema altında oluşturulabilir.");
+                };
+                let schema = self.schema_name(server, database_oid, schema_oid).await?;
+                ObjectDef::ForeignTable(ForeignTableDef {
+                    schema,
+                    name: String::new(),
+                    owner: None,
+                    server: String::new(),
+                    columns: vec![],
+                    options: vec![],
+                    comment: None,
+                    editable: true,
+                    unsupported: vec![],
+                })
+            }
             ObjectKind::Partition => {
                 let Some(table_oid) = ctx.table_oid else {
                     return invalid("Bölüm yalnızca bir bölümlenmiş tablo altında oluşturulabilir.");
@@ -1753,6 +2028,15 @@ impl DdlManager {
             .run(server, Target::Database(database_oid), move |c| async move { c.client.query_opt(SCHEMA_NAME_SQL, &[&oid]).await })
             .await?;
         row.map(|r| r.get("name")).ok_or_else(|| Error::NotFound("şema".into()))
+    }
+
+    /// Tek `name` sütunlu ad sorgusu (`$1` = oid); satır yok → `NotFound(what)`.
+    async fn name_by_oid(&self, server: Uuid, database_oid: u32, sql: &'static str, oid: u32, what: &str) -> Result<String> {
+        let row = self
+            .mgr
+            .run(server, Target::Database(database_oid), move |c| async move { c.client.query_opt(sql, &[&oid]).await })
+            .await?;
+        row.map(|r| lossy(&r, "name")).ok_or_else(|| Error::NotFound(what.into()))
     }
 
     async fn table_name(&self, server: Uuid, database_oid: u32, oid: u32) -> Result<(String, String)> {
@@ -2199,7 +2483,7 @@ mod tests {
         };
         assert_eq!(serde_json::to_value(partial).unwrap()["created"], json!({"kind": "database", "oid": 9}));
         let c: CreateContext = serde_json::from_value(json!({"schemaOid": 5, "tableOid": null})).unwrap();
-        assert_eq!(c, CreateContext { schema_oid: Some(5), table_oid: None });
+        assert_eq!(c, CreateContext { schema_oid: Some(5), table_oid: None, parent_oid: None });
     }
 
     #[test]
@@ -2307,6 +2591,10 @@ mod tests {
             ObjectKind::Policy,
             ObjectKind::Partition,
             ObjectKind::Tablespace,
+            ObjectKind::ForeignDataWrapper,
+            ObjectKind::ForeignServer,
+            ObjectKind::UserMapping,
+            ObjectKind::ForeignTable,
         ];
         for k in kinds {
             for db in [None, Some(5)] {
@@ -2344,6 +2632,10 @@ mod tests {
             ObjectKind::Domain,
             ObjectKind::Policy,
             ObjectKind::Partition,
+            ObjectKind::ForeignDataWrapper,
+            ObjectKind::ForeignServer,
+            ObjectKind::UserMapping,
+            ObjectKind::ForeignTable,
         ] {
             assert_eq!(target_for(k, Some(5)).unwrap(), Target::Database(5), "{k:?}");
             assert!(matches!(target_for(k, None), Err(Error::Invalid(m)) if m == NEEDS_DATABASE), "{k:?}");
@@ -2395,6 +2687,7 @@ mod tests {
                     assert!(p.sql().starts_with("ALTER ROLE app PASSWORD 'SCRAM-SHA-256$4096:"), "biçim");
                     assert!(!p.sql().contains("gizli-parola-M1"), "düz metin olmamalı");
                 }
+                ExecSql::Secret(_) => panic!("rol planı genel gizli değer yolunu kullanmaz"),
             }
             // Debug çıktısı gizlenmiş metni yazmaz.
             let dbg = format!("{e:?}");
@@ -2420,22 +2713,22 @@ mod tests {
     fn materialize_refuses_mismatched_or_unusable_secrets() {
         let st = [stmt("CREATE ROLE app", false), role::password_redacted("app")];
         let ok = Secret::new("p");
-        assert!(materialize_for(&st, Some("app"), Some(&ok)).is_ok());
+        assert!(materialize_for(&st, None, Some("app"), Some(&ok)).is_ok());
         // Gizlenmiş ifade başka bir role ait: somutlaştırılmaz.
-        assert!(matches!(materialize_for(&st, Some("other"), Some(&ok)), Err(Error::Invalid(m)) if m == INVALID_DEF));
+        assert!(matches!(materialize_for(&st, None, Some("other"), Some(&ok)), Err(Error::Invalid(m)) if m == INVALID_DEF));
         // Plan dışı gizlenmiş metin somutlaşmaz.
         let forged = [stmt("DROP ROLE app", true)];
-        assert!(matches!(materialize_for(&forged, Some("app"), Some(&ok)), Err(Error::Invalid(m)) if m == INVALID_DEF));
-        assert!(matches!(materialize_for(&st, Some("app"), None), Err(Error::Invalid(m)) if m == ROLE_PASSWORD_MISSING));
-        assert!(matches!(materialize_for(&st, None, Some(&ok)), Err(Error::Invalid(m)) if m == ROLE_PASSWORD_MISSING));
+        assert!(matches!(materialize_for(&forged, None, Some("app"), Some(&ok)), Err(Error::Invalid(m)) if m == INVALID_DEF));
+        assert!(matches!(materialize_for(&st, None, Some("app"), None), Err(Error::Invalid(m)) if m == ROLE_PASSWORD_MISSING));
+        assert!(matches!(materialize_for(&st, None, None, Some(&ok)), Err(Error::Invalid(m)) if m == ROLE_PASSWORD_MISSING));
         let empty = Secret::new("");
-        assert!(matches!(materialize_for(&st, Some("app"), Some(&empty)), Err(Error::Invalid(m)) if m == role::SECRET_EMPTY_MSG));
+        assert!(matches!(materialize_for(&st, None, Some("app"), Some(&empty)), Err(Error::Invalid(m)) if m == role::SECRET_EMPTY_MSG));
         let nul = Secret::new(&format!("a{}b", char::from(0)));
-        let e = materialize_for(&st, Some("app"), Some(&nul)).unwrap_err();
+        let e = materialize_for(&st, None, Some("app"), Some(&nul)).unwrap_err();
         assert!(matches!(&e, Error::Invalid(m) if m == role::SECRET_NUL_MSG));
         // Gizlenmiş ifade yoksa parola metinleri hiç işlenmez.
         let plain = [stmt("CREATE ROLE app", false)];
-        assert_eq!(materialize_for(&plain, None, None).unwrap().len(), 1);
+        assert_eq!(materialize_for(&plain, None, None, None).unwrap().len(), 1);
     }
 
     #[test]
@@ -2443,11 +2736,151 @@ mod tests {
         let with = [stmt("CREATE ROLE app", false), role::password_redacted("app")];
         let without = [stmt("CREATE ROLE app", false)];
         let s = Secret::new("p");
-        assert!(password_gate(&with, Some(&s)).is_ok());
-        assert!(password_gate(&without, None).is_ok());
-        assert!(matches!(password_gate(&with, None), Err(Error::Invalid(m)) if m == ROLE_PASSWORD_MISSING));
-        assert!(matches!(password_gate(&without, Some(&s)), Err(Error::Invalid(m)) if m == PASSWORD_NOT_USED));
-        assert_eq!(crate::ddl_payload(&password_gate(&with, None).unwrap_err()).code, "role_password_missing");
+        assert!(password_gate(&with, Some(&s), None).is_ok());
+        assert!(password_gate(&without, None, None).is_ok());
+        assert!(matches!(password_gate(&with, None, None), Err(Error::Invalid(m)) if m == ROLE_PASSWORD_MISSING));
+        assert!(matches!(password_gate(&without, Some(&s), None), Err(Error::Invalid(m)) if m == PASSWORD_NOT_USED));
+        assert_eq!(crate::ddl_payload(&password_gate(&with, None, None).unwrap_err()).code, "role_password_missing");
+    }
+
+    /// Plan 39a Task 3: rol dışı gizli değer yolu. Gerçek Server / User Mapping biçimleri Task 5'te gelir; burada
+    /// biçim listesi doğrudan verilir (User Mapping biçimine benzer `[ADD, SET]`).
+    const MARKER: &str = "pgt_gizli_parola_7f3";
+
+    fn um_forms(v: SecretSql<'_>) -> Vec<String> {
+        ["ADD", "SET"]
+            .iter()
+            .map(|op| v.embed(&format!("ALTER USER MAPPING FOR app SERVER s OPTIONS ({op} password "), ")"))
+            .collect()
+    }
+
+    fn secret_stmt(sql: &str) -> Statement {
+        Statement { sql: sql.into(), risk: Risk::Safe, transactional: true, note: Some(build::SECRET_NOTE.into()), redacted: true }
+    }
+
+    fn schema_def() -> ObjectDef {
+        ObjectDef::Schema(SchemaDef { name: "s".into(), owner: None, comment: None })
+    }
+
+    #[test]
+    fn materialize_secret_uses_only_an_exactly_matching_form() {
+        let secret = Secret::new(&format!("{MARKER}'\\x"));
+        for (i, op) in ["ADD", "SET"].iter().enumerate() {
+            let redacted = secret_stmt(&format!("ALTER USER MAPPING FOR app SERVER s OPTIONS ({op} password ********)"));
+            let st = [stmt("CREATE USER MAPPING FOR app SERVER s", false), redacted];
+            let exec = materialize_secret(&st, Some(&secret), um_forms).unwrap();
+            assert_eq!(exec.len(), 2);
+            assert!(matches!(&exec[0].sql, ExecSql::Plan(t) if *t == st[0].sql));
+            match &exec[1].sql {
+                ExecSql::Secret(p) => {
+                    let want = format!("ALTER USER MAPPING FOR app SERVER s OPTIONS ({op} password E'{MARKER}''\\\\x')");
+                    assert_eq!(p.sql(), want, "{i}");
+                    assert!(build::scan_semicolons(p.sql()).is_clean());
+                }
+                _ => panic!("gizli ifade somutlaşmadı"),
+            }
+            assert_eq!((exec[1].transactional, exec[1].redacted), (true, true));
+            let dbg = format!("{exec:?}");
+            assert!(!dbg.contains(MARKER) && !dbg.contains("ALTER USER MAPPING"), "{dbg}");
+            // Plan değişmez: yer tutucu kalır.
+            assert!(st[1].sql.ends_with("password ********)") && !st[1].sql.contains(MARKER));
+        }
+    }
+
+    #[test]
+    fn materialize_secret_refusals() {
+        let ok = Secret::new(MARKER);
+        let invalid = |r: Result<Vec<ExecStatement<'_>>>| matches!(r, Err(Error::Invalid(m)) if m == INVALID_DEF);
+        let add = "ALTER USER MAPPING FOR app SERVER s OPTIONS (ADD password ********)";
+        // Biçim dışı gizli metin (başka kimlik, başka ifade, fazladan boşluk) somutlaşmaz.
+        for forged in [
+            "ALTER USER MAPPING FOR other SERVER s OPTIONS (ADD password ********)",
+            "DROP SERVER s",
+            "ALTER USER MAPPING FOR app SERVER s OPTIONS (ADD password  ********)",
+            "ALTER USER MAPPING FOR app SERVER s OPTIONS (ADD password ********); DROP ROLE app",
+        ] {
+            assert!(invalid(materialize_secret(&[secret_stmt(forged)], Some(&ok), um_forms)), "{forged}");
+        }
+        // İki gizli ifade.
+        assert!(invalid(materialize_secret(&[secret_stmt(add), secret_stmt(add)], Some(&ok), um_forms)));
+        // Biçim listesi boş (bu görevde tüm türler) ya da iki hâl uyuşmuyor.
+        assert!(invalid(materialize_secret(&[secret_stmt(add)], Some(&ok), |_| vec![])));
+        let lopsided = |v: SecretSql<'_>| match v {
+            SecretSql::Redacted => um_forms(v),
+            SecretSql::Value(_) => vec![],
+        };
+        assert!(invalid(materialize_secret(&[secret_stmt(add)], Some(&ok), lopsided)));
+        // Değer yok → SECRET_MISSING (kod role_password_missing).
+        let e = materialize_secret(&[secret_stmt(add)], None, um_forms).unwrap_err();
+        assert!(matches!(&e, Error::Invalid(m) if m == SECRET_MISSING));
+        assert_eq!(crate::ddl_payload(&e).code, "role_password_missing");
+        // Değer var ama gizli ifade yok → PASSWORD_NOT_USED; ikisi de yoksa düz liste.
+        let plain = [stmt("CREATE SERVER s FOREIGN DATA WRAPPER w", false)];
+        assert!(matches!(materialize_secret(&plain, Some(&ok), um_forms), Err(Error::Invalid(m)) if m == PASSWORD_NOT_USED));
+        assert_eq!(materialize_secret(&plain, None, um_forms).unwrap().len(), 1);
+        // Değer kabul kuralı: sabit iletiler, değer yankılanmaz.
+        let nul = Secret::new(&format!("{MARKER}{}", char::from(0)));
+        let over = Secret::new(&"p".repeat(crate::secret::MAX_SECRET_BYTES + 1));
+        for (bad, want) in [(Secret::new(""), role::SECRET_EMPTY_MSG), (nul, role::SECRET_NUL_MSG), (over, role::SECRET_TOO_LONG_MSG)] {
+            let e = materialize_secret(&[secret_stmt(add)], Some(&bad), um_forms).unwrap_err();
+            assert!(matches!(&e, Error::Invalid(m) if m == want && !m.contains(MARKER)), "{e:?}");
+        }
+    }
+
+    #[test]
+    fn materialize_for_routes_non_role_kinds_to_secret_forms() {
+        let ok = Secret::new(MARKER);
+        let def = schema_def();
+        let add = [secret_stmt("ALTER USER MAPPING FOR app SERVER s OPTIONS (ADD password ********)")];
+        // `build::secret_forms` gizli değeri olmayan türlerde (ör. şema) boş: o türde hiçbir gizli ifade somutlaşmaz.
+        assert!(build::secret_forms(&def, SecretSql::Redacted).is_empty());
+        assert!(matches!(materialize_for(&add, Some(&def), None, Some(&ok)), Err(Error::Invalid(m)) if m == INVALID_DEF));
+        assert!(matches!(materialize_for(&add, Some(&def), None, None), Err(Error::Invalid(m)) if m == SECRET_MISSING));
+        // Rol parolası yer tutucusu rol dışı türde de somutlaşmaz (rol yolu yalnız rol türünde).
+        let role_ph = [role::password_redacted("app")];
+        assert!(matches!(materialize_for(&role_ph, Some(&def), Some("app"), Some(&ok)), Err(Error::Invalid(m)) if m == INVALID_DEF));
+        // Rol türü mevcut yolu izler.
+        let mut r = role("app");
+        r.password = PasswordChange::Set;
+        let exec = materialize_for(&role_ph, Some(&ObjectDef::Role(r)), Some("app"), Some(&ok)).unwrap();
+        assert!(matches!(&exec[0].sql, ExecSql::Password(p) if p.sql().starts_with("ALTER ROLE app PASSWORD 'SCRAM")));
+        // Kapı: rol dışı türde eksik değer SECRET_MISSING, aynı kod.
+        let e = password_gate(&add, None, Some(&def)).unwrap_err();
+        assert!(matches!(&e, Error::Invalid(m) if m == SECRET_MISSING));
+        assert_eq!(crate::ddl_payload(&e).code, "role_password_missing");
+        assert!(matches!(password_gate(&add, None, Some(&ObjectDef::Role(role("app")))), Err(Error::Invalid(m)) if m == ROLE_PASSWORD_MISSING));
+        assert!(matches!(password_gate(&[], Some(&ok), Some(&def)), Err(Error::Invalid(m)) if m == PASSWORD_NOT_USED));
+        assert!(password_gate(&add, Some(&ok), Some(&def)).is_ok());
+    }
+
+    #[test]
+    fn secret_failure_payload_is_fixed_for_non_role_kinds() {
+        let redacted = secret_stmt("ALTER SERVER s OPTIONS (ADD password ********)");
+        let e = Error::Query {
+            sqlstate: Some("42601".into()),
+            message: format!("{MARKER} near …"),
+            detail: Some(format!("detay {MARKER}")),
+            hint: Some(format!("ipucu {MARKER}")),
+        };
+        for kind in [ObjectKind::ForeignServer, ObjectKind::UserMapping] {
+            let p = failure_payload_for(kind, "alter", Some(&redacted), 0, &e);
+            assert_eq!((p.message.as_str(), p.detail.as_deref(), p.hint.as_deref()), (SECRET_FAILURE_MESSAGE, None, None), "{kind:?}");
+            assert!(!format!("{p:?}").contains(MARKER));
+            // Kilit zaman aşımında da (genel yük PG iletisini `detail`'e koyar) sabit ileti.
+            let lock = Error::Query { sqlstate: Some("55P03".into()), message: MARKER.into(), detail: None, hint: None };
+            let p = failure_payload_for(kind, "alter", Some(&redacted), 0, &lock);
+            assert!(p.message == SECRET_FAILURE_MESSAGE && p.detail.is_none() && !format!("{p:?}").contains(MARKER), "{p:?}");
+            // Kural ipucu (PG ipucu silindikten sonra) yine eklenir.
+            let p = failure_payload_for(kind, "alter", Some(&redacted), 0, &q("42501", Some(MARKER)));
+            assert_eq!((p.message.as_str(), p.hint.as_deref()), (SECRET_FAILURE_MESSAGE, Some(PRIVILEGE_HINT)));
+            // Gizli olmayan ifadede ileti olduğu gibi kalır.
+            let p = failure_payload_for(kind, "alter", Some(&stmt("ALTER SERVER s OPTIONS (DROP password)", false)), 0, &q("42601", None));
+            assert_eq!(p.message, "m");
+        }
+        // Rol: mevcut davranış (yalnız SCRAM izi varsa maskeler).
+        let p = failure_payload_for(ObjectKind::Role, "alter", Some(&redacted), 0, &e);
+        assert_eq!(p.message, format!("{MARKER} near …"));
+        assert_eq!(p.detail, Some(format!("detay {MARKER}")));
     }
 
     fn q(code: &str, hint: Option<&str>) -> Error {
@@ -3022,6 +3455,375 @@ mod tests {
         assert_eq!(read_only_reason(Some("zz_gizli bilinmeyen")), generic);
     }
 
+    // ---- Plan 39a Task 7: FDW ailesi yönetici entegrasyonu ----
+
+    fn fdw_def(name: &str) -> ForeignDataWrapperDef {
+        ForeignDataWrapperDef {
+            name: name.into(),
+            owner: None,
+            handler: None,
+            validator: None,
+            options: vec![],
+            comment: None,
+            editable: true,
+            unsupported: vec![],
+        }
+    }
+
+    fn srv_def(name: &str) -> ForeignServerDef {
+        ForeignServerDef {
+            name: name.into(),
+            fdw: "w".into(),
+            server_type: None,
+            version: None,
+            owner: None,
+            options: vec![],
+            password: PasswordChange::Keep,
+            password_set: false,
+            comment: None,
+            editable: true,
+            unsupported: vec![],
+        }
+    }
+
+    fn um_def(server: &str, role: Option<&str>) -> UserMappingDef {
+        UserMappingDef {
+            server: server.into(),
+            role: role.map(str::to_string),
+            options: vec![],
+            password: PasswordChange::Keep,
+            password_set: false,
+            editable: true,
+            unsupported: vec![],
+        }
+    }
+
+    fn ft_def(schema: &str, name: &str) -> ForeignTableDef {
+        ForeignTableDef {
+            schema: schema.into(),
+            name: name.into(),
+            owner: None,
+            server: "s".into(),
+            columns: vec![],
+            options: vec![],
+            comment: None,
+            editable: true,
+            unsupported: vec![],
+        }
+    }
+
+    #[test]
+    fn fdw_family_read_only_gate_uses_fixed_reasons() {
+        // (yükleyici girdisi, beklenen sabit gerekçe): ad/anahtar gerekçeye girmez.
+        let cases = [
+            ("gizli seçenek sslpassword", "desteklenmeyen gizli seçenek"),
+            ("gizli seçenek password ", "desteklenmeyen gizli seçenek"),
+            (crate::load::OPTIONS_UNREADABLE_REASON, "seçenekler okunamadı (yetki)"),
+            ("INHERITS (kalıtım)", "kalıtım"),
+            ("PARTITION OF (bölüm)", "bölüm (PARTITION OF)"),
+            ("üretilmiş kolon zz_gizli_kolon", "üretilmiş kolon"),
+            ("EXTENSION zz_gizli_eklenti (eklentiye ait)", "eklentiye ait"),
+            ("CHECK zz_gizli_kisit", "desteklenmeyen CHECK kısıtı"),
+        ];
+        for (entry, want) in cases {
+            assert_eq!(read_only_reason(Some(entry)), want, "{entry}");
+        }
+        let ro = |u: &str| (false, vec![u.to_string()]);
+        let mut w = fdw_def("zz_gizli_fdw");
+        (w.editable, w.unsupported) = ro("EXTENSION zz_gizli_eklenti (eklentiye ait)");
+        let mut s = srv_def("zz_gizli_srv");
+        (s.editable, s.unsupported) = ro("gizli seçenek sslpassword");
+        let mut m = um_def("zz_gizli_srv", Some("zz_gizli_rol"));
+        (m.editable, m.unsupported) = ro(crate::load::OPTIONS_UNREADABLE_REASON);
+        let mut t = ft_def("public", "zz_gizli_ft");
+        (t.editable, t.unsupported) = ro("üretilmiş kolon zz_gizli_kolon");
+        let defs = [ObjectDef::ForeignDataWrapper(w), ObjectDef::ForeignServer(s), ObjectDef::UserMapping(m), ObjectDef::ForeignTable(t)];
+        for def in defs {
+            let object = ObjectRef { kind: def.kind(), oid: 1 };
+            let alter = PlanRequest::Alter { object, old: def.clone(), new: def.clone() };
+            let drop = PlanRequest::Drop { object, def: def.clone(), cascade: true, force: false, concurrently: false };
+            for req in [&alter, &drop] {
+                let msg = read_only_refusal(req).unwrap_or_else(|| panic!("salt okunur reddedilmeli: {:?}", def.kind()));
+                assert!(msg.starts_with(READ_ONLY_PREFIX), "{msg}");
+                assert!(!msg.contains("zz_gizli") && !msg.contains("sslpassword"), "ad/anahtar yok: {msg}");
+                assert_eq!(crate::ddl_payload(&Error::Invalid(msg)).code, "invalid");
+            }
+            // Create geçer.
+            assert_eq!(read_only_refusal(&PlanRequest::Create { def: def.clone(), concurrently: false }), None);
+        }
+        // Düzenlenebilir nesne geçer.
+        let ok = ObjectDef::ForeignServer(srv_def("s"));
+        let drop = PlanRequest::Drop { object: ObjectRef { kind: ok.kind(), oid: 1 }, def: ok, cascade: false, force: false, concurrently: false };
+        assert_eq!(read_only_refusal(&drop), None);
+    }
+
+    #[test]
+    fn fdw_family_identity_changed() {
+        let w = |n: &str| ObjectDef::ForeignDataWrapper(fdw_def(n));
+        let s = |n: &str| ObjectDef::ForeignServer(srv_def(n));
+        let m = |r: Option<&str>| ObjectDef::UserMapping(um_def("s", r));
+        let t = |sc: &str, n: &str| ObjectDef::ForeignTable(ft_def(sc, n));
+        let cases = [
+            (w("a"), w("a"), false),
+            (w("a"), w("b"), true),
+            (s("a"), s("a"), false),
+            (s("a"), s("b"), true),
+            // Yorum/seçenek farkı kimliği değiştirmez.
+            (s("a"), ObjectDef::ForeignServer(ForeignServerDef { comment: Some("x".into()), ..srv_def("a") }), false),
+            // User mapping: kimlik alter'da değişmez (değişim alan hatası), hiçbir zaman aranmaz.
+            (m(None), m(Some("r")), false),
+            (m(Some("r")), m(Some("r")), false),
+            (t("public", "a"), t("public", "a"), false),
+            (t("public", "a"), t("public", "b"), true),
+            (t("public", "a"), t("s2", "a"), true),
+        ];
+        for (a, b, want) in cases {
+            assert_eq!(identity_changed(&a, &b), want, "{a:?} → {b:?}");
+        }
+    }
+
+    #[test]
+    fn fdw_family_hints() {
+        let none = HintCtx::default();
+        let h = |k, op: &str, sql: &str, code: &str| hint_for(k, op, none, sql, code);
+        let (w, s, m, t) = (ObjectKind::ForeignDataWrapper, ObjectKind::ForeignServer, ObjectKind::UserMapping, ObjectKind::ForeignTable);
+        type Case<'a> = (ObjectKind, &'a str, &'a str, &'a str, Option<&'a str>);
+        let cases: [Case; 18] = [
+            (w, "create", "CREATE FOREIGN DATA WRAPPER w", "42501", Some(FDW_SUPERUSER_HINT)),
+            (w, "alter", "ALTER FOREIGN DATA WRAPPER w OPTIONS (ADD a '1')", "42501", Some(FDW_SUPERUSER_HINT)),
+            // COMMENT/OWNER gibi diğer FDW ifadeleri genel yetki ipucunu alır.
+            (w, "alter", "COMMENT ON FOREIGN DATA WRAPPER w IS 'x'", "42501", Some(PRIVILEGE_HINT)),
+            (s, "create", "CREATE SERVER s FOREIGN DATA WRAPPER w", "42501", Some(SERVER_USAGE_HINT)),
+            (s, "alter", "ALTER SERVER s OWNER TO r", "42501", Some(PRIVILEGE_HINT)),
+            (m, "create", "CREATE USER MAPPING FOR PUBLIC SERVER s", "42501", Some(USER_MAPPING_PRIVILEGE_HINT)),
+            (m, "alter", "ALTER USER MAPPING FOR r SERVER s OPTIONS (ADD user 'u')", "42501", Some(USER_MAPPING_PRIVILEGE_HINT)),
+            (m, "drop", "DROP USER MAPPING FOR r SERVER s", "42501", Some(USER_MAPPING_PRIVILEGE_HINT)),
+            // 2BP01 FDW/server silmesi `override_hint_for`'dadır (aşağıda); aynı kod başka türün ifadesinde ipucu almaz.
+            (t, "drop", "DROP FOREIGN TABLE public.t", "2BP01", None),
+            (s, "drop", "DROP FOREIGN DATA WRAPPER w", "2BP01", None),
+            (w, "create", "CREATE FOREIGN DATA WRAPPER w OPTIONS (x '1')", "HV00D", Some(FDW_OPTION_HINT)),
+            (s, "create", "CREATE SERVER s FOREIGN DATA WRAPPER w OPTIONS (x '1')", "HV00D", Some(FDW_OPTION_HINT)),
+            (m, "alter", "ALTER USER MAPPING FOR PUBLIC SERVER s OPTIONS (ADD x '1')", "HV00D", Some(FDW_OPTION_HINT)),
+            (t, "create", "CREATE FOREIGN TABLE public.t () SERVER s OPTIONS (x '1')", "HV00D", Some(FDW_OPTION_HINT)),
+            (ObjectKind::Table, "create", "CREATE TABLE t ()", "HV00D", None),
+            // Yinelenen nesne: özel ipucu yok.
+            (w, "create", "CREATE FOREIGN DATA WRAPPER w", "42710", None),
+            (s, "create", "CREATE SERVER s FOREIGN DATA WRAPPER w", "42710", None),
+            (m, "create", "CREATE USER MAPPING FOR PUBLIC SERVER s", "42710", None),
+        ];
+        for (kind, op, sql, code, want) in cases {
+            assert_eq!(h(kind, op, sql, code), want, "{kind:?} {code} {sql}");
+            // PG ipucu varken kural ipucu eklenmez (PG'ninki korunur).
+            let st = stmt(sql, false);
+            let p = failure_payload_for(kind, op, Some(&st), 0, &q(code, Some("pg")));
+            assert_eq!(p.hint.as_deref(), Some("pg"), "{kind:?} {code} {sql}");
+        }
+        // 2BP01 FDW/server silmesi: PG her zaman kendi CASCADE ipucunu verir; Türkçe ipucu onun yerine geçer (PG ipucu
+        // yokken de eklenir). Başka türün ifadesinde PG ipucu korunur.
+        for (kind, sql) in [(w, "DROP FOREIGN DATA WRAPPER w"), (s, "DROP SERVER s"), (s, "DROP SERVER s CASCADE")] {
+            assert_eq!(hint_for(kind, "drop", none, sql, "2BP01"), None, "{sql}");
+            for pg in [Some("Use DROP ... CASCADE to drop the dependent objects too."), None] {
+                let p = failure_payload_for(kind, "drop", Some(&stmt(sql, false)), 0, &q("2BP01", pg));
+                assert_eq!(p.hint.as_deref(), Some(FDW_DEPENDENTS_HINT), "{kind:?} {sql} {pg:?}");
+            }
+        }
+        for (kind, sql) in [(t, "DROP FOREIGN TABLE public.t"), (s, "DROP FOREIGN DATA WRAPPER w"), (w, "DROP SERVER s")] {
+            let p = failure_payload_for(kind, "drop", Some(&stmt(sql, false)), 0, &q("2BP01", Some("pg")));
+            assert_eq!(p.hint.as_deref(), Some("pg"), "{kind:?} {sql}");
+        }
+        // Gizli ifade hatası: PG ipucu (değeri yankılayabilir) silinir, kural ipucu yine eklenir; ileti sabit.
+        let secret = secret_stmt("ALTER SERVER s OPTIONS (ADD password ********)");
+        let e = Error::Query {
+            sqlstate: Some("HV00D".into()),
+            message: format!("invalid option {MARKER}"),
+            detail: None,
+            hint: Some(format!("Valid options: {MARKER}")),
+        };
+        let p = failure_payload_for(s, "create", Some(&secret), 0, &e);
+        assert_eq!((p.message.as_str(), p.detail.as_deref(), p.hint.as_deref()), (SECRET_FAILURE_MESSAGE, None, Some(FDW_OPTION_HINT)));
+        // Metinler ad/değer taşımaz.
+        for t in [FDW_SUPERUSER_HINT, SERVER_USAGE_HINT, USER_MAPPING_PRIVILEGE_HINT, FDW_DEPENDENTS_HINT, FDW_OPTION_HINT] {
+            assert!(!t.contains(MARKER) && !t.is_empty());
+        }
+    }
+
+    #[test]
+    fn secret_plan_scrubs_every_failing_statement_payload() {
+        // Gizli değer planında (NOTICE süzgeci gibi plan genelinde) gizli OLMAYAN başarısız ifadenin yükü de sabitlenir:
+        // ileti sabit, detail/PG ipucu silinir; kural ipucu yine eklenir.
+        let plain = stmt("CREATE SERVER s FOREIGN DATA WRAPPER w", false);
+        let e = Error::Query {
+            sqlstate: Some("HV00D".into()),
+            message: format!("invalid option {MARKER}"),
+            detail: Some(format!("detay {MARKER}")),
+            hint: Some(format!("Valid options: {MARKER}")),
+        };
+        for kind in [ObjectKind::ForeignServer, ObjectKind::UserMapping] {
+            let p = failure_payload_with(kind, "create", HintCtx::default(), true, Some(&plain), 0, &e);
+            assert_eq!((p.message.as_str(), p.detail.as_deref(), p.hint.as_deref()), (SECRET_FAILURE_MESSAGE, None, Some(FDW_OPTION_HINT)), "{kind:?}");
+            assert!(!format!("{p:?}").contains(MARKER));
+            let p = unknown_payload_for(kind, true, Some(&plain), &e);
+            assert_eq!((p.message.as_str(), p.detail.as_deref()), (SECRET_FAILURE_MESSAGE, None), "{kind:?}");
+            assert!(!format!("{p:?}").contains(MARKER));
+            // Gizli değer planı değilse ileti olduğu gibi kalır.
+            let p = failure_payload_with(kind, "create", HintCtx::default(), false, Some(&plain), 0, &e);
+            assert_eq!(p.message, format!("invalid option {MARKER}"));
+            assert_eq!(unknown_payload_for(kind, false, Some(&plain), &e).message, format!("invalid option {MARKER}"));
+        }
+        // Rol planı etkilenmez (`secret_plan` rolde zaten `false`; savunma: bayrak gelse bile).
+        let p = failure_payload_with(ObjectKind::Role, "alter", HintCtx::default(), true, Some(&plain), 0, &e);
+        assert_eq!((p.message, p.detail), (format!("invalid option {MARKER}"), Some(format!("detay {MARKER}"))));
+        assert_eq!(unknown_payload_for(ObjectKind::Role, true, Some(&plain), &e).message, format!("invalid option {MARKER}"));
+    }
+
+    #[test]
+    fn fdw_secret_never_reaches_debug_json_or_messages() {
+        let secret: Secret = serde_json::from_value(serde_json::json!(MARKER)).unwrap();
+        let o = ApplyOptions {
+            apply_id: Uuid::nil(),
+            lock_timeout_ms: 0,
+            expected_hash: "h".into(),
+            confirmed: false,
+            confirmed_production: false,
+            password: Some(secret.clone()),
+        };
+        assert!(!format!("{o:?}").contains(MARKER) && !serde_json::to_string(&o).unwrap().contains(MARKER));
+        // Gerçek üreticinin planı → çalıştırma listesi: `Debug` yer tutucudur.
+        let mk = |d: ObjectDef| PlanRequest::Create { def: d, concurrently: false };
+        let reqs = [
+            mk(ObjectDef::ForeignServer(ForeignServerDef { password: PasswordChange::Set, ..srv_def("zz_s") })),
+            mk(ObjectDef::UserMapping(UserMappingDef { password: PasswordChange::Set, ..um_def("zz_s", None) })),
+            mk(ObjectDef::UserMapping(UserMappingDef { password: PasswordChange::Set, ..um_def("zz_s", Some("app")) })),
+        ];
+        for req in &reqs {
+            let view = plan_view(req, 160000);
+            assert!(view.errors.is_empty(), "{:?}", view.errors);
+            assert!(!format!("{view:?}").contains(MARKER) && !serde_json::to_string(&view).unwrap().contains(MARKER));
+            password_gate(&view.statements, Some(&secret), request_def(req)).unwrap();
+            let exec = materialize(&view.statements, req, Some(&secret)).unwrap();
+            assert_eq!(exec.iter().filter(|e| matches!(e.sql, ExecSql::Secret(_))).count(), 1, "{req:?}");
+            assert!(!format!("{exec:?}").contains(MARKER), "çalıştırma listesi Debug'ında değer var");
+            // Değer eksik → SECRET_MISSING (kod role_password_missing).
+            let e = password_gate(&view.statements, None, request_def(req)).unwrap_err();
+            assert!(matches!(&e, Error::Invalid(m) if m == SECRET_MISSING));
+            assert_eq!(crate::ddl_payload(&e).code, "role_password_missing");
+        }
+        // Gizli ifadesiz planda değer → PASSWORD_NOT_USED.
+        let plain = mk(ObjectDef::ForeignServer(srv_def("zz_s")));
+        let view = plan_view(&plain, 160000);
+        let e = password_gate(&view.statements, Some(&secret), request_def(&plain)).unwrap_err();
+        assert!(matches!(&e, Error::Invalid(m) if m == PASSWORD_NOT_USED));
+        // Sonuç JSON'u: gizli ifade hatası (ileti sabit) ve sabitlenen iletiler.
+        let redacted = secret_stmt("ALTER SERVER zz_s OPTIONS (ADD password ********)");
+        let e = Error::Query { sqlstate: Some("HV00D".into()), message: MARKER.into(), detail: Some(MARKER.into()), hint: Some(MARKER.into()) };
+        let leaked = ServerMessage {
+            severity: "NOTICE".into(),
+            code: Some("00000".into()),
+            message: format!("sorgu: {MARKER}"),
+            detail: Some(MARKER.into()),
+            hint: Some(MARKER.into()),
+        };
+        let overflow = ServerMessage { severity: "INFO".into(), code: None, message: "3 ileti daha gösterilmedi".into(), detail: None, hint: None };
+        let statements = [stmt("CREATE SERVER zz_s FOREIGN DATA WRAPPER w", false), redacted.clone()];
+        assert!(secret_plan(ObjectKind::ForeignServer, &statements));
+        assert!(!secret_plan(ObjectKind::Role, &statements), "rol yolu (SCRAM doğrulayıcısı) değişmez");
+        assert!(!secret_plan(ObjectKind::ForeignServer, &statements[..1]));
+        let messages = scrub_secret_messages(vec![leaked, overflow.clone()]);
+        let hidden =
+            ServerMessage { severity: "NOTICE".into(), code: Some("00000".into()), message: SECRET_MESSAGE_HIDDEN.into(), detail: None, hint: None };
+        assert_eq!(messages, [hidden, overflow], "sınır aşımı iletisi (yalnız sayı) korunur");
+        let outcome = ApplyOutcome::Failed {
+            failed_index: 1,
+            committed: 0,
+            sqlstate: Some("HV00D".into()),
+            position: None,
+            error: failure_payload_for(ObjectKind::ForeignServer, "create", Some(&redacted), 0, &e),
+            created: None,
+            messages,
+        };
+        assert!(!serde_json::to_string(&outcome).unwrap().contains(MARKER) && !format!("{outcome:?}").contains(MARKER), "sonuçta değer var");
+        // Sonucu belirsiz kol da (savunma) gizli ifadede sabit ileti verir; rol ve gizli olmayan ifade değişmez.
+        let p = unknown_payload_for(ObjectKind::UserMapping, false, Some(&redacted), &e);
+        assert_eq!((p.message.as_str(), p.detail.as_deref()), (SECRET_FAILURE_MESSAGE, None));
+        assert!(p.hint.is_some() && !format!("{p:?}").contains(MARKER), "{p:?}");
+        let p = unknown_payload_for(ObjectKind::UserMapping, false, Some(&stmt("CREATE USER MAPPING FOR PUBLIC SERVER s", false)), &e);
+        assert_eq!(p.message, MARKER);
+        let p = unknown_payload_for(ObjectKind::Role, false, Some(&redacted), &e);
+        assert_eq!(p.message, MARKER);
+    }
+
+    #[tokio::test]
+    async fn fdw_family_defaults_refuse_bad_context_and_gates_refuse_before_connecting() {
+        use pgt_core::config::ServerConfig;
+        use pgt_core::registry::Registry;
+        let dir = tempfile::tempdir().unwrap();
+        let mut registry = Registry::load(dir.path().join("servers.json")).unwrap().registry;
+        let config = ServerConfig::new("x", "127.0.0.1", 1, "u");
+        let server = config.id;
+        registry.upsert(config).unwrap();
+        // Bağlantı yok: aşağıdaki her ret bağlantıdan önce gelmelidir (aksi bağlantı hatası olurdu).
+        let dm = DdlManager::new(Arc::new(ConnectionManager::new()), Arc::new(RwLock::new(registry)));
+        let ctx = |schema_oid, table_oid, parent_oid| CreateContext { schema_oid, table_oid, parent_oid };
+        let invalid = |r: Result<ObjectDef>| match r {
+            Err(Error::Invalid(m)) => {
+                assert_eq!(crate::ddl_payload(&Error::Invalid(m.clone())).code, "invalid", "kodsuz");
+                m
+            }
+            other => panic!("Invalid bekleniyordu: {other:?}"),
+        };
+        type Ctx = (Option<u32>, Option<u32>, Option<u32>);
+        let refused: [(ObjectKind, Ctx); 10] = [
+            (ObjectKind::ForeignDataWrapper, (None, None, Some(3))),
+            (ObjectKind::ForeignDataWrapper, (Some(2), None, None)),
+            (ObjectKind::ForeignTable, (Some(2), None, Some(3))),
+            (ObjectKind::ForeignTable, (None, None, None)),
+            (ObjectKind::ForeignTable, (Some(2), Some(4), None)),
+            (ObjectKind::ForeignServer, (None, None, None)),
+            (ObjectKind::ForeignServer, (Some(2), None, Some(3))),
+            (ObjectKind::UserMapping, (None, None, None)),
+            (ObjectKind::UserMapping, (None, Some(4), Some(3))),
+            // parentOid başka türde de reddedilir (Task 2 kapısı).
+            (ObjectKind::Schema, (None, None, Some(3))),
+        ];
+        for (kind, (s, t, p)) in refused {
+            let m = invalid(dm.defaults(server, Some(5), kind, ctx(s, t, p), None).await);
+            assert!(!m.is_empty(), "{kind:?}");
+        }
+        let m = invalid(dm.defaults(server, Some(5), ObjectKind::ForeignServer, ctx(None, None, None), None).await);
+        assert_eq!(m, "Server yalnızca bir FDW altında oluşturulabilir.");
+        // FDW bağlamsız: sorgusuz varsayılan.
+        let d = dm.defaults(server, Some(5), ObjectKind::ForeignDataWrapper, CreateContext::default(), None).await.unwrap();
+        assert_eq!(d, ObjectDef::ForeignDataWrapper(fdw_def("")));
+        // Veritabanı yok.
+        let r = dm.defaults(server, None::<u32>, ObjectKind::ForeignDataWrapper, CreateContext::default(), None).await;
+        assert!(matches!(r, Err(Error::Invalid(m)) if m == NEEDS_DATABASE));
+
+        // Eklentiye ait FDW (postgres_fdw) alter/drop: salt okunur reddi bağlantıdan önce.
+        let mut w = fdw_def("postgres_fdw");
+        (w.editable, w.unsupported) = (false, vec!["EXTENSION postgres_fdw (eklentiye ait)".into()]);
+        let object = ObjectRef { kind: ObjectKind::ForeignDataWrapper, oid: 1 };
+        let new = ObjectDef::ForeignDataWrapper(ForeignDataWrapperDef { comment: Some("x".into()), ..w.clone() });
+        let def = ObjectDef::ForeignDataWrapper(w);
+        let reqs = [
+            PlanRequest::Alter { object, old: def.clone(), new },
+            PlanRequest::Drop { object, def, cascade: true, force: false, concurrently: false },
+        ];
+        for req in reqs {
+            let o = ApplyOptions {
+                apply_id: Uuid::new_v4(),
+                lock_timeout_ms: 5000,
+                expected_hash: String::new(),
+                confirmed: true,
+                confirmed_production: true,
+                password: None,
+            };
+            match dm.apply(server, Some(5), &req, o).await {
+                Err(Error::Invalid(m)) => assert_eq!(m, format!("{READ_ONLY_PREFIX}eklentiye ait")),
+                other => panic!("salt okunur reddi bekleniyordu: {other:?}"),
+            }
+        }
+    }
+
     #[test]
     fn routine_type_domain_hints() {
         let none = HintCtx { leakproof: false };
@@ -3059,7 +3861,7 @@ mod tests {
             (ObjectKind::Trigger, "drop", "DROP TRIGGER t ON public.x", "2BP01", none, None),
         ];
         for (kind, op, sql, code, ctx, want) in cases {
-            let p = failure_payload_with(kind, op, ctx, Some(&stmt(sql, false)), 0, &q(code, None));
+            let p = failure_payload_with(kind, op, ctx, false, Some(&stmt(sql, false)), 0, &q(code, None));
             assert_eq!(p.hint.as_deref(), want, "{kind:?} {op} {code} {sql}");
         }
         // PG'nin kendi ipucu: CASCADE ya da SQL öneren ipuçları bu akışlarda yanıltıcıdır → bizimki geçer; diğerleri korunur.
@@ -3069,10 +3871,10 @@ mod tests {
             (ObjectKind::Function, "alter", "CREATE OR REPLACE FUNCTION public.f() RETURNS void", "42P13", OR_REPLACE_HINT),
             (ObjectKind::Procedure, "alter", "CREATE OR REPLACE PROCEDURE public.p()", "42P13", OR_REPLACE_HINT),
         ] {
-            let p = failure_payload_with(kind, op, none, Some(&stmt(sql, false)), 0, &q(code, Some("Use CASCADE")));
+            let p = failure_payload_with(kind, op, none, false, Some(&stmt(sql, false)), 0, &q(code, Some("Use CASCADE")));
             assert_eq!(p.hint.as_deref(), Some(want), "{kind:?} {code}");
         }
-        let p = failure_payload_with(ObjectKind::Function, "drop", none, Some(&stmt("DROP FUNCTION f()", false)), 0, &q("2BP01", Some("pg")));
+        let p = failure_payload_with(ObjectKind::Function, "drop", none, false, Some(&stmt("DROP FUNCTION f()", false)), 0, &q("2BP01", Some("pg")));
         assert_eq!(p.hint.as_deref(), Some("pg"));
         // İpuçları SQL/ad/değer taşımaz.
         for h in [ROUTINE_REBUILD_DEPENDENTS_HINT, OR_REPLACE_HINT, ROUTINE_KIND_HINT, TYPED_TABLE_HINT, TYPE_COLUMN_RETYPE_HINT, LEAKPROOF_HINT] {

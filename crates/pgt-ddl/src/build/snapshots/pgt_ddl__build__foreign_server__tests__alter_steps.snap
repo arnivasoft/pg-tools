@@ -1,0 +1,46 @@
+---
+source: crates/pgt-ddl/src/build/foreign_server.rs
+expression: out
+---
+# yalnız ad
+[Safe] ALTER SERVER s RENAME TO s2
+
+# parola set (tanımlı)
+[Safe] ALTER SERVER s OPTIONS (SET password ********)  -- Gizli değer; uygulamada girilen değer kullanılır.
+WARN: Değer sunucuya düz metin olarak gider; sunucu günlüğüne (log_statement) ve pg_stat_statements'a düşebilir.
+
+# parola set (tanımsız)
+[Safe] ALTER SERVER s OPTIONS (ADD password ********)  -- Gizli değer; uygulamada girilen değer kullanılır.
+WARN: Değer sunucuya düz metin olarak gider; sunucu günlüğüne (log_statement) ve pg_stat_statements'a düşebilir.
+
+# parola clear
+[Safe] ALTER SERVER s OPTIONS (DROP password)
+
+# ad + parola
+[Safe] ALTER SERVER s RENAME TO "Yeni Ad"
+[Safe] ALTER SERVER "Yeni Ad" OPTIONS (SET password ********)  -- Gizli değer; uygulamada girilen değer kullanılır.
+WARN: Değer sunucuya düz metin olarak gider; sunucu günlüğüne (log_statement) ve pg_stat_statements'a düşebilir.
+
+# sürüm kaldır
+[Safe] ALTER SERVER s VERSION NULL
+
+# sürüm değiş
+[Safe] ALTER SERVER s VERSION '17''beta'
+
+# seçenek
+[Safe] ALTER SERVER s OPTIONS (ADD dbname 'app', SET port '6543', DROP host)
+
+# yorum sil
+[Safe] COMMENT ON SERVER s IS NULL
+
+# sahip
+[Safe] ALTER SERVER s OWNER TO o2
+
+# hepsi
+[Safe] ALTER SERVER s RENAME TO s2
+[Safe] ALTER SERVER s2 VERSION '17'
+[Safe] ALTER SERVER s2 OPTIONS (SET host 'h2', DROP port)
+[Safe] ALTER SERVER s2 OPTIONS (SET password ********)  -- Gizli değer; uygulamada girilen değer kullanılır.
+[Safe] COMMENT ON SERVER s2 IS 'yeni'
+[Safe] ALTER SERVER s2 OWNER TO o2
+WARN: Değer sunucuya düz metin olarak gider; sunucu günlüğüne (log_statement) ve pg_stat_statements'a düşebilir.

@@ -20,11 +20,15 @@
 //!   `original = Some(ad)`, domain kısıtları ad sırasıyla `pg_get_constraintdef` gövdesi; `unsupported` doluysa
 //!   `editable = false`).
 //!
+//! - FDW/Server/User Mapping/Foreign Table (Plan 39a): bkz. `parse_fdw`/`parse_foreign_server`/`parse_user_mapping`/
+//!   `parse_foreign_table` (seçenekler katalog sırasıyla, `original = Some(ad)`; gizli anahtarın değeri SQL'de NULL'a
+//!   çevrilir ve hiçbir alana girmez; `unsupported` doluysa `editable = false`).
+//!
 //! Okuma salt okunur katalog bağlantısındandır; SQL/değerler günlüğe yazılmaz.
 
 use pgt_catalog::version::{PgVersion, VersionedSql};
 use pgt_core::connection::{ConnectionManager, Target};
-use pgt_core::pgtext::{is_utf8, lossy, lossy_opt, lossy_vec};
+use pgt_core::pgtext::{PgText, is_utf8, lossy, lossy_opt, lossy_vec};
 use pgt_core::{Error, Result};
 use serde::{Deserialize, Serialize};
 use tokio_postgres::{Client, Row};
@@ -119,6 +123,15 @@ static PARTITION_SQL: VersionedSql = VersionedSql(&[
     (10, include_str!("sql/load_partition.sql")),
     (14, include_str!("sql/load_partition.pg14.sql")),
 ]);
+/// Plan 39a: FDW ailesi. Tek sürüm (PG 10+ ortak katalog); yalnız foreign table kolonlarında PG 12 `attgenerated`.
+static FDW_SQL: VersionedSql = VersionedSql(&[(10, include_str!("sql/load_fdw.sql"))]);
+static FOREIGN_SERVER_SQL: VersionedSql = VersionedSql(&[(10, include_str!("sql/load_foreign_server.sql"))]);
+static USER_MAPPING_SQL: VersionedSql = VersionedSql(&[(10, include_str!("sql/load_user_mapping.sql"))]);
+static FOREIGN_TABLE_SQL: VersionedSql = VersionedSql(&[(10, include_str!("sql/load_foreign_table.sql"))]);
+static FOREIGN_TABLE_COLUMNS_SQL: VersionedSql = VersionedSql(&[
+    (10, include_str!("sql/load_foreign_table_columns.pg10.sql")),
+    (12, include_str!("sql/load_foreign_table_columns.sql")),
+]);
 
 const SYSTEM_ERROR: &str = "sistem nesnesi düzenlenemez";
 
@@ -204,11 +217,16 @@ pub async fn load(mgr: &ConnectionManager, server: Uuid, database_oid: impl Into
         // Sunucu kapsamlı: bakım veritabanında (veritabanı oid'i yok sayılır).
         ObjectKind::Tablespace => load_tablespace(mgr, server, Target::Maintenance, obj.oid).await,
         ObjectKind::Partition => load_partition(mgr, server, database_oid, obj.oid).await,
+        ObjectKind::ForeignDataWrapper => parse_fdw(run_oid(mgr, server, database_oid, &FDW_SQL, obj.oid).await?),
+        ObjectKind::ForeignServer => parse_foreign_server(run_oid(mgr, server, database_oid, &FOREIGN_SERVER_SQL, obj.oid).await?),
+        ObjectKind::UserMapping => parse_user_mapping(run_oid(mgr, server, database_oid, &USER_MAPPING_SQL, obj.oid).await?),
+        ObjectKind::ForeignTable => load_foreign_table(mgr, server, database_oid, obj.oid).await,
     }
 }
 
 /// Şema kapsamlı türleri (Schema, Sequence, Extension, Index, Table, View, MaterializedView, Function, Procedure,
-/// Trigger, Type, Domain, Policy) verilen istemcide yükler. Sorgular, sıra ve normalleştirme `load` ile aynıdır.
+/// Trigger, Type, Domain, Policy, Partition, ForeignDataWrapper, ForeignServer, UserMapping, ForeignTable) verilen
+/// istemcide yükler. Sorgular, sıra ve normalleştirme `load` ile aynıdır.
 /// Database/Role/Tablespace → `Error::Invalid(SERVER_SCOPED_MSG)`. Sorgu hatası `Error::from_query` ile eşlenir.
 pub async fn load_in(client: &Client, version_num: u32, obj: ObjectRef) -> Result<ObjectDef> {
     in_scope(obj.kind)?;
@@ -230,6 +248,10 @@ pub async fn load_in(client: &Client, version_num: u32, obj: ObjectRef) -> Resul
         ObjectKind::Database | ObjectKind::Role | ObjectKind::Tablespace => Err(Error::Invalid(SERVER_SCOPED_MSG.to_string())),
         ObjectKind::Policy => parse_policy(fetch_policy(client, v, oid).await.map_err(q)?),
         ObjectKind::Partition => parse_partition(fetch_partition(client, v, oid).await.map_err(q)?),
+        ObjectKind::ForeignDataWrapper => parse_fdw(query_oid(client, v, &FDW_SQL, oid).await.map_err(q)?),
+        ObjectKind::ForeignServer => parse_foreign_server(query_oid(client, v, &FOREIGN_SERVER_SQL, oid).await.map_err(q)?),
+        ObjectKind::UserMapping => parse_user_mapping(query_oid(client, v, &USER_MAPPING_SQL, oid).await.map_err(q)?),
+        ObjectKind::ForeignTable => parse_foreign_table(fetch_foreign_table(client, v, oid).await.map_err(q)?),
     }
 }
 
@@ -1850,6 +1872,201 @@ async fn load_tablespace(mgr: &ConnectionManager, server: Uuid, target: Target, 
     }))
 }
 
+// ---------------------------------------------------------------------------------------------------------------
+// FDW / Foreign Server / User Mapping / Foreign Table (Plan 39a)
+// ---------------------------------------------------------------------------------------------------------------
+
+/// Gizli anahtarlı seçeneğin salt okunur gerekçe öneki (Karar 12; `password` dışındaki gizli anahtarlar, ör. `sslpassword`).
+const SECRET_OPTION_PREFIX: &str = "gizli seçenek ";
+/// Seçenekleri okunamayan (görünüm koşulu sağlanmayan) user mapping'in gerekçesi (Karar 12).
+pub(crate) const OPTIONS_UNREADABLE_REASON: &str = "seçenekler okunamadı (yetki)";
+
+/// `option_names`/`option_values` paralel dizileri (katalog sırası) → genel seçenekler (`original = Some(ad)`).
+/// Gizli anahtarlı (`is_secret_key` ya da SQL'in NULL'ladığı değer) öğeler listeye girmez; değerleri SQL'de zaten
+/// NULL'dur. `password_field` (Server/User Mapping): `password` anahtarı yalnız varlığıyla bildirilir (dönüşün ikinci
+/// öğesi = `password_set`);
+/// diğer gizli anahtarlar ve FDW/Foreign Table/kolon seçeneklerindeki tüm gizli anahtarlar `gizli seçenek <ad>`
+/// gerekçesiyle tanımı salt okunur yapar (bir kez).
+fn loaded_options(r: &Row, password_field: bool, unsupported: &mut Vec<String>) -> (Vec<GenericOption>, bool) {
+    let names = lossy_vec(r, "option_names");
+    let values: Vec<Option<String>> =
+        r.get::<_, Vec<Option<PgText>>>("option_values").into_iter().map(|v| v.map(PgText::into_lossy)).collect();
+    let (mut options, mut password_set) = (vec![], false);
+    for (name, value) in names.into_iter().zip(values) {
+        // NULL değer: SQL gizli sınamasının (Rust kuralının üst kümesi) maskelediği anahtar → gizli sayılır.
+        if value.is_none() || pgt_catalog::mask::is_secret_key(&name) {
+            if password_field && name == "password" {
+                password_set = true;
+            } else {
+                let reason = format!("{SECRET_OPTION_PREFIX}{name}");
+                if !unsupported.contains(&reason) {
+                    unsupported.push(reason);
+                }
+            }
+            continue;
+        }
+        options.push(GenericOption { original: Some(name.clone()), name, value: value.unwrap_or_default() });
+    }
+    (options, password_set)
+}
+
+/// Eklentiye ait nesnenin gerekçesi (`EXTENSION <e> (eklentiye ait)`; Karar 12).
+fn note_extension(r: &Row, unsupported: &mut Vec<String>) {
+    if let Some(e) = lossy_opt(r, "extension") {
+        unsupported.push(format!("EXTENSION {e} (eklentiye ait)"));
+    }
+}
+
+/// Şema + ad sütun çifti → `ProcRef` (biri NULL ise `None`: FDW'de handler/validator yok).
+fn proc_ref(r: &Row, schema: &str, name: &str) -> Option<ProcRef> {
+    match (lossy_opt(r, schema), lossy_opt(r, name)) {
+        (Some(schema), Some(name)) => Some(ProcRef { schema, name }),
+        _ => None,
+    }
+}
+
+fn comment_of(r: &Row) -> Option<String> {
+    lossy_opt(r, "comment").filter(|c| !c.is_empty())
+}
+
+/// FDW yükleyicisi. Normalleştirme: sahip `Some`; handler/validator `ProcRef` (şema nitelikli; yoksa `None`); seçenekler
+/// katalog sırasıyla; boş yorum `None`. `unsupported` (R5; doluysa `editable = false`): `EXTENSION e (eklentiye ait)`
+/// (ör. `postgres_fdw`; altındaki server/mapping/foreign table etkilenmez), `gizli seçenek <ad>`, geçersiz UTF-8.
+fn parse_fdw(rows: Vec<Row>) -> Result<ObjectDef> {
+    let r = rows.first().ok_or_else(|| not_found("foreign data wrapper"))?;
+    let mut unsupported = vec![];
+    note_extension(r, &mut unsupported);
+    let (options, _) = loaded_options(r, false, &mut unsupported);
+    note_invalid_utf8(&[&rows], &mut unsupported);
+    Ok(ObjectDef::ForeignDataWrapper(ForeignDataWrapperDef {
+        name: lossy(r, "name"),
+        owner: lossy_opt(r, "owner"),
+        handler: proc_ref(r, "handler_schema", "handler_name"),
+        validator: proc_ref(r, "validator_schema", "validator_name"),
+        options,
+        comment: comment_of(r),
+        editable: unsupported.is_empty(),
+        unsupported,
+    }))
+}
+
+/// Foreign server yükleyicisi. Normalleştirme: `fdw` = FDW adı; `TYPE`/`VERSION` NULL → `None`; sahip `Some`;
+/// seçenekler katalog sırasıyla, `password` **listede yok** (`password_set` = anahtarın varlığı; değer hiç okunmaz);
+/// `password = keep`; boş yorum `None`. `unsupported`: eklentiye ait, `gizli seçenek <ad>` (ör. `sslpassword`), UTF-8.
+fn parse_foreign_server(rows: Vec<Row>) -> Result<ObjectDef> {
+    let r = rows.first().ok_or_else(|| not_found("foreign server"))?;
+    let mut unsupported = vec![];
+    note_extension(r, &mut unsupported);
+    let (options, password_set) = loaded_options(r, true, &mut unsupported);
+    note_invalid_utf8(&[&rows], &mut unsupported);
+    Ok(ObjectDef::ForeignServer(ForeignServerDef {
+        name: lossy(r, "name"),
+        fdw: lossy(r, "fdw"),
+        server_type: lossy_opt(r, "server_type"),
+        version: lossy_opt(r, "version"),
+        owner: lossy_opt(r, "owner"),
+        options,
+        password: PasswordChange::Keep,
+        password_set,
+        comment: comment_of(r),
+        editable: unsupported.is_empty(),
+        unsupported,
+    }))
+}
+
+/// User mapping yükleyicisi (`ObjectRef.oid` = `umid`). Normalleştirme: `role` `None` = PUBLIC; seçenekler katalog
+/// sırasıyla, `password` listede yok (`password_set`); `password = keep`. Görünüm koşulu (`options_readable`)
+/// sağlanmazsa `unsupported = ["seçenekler okunamadı (yetki)"]`, `options = []`, `password_set = false` (seçeneksiz
+/// ama okunabilir eşleme düzenlenebilir: NULL `umoptions` tek başına ölçüt değildir). Diğer gizli anahtarlar salt okunur.
+fn parse_user_mapping(rows: Vec<Row>) -> Result<ObjectDef> {
+    let r = rows.first().ok_or_else(|| not_found("user mapping"))?;
+    let mut unsupported = vec![];
+    let (options, password_set) = if r.get::<_, bool>("options_readable") {
+        loaded_options(r, true, &mut unsupported)
+    } else {
+        unsupported.push(OPTIONS_UNREADABLE_REASON.to_string());
+        (vec![], false)
+    };
+    note_invalid_utf8(&[&rows], &mut unsupported);
+    Ok(ObjectDef::UserMapping(UserMappingDef {
+        server: lossy(r, "server"),
+        role: lossy_opt(r, "role"),
+        options,
+        password: PasswordChange::Keep,
+        password_set,
+        editable: unsupported.is_empty(),
+        unsupported,
+    }))
+}
+
+async fn fetch_foreign_table(c: &Client, v: PgVersion, oid: u32) -> QueryResult<(Vec<Row>, Vec<Row>)> {
+    let params: [&(dyn ToSql + Sync); 1] = [&oid];
+    let head = c.query(FOREIGN_TABLE_SQL.pick(v), &params).await?;
+    let cols = if head.is_empty() { vec![] } else { c.query(FOREIGN_TABLE_COLUMNS_SQL.pick(v), &params).await? };
+    Ok((head, cols))
+}
+
+async fn load_foreign_table(mgr: &ConnectionManager, server: Uuid, db: u32, oid: u32) -> Result<ObjectDef> {
+    let rows = mgr
+        .run(server, Target::Database(db), move |c| async move { fetch_foreign_table(&c.client, PgVersion(c.version_num()), oid).await })
+        .await?;
+    parse_foreign_table(rows)
+}
+
+/// Foreign table yükleyicisi. Normalleştirme: sahip `Some`; kolonlar `attnum` sırasıyla, `original = Some(ad)`, tip
+/// `format_type`, varsayılan `pg_get_expr` metni olduğu gibi, collation yalnız tipin varsayılanından farklıysa, kolon
+/// seçenekleri katalog sırasıyla; tablo seçenekleri katalog sırasıyla; boş yorum `None`; kolon yorumları modellenmez.
+/// Sistem şeması → `Invalid`. `unsupported` (R5): `EXTENSION e`, `PARTITION OF` (bölüm), `INHERITS` (kalıtım),
+/// `CHECK <ad>` (ad sırasıyla), `üretilmiş kolon <ad>` (identity/generated; varsayılanı yüklenmez), `gizli seçenek
+/// <ad>`, geçersiz UTF-8.
+fn parse_foreign_table((head, cols): (Vec<Row>, Vec<Row>)) -> Result<ObjectDef> {
+    let h = head.first().ok_or_else(|| not_found("foreign table"))?;
+    refuse_system(h)?;
+    let mut unsupported = vec![];
+    note_extension(h, &mut unsupported);
+    if h.get::<_, bool>("is_partition") {
+        unsupported.push("PARTITION OF (bölüm)".to_string());
+    }
+    if h.get::<_, bool>("inherits") {
+        unsupported.push("INHERITS (kalıtım)".to_string());
+    }
+    unsupported.extend(lossy_vec(h, "checks").into_iter().map(|c| format!("{CHECK_LABEL} {c}")));
+    let columns = cols
+        .iter()
+        .map(|c| {
+            let name = lossy(c, "name");
+            let generated: bool = c.get("generated");
+            if generated {
+                unsupported.push(format!("üretilmiş kolon {name}"));
+            }
+            let (options, _) = loaded_options(c, false, &mut unsupported);
+            ForeignColumnDef {
+                attnum: Some(c.get("attnum")),
+                original: Some(name.clone()),
+                name,
+                type_name: lossy(c, "type_name"),
+                not_null: c.get("not_null"),
+                default: if generated { None } else { lossy_opt(c, "default_expr") },
+                collation: lossy_opt(c, "collation"),
+                options,
+            }
+        })
+        .collect();
+    let (options, _) = loaded_options(h, false, &mut unsupported);
+    note_invalid_utf8(&[&head, &cols], &mut unsupported);
+    Ok(ObjectDef::ForeignTable(ForeignTableDef {
+        schema: lossy(h, "schema"),
+        name: lossy(h, "name"),
+        owner: lossy_opt(h, "owner"),
+        server: lossy(h, "server"),
+        columns,
+        options,
+        comment: comment_of(h),
+        editable: unsupported.is_empty(),
+        unsupported,
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1897,6 +2114,10 @@ mod tests {
             ObjectKind::Type,
             ObjectKind::Domain,
             ObjectKind::Policy,
+            ObjectKind::ForeignDataWrapper,
+            ObjectKind::ForeignServer,
+            ObjectKind::UserMapping,
+            ObjectKind::ForeignTable,
         ];
         for k in scoped {
             assert!(in_scope(k).is_ok(), "{k:?}");

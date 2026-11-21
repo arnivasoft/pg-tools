@@ -22,6 +22,7 @@ confirmed: boolean,
  */
 confirmedProduction: boolean, 
 /**
- * Rol parolası (`PasswordChange::Set`); yalnızca uygulamada gelir, `Debug`/`Serialize` değeri yazmaz.
+ * Rol parolası ya da gizli seçenek değeri (Server/User Mapping `password`; `PasswordChange::Set`); yalnızca
+ * uygulamada gelir, `Debug`/`Serialize` değeri yazmaz.
  */
 password: string | null, };

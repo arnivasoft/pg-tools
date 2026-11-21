@@ -113,13 +113,38 @@ fn defs() -> Vec<(ObjectKind, Value)> {
                    "partitionBy": null, "tablespace": null, "owner": null, "comment": null,
                    "detachPending": false, "editable": true, "unsupported": []}),
         ),
+        (
+            ObjectKind::ForeignDataWrapper,
+            json!({"kind": "foreign_data_wrapper", "name": "w", "owner": "me", "handler": {"schema": "public", "name": "h"},
+                   "validator": {"schema": "public", "name": "v"}, "options": [{"name": "debug", "value": "true", "original": "debug"}],
+                   "comment": null, "editable": true, "unsupported": []}),
+        ),
+        (
+            ObjectKind::ForeignServer,
+            json!({"kind": "foreign_server", "name": "s", "fdw": "w", "serverType": null, "version": "1", "owner": "me",
+                   "options": [{"name": "host", "value": "db", "original": null}], "password": "keep", "passwordSet": false,
+                   "comment": null, "editable": true, "unsupported": []}),
+        ),
+        (
+            ObjectKind::UserMapping,
+            json!({"kind": "user_mapping", "server": "s", "role": "me", "options": [], "password": "keep", "passwordSet": true,
+                   "editable": true, "unsupported": []}),
+        ),
+        (
+            ObjectKind::ForeignTable,
+            json!({"kind": "foreign_table", "schema": "public", "name": "ft", "owner": "me", "server": "s",
+                   "columns": [{"attnum": 1, "name": "id", "typeName": "bigint", "notNull": true, "default": null, "collation": null,
+                                "options": [], "original": "id"}],
+                   "options": [{"name": "table_name", "value": "t", "original": "table_name"}],
+                   "comment": null, "editable": true, "unsupported": []}),
+        ),
     ]
 }
 
 #[test]
 fn every_object_kind_has_a_json_fixture() {
     let kinds: Vec<ObjectKind> = defs().into_iter().map(|(k, _)| k).collect();
-    assert_eq!(kinds.len(), 17);
+    assert_eq!(kinds.len(), 21);
     for k in [
         ObjectKind::Function,
         ObjectKind::Procedure,
@@ -129,6 +154,10 @@ fn every_object_kind_has_a_json_fixture() {
         ObjectKind::Policy,
         ObjectKind::Tablespace,
         ObjectKind::Partition,
+        ObjectKind::ForeignDataWrapper,
+        ObjectKind::ForeignServer,
+        ObjectKind::UserMapping,
+        ObjectKind::ForeignTable,
     ] {
         assert!(kinds.contains(&k), "{k:?}");
     }
@@ -245,7 +274,15 @@ fn drop_request_concurrently_defaults_false() {
 fn supporting_requests_parse() {
     let _: ObjectRef = roundtrip(json!({"kind": "index", "oid": 16384}));
     let c: CreateContext = roundtrip(json!({"schemaOid": 2200, "tableOid": null}));
-    assert_eq!((c.schema_oid, c.table_oid), (Some(2200), None));
+    assert_eq!((c.schema_oid, c.table_oid, c.parent_oid), (Some(2200), None, None));
+    // `parentOid` (Plan 39a): yokken `None` ve geri yazımda çıkmaz; doluyken taşınır.
+    assert!(serde_json::to_value(c).unwrap().get("parentOid").is_none());
+    let c: CreateContext = roundtrip(json!({"schemaOid": null, "tableOid": null, "parentOid": 7}));
+    assert_eq!(c.parent_oid, Some(7));
+    for kind in ["fdw_handlers", "fdw_validators", "foreign_servers"] {
+        let r: LookupRequest = roundtrip(json!({ "kind": kind }));
+        assert!(!r.server_wide(), "{kind}");
+    }
     let _: LookupRequest = roundtrip(json!({"kind": "roles"}));
     let _: LookupRequest = roundtrip(json!({"kind": "extension_versions", "name": "citext"}));
     let _: LookupRequest = roundtrip(json!({"kind": "tables", "schema": null}));

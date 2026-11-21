@@ -383,8 +383,11 @@ describe("alan yolu sözleşmesi (sequence/index)", () => {
 describe("FORM_PATHS (tür → form eşlemesi)", () => {
   it("her ObjectKind için yol kümesi var", () => {
     const kinds = Object.keys(FORM_PATHS) as (keyof typeof FORM_PATHS)[];
-    expect(kinds).toHaveLength(17);
-    expect(kinds.every((k) => FORM_PATHS[k].size > 0)).toBe(true);
+    expect(kinds).toHaveLength(21);
+    // FDW ailesi formları Plan 40'ta: o zamana kadar boş küme.
+    const pending: ObjectKind[] = ["foreign_data_wrapper", "foreign_server", "user_mapping", "foreign_table"];
+    expect(kinds.filter((k) => !pending.includes(k)).every((k) => FORM_PATHS[k].size > 0)).toBe(true);
+    expect(pending.every((k) => FORM_PATHS[k].size === 0)).toBe(true);
     expect(FORM_PATHS.partition).toBe(PARTITION_PATHS);
     expect(FORM_PATHS.tablespace).toBe(TABLESPACE_PATHS);
     expect(FORM_PATHS.index).toBe(INDEX_PATHS);
@@ -579,15 +582,19 @@ describe("DOMAIN_PATHS (Plan 19 Task 6)", () => {
 });
 
 describe("FORM_PATHS tam eşleme (Plan 19 Task 6: Partial yok)", () => {
-  it("her ObjectKind (17 tür) için yol kümesi", () => {
+  it("her ObjectKind (21 tür) için yol kümesi", () => {
     const all: Record<ObjectKind, true> = {
       schema: true, sequence: true, extension: true, index: true, table: true, view: true, materialized_view: true, database: true,
       role: true, function: true, procedure: true, trigger: true, type: true, domain: true, policy: true, tablespace: true, partition: true,
+      foreign_data_wrapper: true, foreign_server: true, user_mapping: true, foreign_table: true,
     };
     const kinds = Object.keys(all) as ObjectKind[];
-    expect(kinds).toHaveLength(17);
+    expect(kinds).toHaveLength(21);
     expect(Object.keys(FORM_PATHS).sort()).toEqual([...kinds].sort());
-    expect(kinds.every((k) => FORM_PATHS[k].size > 0)).toBe(true);
+    // FDW ailesi formları Plan 40'ta: o zamana kadar boş küme.
+    const pending: ObjectKind[] = ["foreign_data_wrapper", "foreign_server", "user_mapping", "foreign_table"];
+    expect(kinds.filter((k) => !pending.includes(k)).every((k) => FORM_PATHS[k].size > 0)).toBe(true);
+    expect(pending.every((k) => FORM_PATHS[k].size === 0)).toBe(true);
   });
 });
 

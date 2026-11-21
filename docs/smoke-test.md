@@ -1044,3 +1044,30 @@ Elle kontrol (arayüz Plan 37 bölümünde):
 - [ ] Koyu ve açık temada simgeler/notlar okunur; dar pencerede (≈1100 px) taşma yoktur. **[—]**
 
 Ölçümler (Plan 38 sonu): index-*.js = 126132 B (önceki 126415 B), başlangıç kümesi 153805 B (önceki 154088 B; tavanlar yalnız düşürüldü). Telafi: ikon `switch` → `node-icon.ts` tablosu; `labels.ts` koleksiyon etiketleri tekilden `+ "s"` türetimi (düzensizler `PLURAL`). Ana pakette yok: "Foreign server" arama etiketi (yalnız tembel `SearchDialog` parçasında). Tam matris (PG 10–18) bu bütünleşik adımda yeniden koşulmadı: Görev 4 yalnız ön yüzdür ve Docker davranışını etkilemez; matris son olarak 5ff9bf5'te yeşildi (1930 geçti / 0 başarısız; port tabanı 55600 kopyasıyla, bkz. spec §13).
+
+## Nesne diyalogları: FDW / Server / User Mapping / Foreign Table arka ucu (Plan 39a)
+
+Bu planda yalnız arka uç vardır; diyalog ve menü Plan 40'tadır. GUI maddeleri bu yüzden `[—]` işaretlidir. Arka uç davranışı Docker matrisiyle (PG 10–18) doğrulanır (`crates/pgt-ddl/tests/fdw_roundtrip.rs`); ayrıntı `docs/testing.md` ve spec §14.
+
+Ön koşul (Plan 40 sonrası): Docker PG (tercihen 10, 13 ve 16+); `postgres_fdw` eklentisi; kendi FDW'niz (`NO HANDLER`) ve loopback bir server; USAGE yetkisi olmayan süper kullanıcı dışı bir rol.
+
+- [ ] FDW: oluştur / seçenek ekle-değiştir-sil / HANDLER ve VALIDATOR değiştir (Destructive onayı ve notları) / yeniden adlandır / sil. Eklentiye ait `postgres_fdw` salt okunurdur (alter ve drop reddedilir, gerekçe ad içermez). **[—]**
+- [ ] Server: FDW altında oluştur, `password` alanıyla parola ver; önizlemede parola ifadesi `********` ve uyarı "Değer sunucuya düz metin olarak gider…"; uygula → parola istenir, boş bırakılırsa "gizli değer girilmedi" hatası. "Query Tool'da aç" parola ifadesi olan planda kapalıdır. **[—]**
+- [ ] Server: parolayı değiştir (`SET`), kaldır (`clear`), yeniden adlandır + parola aynı planda; `sslpassword` gibi `*password` anahtarı olan server salt okunur görünür. **[—]**
+- [ ] User Mapping: `PUBLIC` ve adlı rol için oluştur (parola ile), seçenek düzenle, sil; CASCADE seçeneği yoktur. USAGE'sız rolle açılan, seçenekleri okunamayan mapping salt okunur olur ve silinemez. **[—]**
+- [ ] Foreign Table: kolon (tip, NOT NULL, varsayılan, collation, kolon seçenekleri) ve tablo seçenekleriyle oluştur; kolon yeniden adlandır, tip değiştir (varsayılanlı kolonda da çalışır), kolon ekle/sil; kolon sırası değiştirilemez; a↔b ad takası alan hatasıdır. **[—]**
+- [ ] Foreign Table salt okunurları: INHERITS (alt ve üst), PARTITION OF, üretilmiş kolon, CHECK kısıtı olan foreign table'lar düzenlenemez. **[—]**
+- [ ] DROP: CASCADE'siz Destructive onayı; FDW/Server/Foreign Table CASCADE'te DataLoss (üretim bağlantısında ek onay). **[—]**
+- [ ] Hata ipuçları: bağlı server varken FDW silme (2BP01; PG'nin kendi ipucu), süper kullanıcı olmadan FDW oluşturma (42501), geçersiz seçenek adı (HV00D). **[—]**
+- [ ] Açılır listeler: FDW handler/validator (yerleşik `postgresql_fdw_validator` dahil) ve foreign table için server listesi dolar. **[—]**
+
+**Bilinen sınırlar:**
+
+- Yalnız `password` anahtarı gizli olarak düzenlenir; `sslpassword` vb. `*password` anahtarları nesneyi salt okunur yapar.
+- Parola sunucuya düz metin gider; sunucu günlüğüne (`log_statement`) ve `pg_stat_statements`'a düşebilir (önizlemede uyarı gösterilir).
+- **Parola içeren planlarda sunucu NOTICE/WARNING metinleri kaybolur:** yalnız severity ve SQLSTATE görünür, metin sabittir ("Gizli değer içeren planda sunucu iletisi gizlendi."). Bilinçli güvenlik ödünleşimidir: bir event trigger parolayı NOTICE ile yankılayabilir. Parola ifadesi başarısız olursa hata iletisi de sabittir (SQLSTATE korunur).
+- Foreign table kolon yorumları modellenmez (alter dokunmaz, korunur); kolon sırası değiştirilemez.
+- Server'ın FDW'si, server türü, mapping'in rolü ve foreign table'ın server'ı değiştirilemez (yeniden oluşturma gerekir).
+- FDW/server/foreign table yetkileri (`GRANT USAGE …`) Plan 20 matrisinde yoktur; `IMPORT FOREIGN SCHEMA` backlog'dadır.
+
+Ölçümler (Plan 39a sonu): index-*.js = 126132 B, başlangıç kümesi 153805 B (değişmedi; ön yüz dosyası değişmedi). Tam matris (PG 10–18, `-SkipPerf`, port tabanı 55600 kopyasıyla) Görev 7'de `2d88849` üzerinde 2007 geçti / 0 başarısız; Görev 8 yalnız belge içerdiğinden yeniden koşulmadı.

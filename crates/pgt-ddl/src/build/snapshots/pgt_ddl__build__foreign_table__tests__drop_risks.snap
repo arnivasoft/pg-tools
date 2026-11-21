@@ -1,0 +1,7 @@
+---
+source: crates/pgt-ddl/src/build/foreign_table.rs
+expression: out
+---
+[Destructive] DROP FOREIGN TABLE public.ft  -- Yerel veri yoktur; uzak tablo etkilenmez.
+[DataLoss] DROP FOREIGN TABLE "Ş x".ft CASCADE  -- Bağımlı nesneler (ör. görünümler) de silinir; uzak tablo etkilenmez.
+WARN: Bağımlı nesneler (ör. görünümler) de silinir; uzak tablo etkilenmez.

@@ -2,6 +2,9 @@
 import type { DatabaseDef } from "./DatabaseDef";
 import type { DomainDef } from "./DomainDef";
 import type { ExtensionDef } from "./ExtensionDef";
+import type { ForeignDataWrapperDef } from "./ForeignDataWrapperDef";
+import type { ForeignServerDef } from "./ForeignServerDef";
+import type { ForeignTableDef } from "./ForeignTableDef";
 import type { FunctionDef } from "./FunctionDef";
 import type { IndexDef } from "./IndexDef";
 import type { MatViewDef } from "./MatViewDef";
@@ -14,9 +17,10 @@ import type { TableDef } from "./TableDef";
 import type { TablespaceDef } from "./TablespaceDef";
 import type { TriggerDef } from "./TriggerDef";
 import type { TypeDef } from "./TypeDef";
+import type { UserMappingDef } from "./UserMappingDef";
 import type { ViewDef } from "./ViewDef";
 
 /**
  * Arayüz ile arka uç arasındaki nesne tanımı (`kind` etiketi nesne türüdür).
  */
-export type ObjectDef = { "kind": "schema" } & SchemaDef | { "kind": "sequence" } & SequenceDef | { "kind": "extension" } & ExtensionDef | { "kind": "index" } & IndexDef | { "kind": "table" } & TableDef | { "kind": "view" } & ViewDef | { "kind": "materialized_view" } & MatViewDef | { "kind": "database" } & DatabaseDef | { "kind": "role" } & RoleDef | { "kind": "function" } & FunctionDef | { "kind": "procedure" } & FunctionDef | { "kind": "trigger" } & TriggerDef | { "kind": "type" } & TypeDef | { "kind": "domain" } & DomainDef | { "kind": "policy" } & PolicyDef | { "kind": "tablespace" } & TablespaceDef | { "kind": "partition" } & PartitionDef;
+export type ObjectDef = { "kind": "schema" } & SchemaDef | { "kind": "sequence" } & SequenceDef | { "kind": "extension" } & ExtensionDef | { "kind": "index" } & IndexDef | { "kind": "table" } & TableDef | { "kind": "view" } & ViewDef | { "kind": "materialized_view" } & MatViewDef | { "kind": "database" } & DatabaseDef | { "kind": "role" } & RoleDef | { "kind": "function" } & FunctionDef | { "kind": "procedure" } & FunctionDef | { "kind": "trigger" } & TriggerDef | { "kind": "type" } & TypeDef | { "kind": "domain" } & DomainDef | { "kind": "policy" } & PolicyDef | { "kind": "tablespace" } & TablespaceDef | { "kind": "partition" } & PartitionDef | { "kind": "foreign_data_wrapper" } & ForeignDataWrapperDef | { "kind": "foreign_server" } & ForeignServerDef | { "kind": "user_mapping" } & UserMappingDef | { "kind": "foreign_table" } & ForeignTableDef;

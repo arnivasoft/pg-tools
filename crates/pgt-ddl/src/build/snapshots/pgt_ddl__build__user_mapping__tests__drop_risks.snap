@@ -1,0 +1,7 @@
+---
+source: crates/pgt-ddl/src/build/user_mapping.rs
+expression: out
+---
+[Destructive] DROP USER MAPPING FOR PUBLIC SERVER srv
+[Destructive] DROP USER MAPPING FOR app SERVER srv
+[Destructive] DROP USER MAPPING FOR "Ünï" SERVER "S x"

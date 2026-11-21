@@ -3,4 +3,9 @@
 /**
  * "Yeni …" diyaloğunun açıldığı koleksiyon düğümü bağlamı.
  */
-export type CreateContext = { schemaOid: number | null, tableOid: number | null, };
+export type CreateContext = { schemaOid: number | null, tableOid: number | null, 
+/**
+ * Üst nesne (Plan 39a): Server oluşturmada FDW oid'i, User Mapping oluşturmada server oid'i. TS'de isteğe bağlı;
+ * `None` iken JSON'a yazılmaz (mevcut çağrılar değişmez).
+ */
+parentOid?: number, };

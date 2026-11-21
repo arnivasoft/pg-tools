@@ -123,6 +123,15 @@ pub async fn drop_test_tablespaces(ts: &TestServer, tag: &str) {
     }
 }
 
+/// Kapsayıcı içi geri döngü (postgres_fdw loopback) bağlantı bilgisi: `(host, port, dbname, user)`. Sunucu kendi
+/// bakış açısından okunur (`inet_server_port`: kapsayıcı içi port; host her zaman `127.0.0.1`, matris betiği bu yolda
+/// `scram-sha-256` ister). Parola **döndürülmez**: test onu yalnız `TestServer`'dan doğrudan `Secret`'e aktarır.
+pub async fn loopback_conninfo(ts: &TestServer, db: &str) -> (String, String, String, String) {
+    let c = admin_client(ts, db).await;
+    let r = c.query_one("SELECT inet_server_port()::text, current_database()::text, current_user::text", &[]).await.unwrap();
+    ("127.0.0.1".to_string(), r.get(0), r.get(1), r.get(2))
+}
+
 // ---- küme (sunucu kapsamlı) nesneleri: veritabanı ve rol ----
 
 /// Küme nesnesi adı: veritabanı `pgt_ddl_dbk_<ana sürüm>_<etiket>`, rol `pgt_ddl_rk_<etiket>` (her sürüm ayrı

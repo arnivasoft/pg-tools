@@ -592,3 +592,19 @@ Docker matrisi: `powershell -File scripts/test-matrix.ps1 -Versions 10,11,12,13,
 **Paket tavanları:** `scripts/bundle-budget.json` ana paket 126,582 B, açılış kümesi 154,255 B (sıfır pay; `__vite__mapDeps` 42 girdi). Plan 32'nin ana paket artışı (`reveal`, menü eylemi, App kancası ve tembel diyalog yükleyicisi; Plan 32 öncesine göre +1,542 B) yalnız tembel parçaların kullandığı komut sarmalayıcılarının `src/ipc/commands.ts`'ten tembel modüllere taşınmasıyla telafi edildi (spec §7). Arama diyaloğu (`SearchDialog`, `search-model`, `search-commands`, `strings-search`) tembeldir ve boşta ısıtma listesinde değildir. Kural ve denetim: "Ana paket bütçesi (Plan 21)".
 
 Elle kontrol: `docs/smoke-test.md` "Nesne arama (Plan 32)".
+
+## Nesne diyalogları testleri: FDW / Server / User Mapping / Foreign Table (Plan 39a)
+
+Sözleşme: `docs/superpowers/specs/2026-11-19-object-dialogs-remaining-design.md` §14. Birim testleri Docker'sız koşar (`cargo test -p pgt-ddl --lib`; üreticiler `build/{fdw,foreign_server,user_mapping,foreign_table,options}.rs`, hedefler `target.rs`, yönetici kapıları ve ipuçları `manager.rs`, açılır listeler `lookup.rs`).
+
+| Dosya | Kapsam |
+|---|---|
+| `crates/pgt-ddl/tests/fdw_roundtrip.rs` (Docker) | Dört tür için create → load → eşit, alter sabit noktası, drop → `NotFound`; `postgres_fdw` salt okunur; parolalı server (set/değiştir/clear/rename); **loopback `postgres_fdw`**: somutlaştırılan parola uzak bağlantıda doğru gider (yanlış parola reddedilir); user mapping izin ve gizli anahtar davranışı; foreign table (RENAME/TYPE/varsayılan/kolon ekle-sil; CHECK, INHERITS, PARTITION OF, üretilmiş kolon salt okunur); SQLSTATE sabitleme (`HV00D`, `2BP01`, `42710`, `42501`); açılır listeler; yönetici uçtan uca (`defaults`, `created`, gizli değer, NOTICE sabitleme, kapılar). Her test sonunda yakalanan günlükte işaret/parola yoktur |
+| `crates/pgt-ddl/tests/load_in.rs` (Docker) | Dört tür için `load == load_in`; olmayan oid iki yolda aynı `NotFound` |
+| `crates/pgt-ddl/tests/logging.rs` (Docker) | `fdw_logging_is_secret_name_and_option_free`: işaret, parola ve seçenek adı/değerleri günlüğe girmez |
+
+Gizli değer işareti yalnız `crates/` altındaki testlerde geçer; önizleme, hash, `Debug`, JSON, hata yükü, anlık görüntü ve günlükte aranır.
+
+Docker matrisi: `powershell -NoProfile -File scripts/test-matrix.ps1 -Versions 10,11,12,13,14,15,16,17,18 -SkipPerf` (bu makinede Windows port dışlaması nedeniyle port tabanı 55600 olan kopyayla; `-PortBase` parametresi `fix/test-matrix-port-base` dalındadır). Plan 39a Task 7'de PG 10–18: 2007 geçti / 0 başarısız.
+
+Elle kontrol: `docs/smoke-test.md` "Nesne diyalogları: FDW / Server / User Mapping / Foreign Table arka ucu (Plan 39a)".

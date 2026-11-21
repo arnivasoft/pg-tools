@@ -1,6 +1,7 @@
 //! Diyalogların açılır listeleri için salt okunur katalog sorguları (rol, şema, tablespace, eklenti, yöntem, tablo, kolon,
 //! kolon tipi, collation; Database/Role diyalogları için üyelik rolleri, kodlama, şablon, yerel ayar, ayar adı;
-//! Function/Trigger diyalogları için diller ve trigger fonksiyonları).
+//! Function/Trigger diyalogları için diller ve trigger fonksiyonları; FDW/foreign table diyalogları için handler,
+//! doğrulayıcı ve server'lar).
 //!
 //! Kapsam: `LookupRequest::server_wide` istekleri paylaşılan kataloglardan (ya da sabitten) okur ve veritabanı
 //! gerektirmez (`database_oid = None` → bakım veritabanı); diğerleri bir veritabanı bağlantısı ister.
@@ -65,6 +66,14 @@ pub enum LookupRequest {
         #[ts(type = "number")]
         parent_oid: u32,
     },
+    /// FDW handler fonksiyonları (Plan 39a; dönüşü `fdw_handler`, argümansız): value = fonksiyon adı, detail = şema.
+    /// Veritabanı kapsamlı, en çok 5000.
+    FdwHandlers,
+    /// FDW doğrulayıcı fonksiyonları (Plan 39a; argümanlar `(text[], oid)`): value = fonksiyon adı, detail = şema.
+    /// Veritabanı kapsamlı, en çok 5000.
+    FdwValidators,
+    /// Foreign server'lar (Plan 39a; foreign table seçicisi): value = server adı, detail = FDW adı. Veritabanı kapsamlı.
+    ForeignServers,
 }
 
 impl LookupRequest {
@@ -120,6 +129,10 @@ static LANGUAGES: VersionedSql = VersionedSql(&[(10, include_str!("sql/lookup_la
 static TRIGGER_FUNCTIONS: VersionedSql = VersionedSql(&[(10, include_str!("sql/lookup_trigger_functions.sql"))]);
 /// Tek sürüm: yalnızca `pg_class`/`pg_inherits`/`pg_depend` (PG 10+ ortak).
 static ATTACHABLE_TABLES: VersionedSql = VersionedSql(&[(10, include_str!("sql/lookup_attachable_tables.sql"))]);
+/// Plan 39a: tek sürüm (PG 10+ ortak katalog; `fdw_handler` tipi ve `(text[], oid)` doğrulayıcı imzası değişmez).
+static FDW_HANDLERS: VersionedSql = VersionedSql(&[(10, include_str!("sql/lookup_fdw_handlers.sql"))]);
+static FDW_VALIDATORS: VersionedSql = VersionedSql(&[(10, include_str!("sql/lookup_fdw_validators.sql"))]);
+static FOREIGN_SERVERS: VersionedSql = VersionedSql(&[(10, include_str!("sql/lookup_foreign_servers.sql"))]);
 
 /// Metin parametreleriyle (`$1`, `$2`…; `None` = NULL) çalıştırır.
 async fn fetch(mgr: &ConnectionManager, server: Uuid, target: Target, sql: &'static VersionedSql, params: Vec<Option<String>>) -> Result<Vec<Row>> {
@@ -225,6 +238,9 @@ pub(crate) async fn lookup_at(mgr: &ConnectionManager, server: Uuid, target: Tar
         LookupRequest::Languages => items(&fetch(mgr, server, db, &LANGUAGES, vec![]).await?),
         LookupRequest::TriggerFunctions { schema } => items(&fetch(mgr, server, db, &TRIGGER_FUNCTIONS, vec![schema]).await?),
         LookupRequest::AttachableTables { parent_oid } => items(&fetch(mgr, server, db, &ATTACHABLE_TABLES, vec![Some(parent_oid.to_string())]).await?),
+        LookupRequest::FdwHandlers => items(&fetch(mgr, server, db, &FDW_HANDLERS, vec![]).await?),
+        LookupRequest::FdwValidators => items(&fetch(mgr, server, db, &FDW_VALIDATORS, vec![]).await?),
+        LookupRequest::ForeignServers => items(&fetch(mgr, server, db, &FOREIGN_SERVERS, vec![]).await?),
     })
 }
 
@@ -255,6 +271,9 @@ mod tests {
             ("encodings", LookupRequest::Encodings),
             ("template_databases", LookupRequest::TemplateDatabases),
             ("settings", LookupRequest::Settings),
+            ("fdw_handlers", LookupRequest::FdwHandlers),
+            ("fdw_validators", LookupRequest::FdwValidators),
+            ("foreign_servers", LookupRequest::ForeignServers),
         ] {
             assert_eq!(serde_json::to_value(&req).unwrap(), serde_json::json!({ "kind": kind }));
         }
@@ -285,6 +304,9 @@ mod tests {
             LookupRequest::TriggerFunctions { schema: None },
             LookupRequest::TriggerFunctions { schema: Some("app".into()) },
             LookupRequest::AttachableTables { parent_oid: 5 },
+            LookupRequest::FdwHandlers,
+            LookupRequest::FdwValidators,
+            LookupRequest::ForeignServers,
         ];
         assert!(!per_db.iter().any(LookupRequest::server_wide));
     }
@@ -334,6 +356,18 @@ mod tests {
         let sql = ATTACHABLE_TABLES.pick(PgVersion(100000));
         assert!(crate::build::scan_semicolons(sql).is_clean() && !sql.contains("format("), "{sql}");
         assert!(sql.contains("$1::text::oid") && sql.contains("LIMIT 5000") && sql.contains("relispartition"));
+    }
+
+    #[test]
+    fn fdw_lookup_sql_is_static_and_limited() {
+        for sql in [FDW_HANDLERS.pick(PgVersion(100000)), FDW_VALIDATORS.pick(PgVersion(180000)), FOREIGN_SERVERS.pick(PgVersion(160000))] {
+            assert!(crate::build::scan_semicolons(sql).is_clean(), "{sql}");
+            assert!(!sql.contains("format(") && !sql.contains('$') && sql.contains("LIMIT 5000") && sql.contains("COLLATE \"C\""), "{sql}");
+        }
+        let h = FDW_HANDLERS.pick(PgVersion(160000));
+        assert!(h.contains("'fdw_handler'::regtype") && h.contains("pronargs = 0"));
+        assert!(FDW_VALIDATORS.pick(PgVersion(160000)).contains("proargtypes::text = '1009 26'"));
+        assert!(FOREIGN_SERVERS.pick(PgVersion(160000)).contains("fdwname::text AS detail"));
     }
 
     #[test]

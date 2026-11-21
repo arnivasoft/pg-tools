@@ -1,0 +1,7 @@
+---
+source: crates/pgt-ddl/src/build/foreign_server.rs
+expression: out
+---
+[Destructive] DROP SERVER s
+[DataLoss] DROP SERVER "S x" CASCADE  -- Bağlı user mapping ve foreign table'lar da silinir.
+WARN: Bağlı user mapping ve foreign table'lar da silinir.

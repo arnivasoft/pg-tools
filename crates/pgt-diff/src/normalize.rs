@@ -200,7 +200,16 @@ pub fn normalize(def: &ObjectDef, side: SideTag, cx: &NormCtx) -> ObjectDef {
             }
         }
         // Politika/Tablespace/Partition şema karşılaştırmasına girmez (bölüm üyeliği Table diff'inde de yoktur); dokunulmaz.
-        ObjectDef::Extension(_) | ObjectDef::Role(_) | ObjectDef::Policy(_) | ObjectDef::Tablespace(_) | ObjectDef::Partition(_) => {}
+        // FDW ailesi (Plan 39a) de karşılaştırılmaz (Karar 20).
+        ObjectDef::Extension(_)
+        | ObjectDef::Role(_)
+        | ObjectDef::Policy(_)
+        | ObjectDef::Tablespace(_)
+        | ObjectDef::Partition(_)
+        | ObjectDef::ForeignDataWrapper(_)
+        | ObjectDef::ForeignServer(_)
+        | ObjectDef::UserMapping(_)
+        | ObjectDef::ForeignTable(_) => {}
     }
     d
 }

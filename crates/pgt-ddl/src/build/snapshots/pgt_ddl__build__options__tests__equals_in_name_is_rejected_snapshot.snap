@@ -1,0 +1,7 @@
+---
+source: crates/pgt-ddl/src/build/options.rs
+expression: out
+---
+user mapping: options[1].name -> Seçenek adı '=' içeremez.
+fdw: options[0].name -> Seçenek adı '=' içeremez.
+foreign table kolon: columns[1].options[0].name -> Seçenek adı '=' içeremez.

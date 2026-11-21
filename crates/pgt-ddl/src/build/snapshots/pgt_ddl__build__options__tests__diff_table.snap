@@ -1,0 +1,14 @@
+---
+source: crates/pgt-ddl/src/build/options.rs
+expression: out
+---
+yalnız ADD: OPTIONS (ADD b '2', ADD c '3')
+yalnız SET: OPTIONS (SET b 'x''y')
+yalnız DROP: OPTIONS (DROP a, DROP c)
+üçü birlikte: OPTIONS (ADD z '26', ADD y '25', SET b '20', SET a '10', DROP c, DROP d)
+sıra farkı: -
+original farklı ad: OPTIONS (ADD b '1', DROP a)
+ad ve değer aynı: -
+büyük/küçük harf ayrı ad: OPTIONS (ADD "A" '1', DROP a)
+boştan: OPTIONS (ADD "Ünï" E'\\')
+boşa: OPTIONS (DROP "Ünï")

@@ -90,6 +90,14 @@ pub enum ObjectKind {
     Tablespace,
     /// Bölümlenmiş tablonun bölümü; `ObjectRef.oid` bölüm tablosunun (çocuk) oid'i.
     Partition,
+    /// Veritabanı kapsamlı; `ObjectRef.oid` = `pg_foreign_data_wrapper.oid`.
+    ForeignDataWrapper,
+    /// Veritabanı kapsamlı; `ObjectRef.oid` = `pg_foreign_server.oid`.
+    ForeignServer,
+    /// Veritabanı kapsamlı; `ObjectRef.oid` = `pg_user_mapping.oid` (`pg_user_mappings.umid`).
+    UserMapping,
+    /// Veritabanı kapsamlı; `ObjectRef.oid` = foreign table'ın `pg_class.oid`'i.
+    ForeignTable,
 }
 
 impl ObjectKind {
@@ -960,6 +968,10 @@ pub enum ObjectDef {
     Policy(PolicyDef),
     Tablespace(TablespaceDef),
     Partition(PartitionDef),
+    ForeignDataWrapper(ForeignDataWrapperDef),
+    ForeignServer(ForeignServerDef),
+    UserMapping(UserMappingDef),
+    ForeignTable(ForeignTableDef),
 }
 
 impl ObjectDef {
@@ -982,10 +994,14 @@ impl ObjectDef {
             ObjectDef::Policy(_) => ObjectKind::Policy,
             ObjectDef::Tablespace(_) => ObjectKind::Tablespace,
             ObjectDef::Partition(_) => ObjectKind::Partition,
+            ObjectDef::ForeignDataWrapper(_) => ObjectKind::ForeignDataWrapper,
+            ObjectDef::ForeignServer(_) => ObjectKind::ForeignServer,
+            ObjectDef::UserMapping(_) => ObjectKind::UserMapping,
+            ObjectDef::ForeignTable(_) => ObjectKind::ForeignTable,
         }
     }
 
-    /// Nesnenin kendi adı (şema/tablo niteleyicisi olmadan).
+    /// Nesnenin kendi adı (şema/tablo niteleyicisi olmadan). User mapping'in adı yoktur: rol adı ya da `PUBLIC`.
     pub fn name(&self) -> &str {
         match self {
             ObjectDef::Schema(d) => &d.name,
@@ -1004,6 +1020,10 @@ impl ObjectDef {
             ObjectDef::Policy(d) => &d.name,
             ObjectDef::Tablespace(d) => &d.name,
             ObjectDef::Partition(d) => &d.name,
+            ObjectDef::ForeignDataWrapper(d) => &d.name,
+            ObjectDef::ForeignServer(d) => &d.name,
+            ObjectDef::UserMapping(d) => d.role.as_deref().unwrap_or("PUBLIC"),
+            ObjectDef::ForeignTable(d) => &d.name,
         }
     }
 }
@@ -1069,6 +1089,125 @@ pub struct PartitionDef {
     /// PG 14+ `pg_inherits.inhdetachpending` (yarım kalmış ayırma); salt okunur.
     #[serde(default)]
     pub detach_pending: bool,
+    pub editable: bool,
+    pub unsupported: Vec<String>,
+}
+
+/// Genel seçenek (`OPTIONS (ad 'değer', …)`); FDW, server, user mapping, foreign table ve foreign kolonlarda ortak.
+/// Fark ada göre hesaplanır; `original` yalnız arayüz satır kimliğidir (yükleyici `Some(ad)`, yeni satır `None`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct GenericOption {
+    pub name: String,
+    pub value: String,
+    pub original: Option<String>,
+}
+
+/// Fonksiyon başvurusu (FDW `HANDLER`/`VALIDATOR`): ad ve şema ayrı; birleşik metin ayrıştırılmaz.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct ProcRef {
+    pub schema: String,
+    pub name: String,
+}
+
+/// Foreign data wrapper (veritabanı kapsamlı). Eklentiye ait FDW (ör. `postgres_fdw`) salt okunurdur.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct ForeignDataWrapperDef {
+    pub name: String,
+    pub owner: Option<String>,
+    /// `None` → `HANDLER` yan tümcesi yok.
+    pub handler: Option<ProcRef>,
+    /// `None` → `VALIDATOR` yan tümcesi yok.
+    pub validator: Option<ProcRef>,
+    pub options: Vec<GenericOption>,
+    pub comment: Option<String>,
+    pub editable: bool,
+    pub unsupported: Vec<String>,
+}
+
+/// Foreign server; bir FDW altında oluşturulur (`CreateContext.parentOid` = FDW oid'i).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct ForeignServerDef {
+    pub name: String,
+    /// Bağlamdan gelir; alter'da değişimi alan hatasıdır.
+    pub fdw: String,
+    /// Yalnızca create (`TYPE`); alter'da değişimi alan hatasıdır.
+    pub server_type: Option<String>,
+    pub version: Option<String>,
+    pub owner: Option<String>,
+    /// `password` dışındaki seçenekler (gizli anahtarlar genel listede yazılamaz).
+    pub options: Vec<GenericOption>,
+    /// Gizli `password` seçeneğinin niyeti; değer asla tanımda değildir. Yükleme her zaman `keep`.
+    #[serde(default)]
+    pub password: PasswordChange,
+    /// Salt okunur (yalnız yükleyici doldurur): `password` seçeneği tanımlı mı.
+    #[serde(default)]
+    pub password_set: bool,
+    pub comment: Option<String>,
+    pub editable: bool,
+    pub unsupported: Vec<String>,
+}
+
+/// User mapping; bir server altında oluşturulur (`CreateContext.parentOid` = server oid'i). Ad, sahip ve yorum yoktur.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct UserMappingDef {
+    /// Bağlamdan gelir; alter'da değişimi alan hatasıdır.
+    pub server: String,
+    /// `None` = `PUBLIC`; alter'da değişimi alan hatasıdır.
+    pub role: Option<String>,
+    pub options: Vec<GenericOption>,
+    /// Gizli `password` seçeneğinin niyeti; değer asla tanımda değildir. Yükleme her zaman `keep`.
+    #[serde(default)]
+    pub password: PasswordChange,
+    /// Salt okunur (yalnız yükleyici doldurur): `password` seçeneği tanımlı mı.
+    #[serde(default)]
+    pub password_set: bool,
+    pub editable: bool,
+    pub unsupported: Vec<String>,
+}
+
+/// Foreign table kolonu. `original` = yüklü kolon adı (yeni kolonda `None`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct ForeignColumnDef {
+    /// Salt okunur; yalnızca yüklemede dolar (`pg_attribute.attnum`), yeni kolonda `None`. Ağaçtaki kolon düğümünün
+    /// odağı (`DdlFocus::Column { id: attnum }`) bununla eşlenir (Plan 40). Üretici yok sayar; fark ölçütüne girmez.
+    #[serde(default)]
+    #[ts(type = "number | null")]
+    pub attnum: Option<i16>,
+    pub name: String,
+    pub type_name: String,
+    pub not_null: bool,
+    /// Serbest SQL ifadesi.
+    pub default: Option<String>,
+    pub collation: Option<String>,
+    pub options: Vec<GenericOption>,
+    pub original: Option<String>,
+}
+
+/// Foreign table (şema kapsamlı; `ObjectRef.oid` = `pg_class.oid`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct ForeignTableDef {
+    pub schema: String,
+    pub name: String,
+    pub owner: Option<String>,
+    /// Alter'da değişimi alan hatasıdır.
+    pub server: String,
+    pub columns: Vec<ForeignColumnDef>,
+    pub options: Vec<GenericOption>,
+    pub comment: Option<String>,
     pub editable: bool,
     pub unsupported: Vec<String>,
 }
@@ -1704,8 +1843,126 @@ mod tests {
             (ObjectKind::Policy, false),
             (ObjectKind::Tablespace, true),
             (ObjectKind::Partition, false),
+            (ObjectKind::ForeignDataWrapper, false),
+            (ObjectKind::ForeignServer, false),
+            (ObjectKind::UserMapping, false),
+            (ObjectKind::ForeignTable, false),
         ] {
             assert_eq!(k.server_scoped(), scoped, "{k:?}");
+        }
+    }
+
+    fn fdw_json() -> serde_json::Value {
+        json!({
+            "kind": "foreign_data_wrapper", "name": "w", "owner": "o",
+            "handler": {"schema": "public", "name": "h"}, "validator": null,
+            "options": [{"name": "a", "value": "1", "original": "a"}, {"name": "b", "value": "x y", "original": null}],
+            "comment": null, "editable": true, "unsupported": []
+        })
+    }
+
+    fn server_json() -> serde_json::Value {
+        json!({
+            "kind": "foreign_server", "name": "s", "fdw": "w", "serverType": "pg", "version": "16", "owner": null,
+            "options": [{"name": "host", "value": "h", "original": "host"}],
+            "password": "set", "passwordSet": true, "comment": "c", "editable": true, "unsupported": []
+        })
+    }
+
+    fn mapping_json() -> serde_json::Value {
+        json!({
+            "kind": "user_mapping", "server": "s", "role": null,
+            "options": [{"name": "user", "value": "u", "original": "user"}],
+            "password": "clear", "passwordSet": true, "editable": true, "unsupported": []
+        })
+    }
+
+    fn foreign_table_json() -> serde_json::Value {
+        json!({
+            "kind": "foreign_table", "schema": "public", "name": "ft", "owner": null, "server": "s",
+            "columns": [
+                {"attnum": 1, "name": "a", "typeName": "integer", "notNull": true, "default": "1", "collation": null,
+                 "options": [{"name": "column_name", "value": "aa", "original": "column_name"}], "original": "a"},
+                {"attnum": null, "name": "b", "typeName": "text", "notNull": false, "default": null, "collation": "C", "options": [], "original": null}
+            ],
+            "options": [{"name": "table_name", "value": "t", "original": null}],
+            "comment": null, "editable": false, "unsupported": ["CHECK c"]
+        })
+    }
+
+    #[test]
+    fn fdw_family_defs_round_trip_camel_case() {
+        for (v, kind, name) in [
+            (fdw_json(), ObjectKind::ForeignDataWrapper, "w"),
+            (server_json(), ObjectKind::ForeignServer, "s"),
+            (mapping_json(), ObjectKind::UserMapping, "PUBLIC"),
+            (foreign_table_json(), ObjectKind::ForeignTable, "ft"),
+        ] {
+            let d: ObjectDef = serde_json::from_value(v.clone()).unwrap_or_else(|e| panic!("{e}: {v}"));
+            assert_eq!(serde_json::to_value(&d).unwrap(), v);
+            assert_eq!((d.kind(), d.name()), (kind, name));
+        }
+        let ObjectDef::ForeignDataWrapper(w) = serde_json::from_value(fdw_json()).unwrap() else { panic!() };
+        assert_eq!(w.handler, Some(ProcRef { schema: "public".into(), name: "h".into() }));
+        assert_eq!(w.options[0], GenericOption { name: "a".into(), value: "1".into(), original: Some("a".into()) });
+        let ObjectDef::ForeignServer(s) = serde_json::from_value(server_json()).unwrap() else { panic!() };
+        assert_eq!((s.server_type.as_deref(), s.password, s.password_set), (Some("pg"), PasswordChange::Set, true));
+        let ObjectDef::ForeignTable(t) = serde_json::from_value(foreign_table_json()).unwrap() else { panic!() };
+        assert_eq!((t.columns[0].type_name.as_str(), t.columns[1].original.as_deref()), ("integer", None));
+        assert_eq!((t.columns[0].attnum, t.columns[1].attnum), (Some(1), None));
+        // `attnum` eksikse `None` (`#[serde(default)]`; yeni kolon).
+        let mut v = foreign_table_json();
+        v["columns"][0].as_object_mut().unwrap().remove("attnum");
+        let ObjectDef::ForeignTable(t) = serde_json::from_value(v).unwrap() else { panic!() };
+        assert_eq!(t.columns[0].attnum, None);
+        // Rollü mapping: ad rol adıdır.
+        let mut v = mapping_json();
+        v["role"] = json!("alice");
+        let d: ObjectDef = serde_json::from_value(v).unwrap();
+        assert_eq!(d.name(), "alice");
+        for (k, j) in [
+            (ObjectKind::ForeignDataWrapper, "foreign_data_wrapper"),
+            (ObjectKind::ForeignServer, "foreign_server"),
+            (ObjectKind::UserMapping, "user_mapping"),
+            (ObjectKind::ForeignTable, "foreign_table"),
+        ] {
+            assert_eq!(serde_json::to_value(k).unwrap(), j);
+            assert_eq!(serde_json::from_value::<ObjectKind>(json!(j)).unwrap(), k);
+        }
+    }
+
+    #[test]
+    fn fdw_family_password_defaults_and_fixed_intent_error() {
+        // `password`/`passwordSet` eksikse `keep`/`false`.
+        for v in [server_json(), mapping_json()] {
+            let mut v = v;
+            for k in ["password", "passwordSet"] {
+                v.as_object_mut().unwrap().remove(k);
+            }
+            match serde_json::from_value::<ObjectDef>(v).unwrap() {
+                ObjectDef::ForeignServer(s) => assert_eq!((s.password, s.password_set), (PasswordChange::Keep, false)),
+                ObjectDef::UserMapping(m) => assert_eq!((m.password, m.password_set), (PasswordChange::Keep, false)),
+                d => panic!("{d:?}"),
+            }
+        }
+        // Parola alanına değer konursa ileti sabittir; değer yankılanmaz.
+        for v in [server_json(), mapping_json()] {
+            let mut v = v;
+            v["password"] = json!("p@ss");
+            let e = serde_json::from_value::<ObjectDef>(v).unwrap_err().to_string();
+            assert!(e.contains(PASSWORD_INTENT_MSG), "{e}");
+            assert!(!e.contains("p@ss"), "{e}");
+        }
+    }
+
+    #[test]
+    fn fdw_family_editable_and_unsupported_have_no_default() {
+        for v in [fdw_json(), server_json(), mapping_json(), foreign_table_json()] {
+            for k in ["editable", "unsupported"] {
+                let mut v = v.clone();
+                v.as_object_mut().unwrap().remove(k);
+                assert!(serde_json::from_value::<ObjectDef>(v.clone()).is_err(), "{k}: {v}");
+            }
         }
     }
 }

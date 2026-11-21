@@ -33,7 +33,11 @@ async fn fixture(ts: &TestServer, tag: &str) -> Env {
          CREATE TRIGGER tg BEFORE INSERT ON s.c FOR EACH ROW EXECUTE PROCEDURE s.tf();
          CREATE VIEW s.v AS SELECT * FROM s.c;
          CREATE MATERIALIZED VIEW s.mv AS SELECT id FROM s.p;
-         GRANT SELECT ON s.c TO PUBLIC;",
+         GRANT SELECT ON s.c TO PUBLIC;
+         CREATE FOREIGN DATA WRAPPER w OPTIONS (x '1');
+         CREATE SERVER sv TYPE 't' VERSION '1' FOREIGN DATA WRAPPER w OPTIONS (a '1', password 'p');
+         CREATE USER MAPPING FOR PUBLIC SERVER sv OPTIONS (user 'u', password 'p');
+         CREATE FOREIGN TABLE s.ft (id int OPTIONS (c '1') NOT NULL DEFAULT 1, t text COLLATE \"C\") SERVER sv OPTIONS (t 'x');",
     )
     .await;
     if env.version >= 110000 {
@@ -44,6 +48,10 @@ async fn fixture(ts: &TestServer, tag: &str) -> Env {
 
 async fn trigger_oid(env: &Env) -> u32 {
     env.admin.query_one("SELECT oid FROM pg_trigger WHERE tgname = 'tg'", &[]).await.unwrap().get(0)
+}
+
+async fn one_oid(env: &Env, sql: &str) -> u32 {
+    env.admin.query_one(sql, &[]).await.unwrap().get(0)
 }
 
 /// Fikstürdeki tüm yüklenebilir nesneler (tür, oid).
@@ -65,6 +73,10 @@ async fn objects(env: &Env) -> Vec<ObjectRef> {
         r(ObjectKind::Type, env.type_oid("s", "pair").await),
         r(ObjectKind::Type, env.type_oid("s", "r").await),
         r(ObjectKind::Domain, env.type_oid("s", "pos").await),
+        r(ObjectKind::ForeignDataWrapper, one_oid(env, "SELECT oid FROM pg_foreign_data_wrapper WHERE fdwname = 'w'").await),
+        r(ObjectKind::ForeignServer, one_oid(env, "SELECT oid FROM pg_foreign_server WHERE srvname = 'sv'").await),
+        r(ObjectKind::UserMapping, one_oid(env, "SELECT umid FROM pg_user_mappings WHERE srvname = 'sv' AND umuser = 0").await),
+        r(ObjectKind::ForeignTable, env.class_oid("s", "ft").await),
     ];
     if env.version >= 110000 {
         v.push(r(ObjectKind::Procedure, env.proc_oid("s", "pr", "").await));
@@ -97,6 +109,13 @@ async fn equivalence(ts: TestServer) {
     let a = load(&env.mgr, env.server, env.db_oid, missing).await.unwrap_err();
     let b = load_in(&dedicated.client, env.version, missing).await.unwrap_err();
     assert!(matches!((&a, &b), (Error::NotFound(x), Error::NotFound(y)) if x == y), "{a:?} / {b:?}");
+    // FDW ailesinde de yok olan nesne iki yolda aynı `NotFound`.
+    for kind in [ObjectKind::ForeignDataWrapper, ObjectKind::ForeignServer, ObjectKind::UserMapping, ObjectKind::ForeignTable] {
+        let missing = ObjectRef { kind, oid: 1 };
+        let a = load(&env.mgr, env.server, env.db_oid, missing).await.unwrap_err();
+        let b = load_in(&dedicated.client, env.version, missing).await.unwrap_err();
+        assert!(matches!((&a, &b), (Error::NotFound(x), Error::NotFound(y)) if x == y), "{kind:?}: {a:?} / {b:?}");
+    }
     // Sunucu kapsamlı türler istemci alan yolda reddedilir.
     for kind in [ObjectKind::Database, ObjectKind::Role] {
         let err = load_in(&dedicated.client, env.version, ObjectRef { kind, oid: 1 }).await.unwrap_err();

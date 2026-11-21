@@ -55,6 +55,23 @@ describe("kindLabel / defName", () => {
       start: "1", cache: "1", cycle: false, ownedBy: null, comment: null,
     })).toBe("s.q");
   });
+  it("Plan 39a türleri: etiketler; user mapping adı rol ya da PUBLIC, foreign table şema nitelikli", () => {
+    expect(kindLabel("foreign_data_wrapper")).toBe("Foreign Data Wrapper");
+    expect(kindLabel("foreign_server")).toBe("Foreign Server");
+    expect(kindLabel("user_mapping")).toBe("User Mapping");
+    expect(kindLabel("foreign_table")).toBe("Foreign Table");
+    const um = { kind: "user_mapping" as const, server: "s", options: [], password: "keep" as const, passwordSet: false, editable: true, unsupported: [] };
+    expect(defName({ ...um, role: null })).toBe("PUBLIC");
+    expect(defName({ ...um, role: "alice" })).toBe("alice");
+    expect(defName({
+      kind: "foreign_table", schema: "s", name: "ft", owner: null, server: "srv", columns: [], options: [], comment: null,
+      editable: true, unsupported: [],
+    })).toBe("s.ft");
+    expect(defName({
+      kind: "foreign_data_wrapper", name: "w", owner: null, handler: null, validator: null, options: [], comment: null,
+      editable: true, unsupported: [],
+    })).toBe("w");
+  });
   it("Plan 34 türleri: etiketler; politika tablo bağlamlı ad, tablespace yalnız ad", () => {
     expect(kindLabel("policy")).toBe("Politika");
     expect(kindLabel("tablespace")).toBe("Tablespace");
@@ -534,11 +551,12 @@ const redactedView = (p: Partial<PlanView> = {}): PlanView =>
   view({ statements: [stmt("CREATE ROLE r LOGIN"), { ...stmt("ALTER ROLE r PASSWORD ********"), redacted: true }], ...p });
 
 describe("Plan 15: sunucu kapsamı, gizlenmiş plan, parola kapısı", () => {
-  it("isServerScoped: yalnızca database, role ve tablespace (partition değil)", () => {
+  it("isServerScoped: yalnızca database, role ve tablespace (partition ve FDW ailesi değil)", () => {
     const table: Record<ObjectKind, boolean> = {
       schema: false, sequence: false, extension: false, index: false, table: false, view: false, materialized_view: false,
       database: true, role: true, function: false, procedure: false, trigger: false, type: false, domain: false, policy: false,
       tablespace: true, partition: false,
+      foreign_data_wrapper: false, foreign_server: false, user_mapping: false, foreign_table: false,
     };
     for (const [k, v] of Object.entries(table)) expect(isServerScoped(k as ObjectKind)).toBe(v);
   });

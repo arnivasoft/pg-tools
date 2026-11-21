@@ -336,7 +336,7 @@ async fn applied_body(ts: TestServer) {
     let env = setup(&ts, "m_applied").await;
     let f = fx(&env, &ts, false, None);
     let public = env.schema_oid("public").await;
-    let ctx = |schema_oid, table_oid| CreateContext { schema_oid, table_oid };
+    let ctx = |schema_oid, table_oid| CreateContext { schema_oid, table_oid, parent_oid: None };
 
     // Sequence varsayılanı şema bağlamından.
     let ObjectDef::Sequence(mut s) = f.dm.defaults(f.server, f.db, ObjectKind::Sequence, ctx(Some(public), None), None).await.unwrap() else {
@@ -922,7 +922,7 @@ async fn table_create_body(ts: TestServer) {
     let env = setup(&ts, "m_tbcreate").await;
     let f = fx(&env, &ts, false, None);
     let public = env.schema_oid("public").await;
-    let ctx = |schema_oid, table_oid| CreateContext { schema_oid, table_oid };
+    let ctx = |schema_oid, table_oid| CreateContext { schema_oid, table_oid, parent_oid: None };
 
     // Varsayılan: şema bağlamından, boş ad/kolon/kısıt, kalıcı; yükleme alanları boş.
     let ObjectDef::Table(d) = f.dm.defaults(f.server, f.db, ObjectKind::Table, ctx(Some(public), None), None).await.unwrap() else {
@@ -1375,10 +1375,10 @@ async fn view_life_body(ts: TestServer) {
     env.sql("CREATE TABLE public.vt (a int, b text)").await;
     let public = env.schema_oid("public").await;
     // Varsayılanlar: şema bağlamı zorunlu, tablo bağlamı yasak, veritabanı gerekli.
-    let ctx = CreateContext { schema_oid: Some(public), table_oid: None };
+    let ctx = CreateContext { schema_oid: Some(public), table_oid: None, parent_oid: None };
     let ObjectDef::View(mut def) = f.dm.defaults(f.server, f.db, ObjectKind::View, ctx, None).await.unwrap() else { panic!() };
     assert_eq!((def.schema.as_str(), def.query.as_str(), def.check_option, def.security_barrier), ("public", "", None, false));
-    let bad = CreateContext { schema_oid: Some(public), table_oid: Some(1) };
+    let bad = CreateContext { schema_oid: Some(public), table_oid: Some(1), parent_oid: None };
     assert!(matches!(f.dm.defaults(f.server, f.db, ObjectKind::View, bad, None).await, Err(Error::Invalid(_))));
     assert!(matches!(f.dm.defaults(f.server, None, ObjectKind::View, ctx, None).await, Err(Error::Invalid(_))));
     def.name = "mv_v".into();
@@ -1485,7 +1485,7 @@ async fn database_life_body(ts: TestServer) {
         panic!()
     };
     assert_eq!((def.connection_limit, def.allow_connections, def.is_template, def.tablespace.clone()), (-1, true, false, None));
-    let schema_ctx = CreateContext { schema_oid: Some(1), table_oid: None };
+    let schema_ctx = CreateContext { schema_oid: Some(1), table_oid: None, parent_oid: None };
     assert!(matches!(f.dm.defaults(f.server, None, ObjectKind::Database, schema_ctx, None).await, Err(Error::Invalid(_))));
     def.name = base.clone();
     def.template = Some("template0".into());
@@ -2222,7 +2222,7 @@ async fn new_defaults_body(ts: TestServer) {
     let s = Some(env.schema_oid("nd_s").await);
     let t = env.class_oid("nd_s", "nd_t").await;
     let m = env.class_oid("nd_s", "nd_m").await;
-    let ctx = |schema_oid, table_oid| CreateContext { schema_oid, table_oid };
+    let ctx = |schema_oid, table_oid| CreateContext { schema_oid, table_oid, parent_oid: None };
     let dflt = |kind, c, preset| f.dm.defaults(f.server, f.db, kind, c, preset);
 
     let Ok(ObjectDef::Function(fd)) = dflt(ObjectKind::Function, ctx(s, None), None).await else { panic!("function") };
@@ -3048,7 +3048,7 @@ async fn policy_body(ts: TestServer) {
     env.sql("CREATE TABLE public.mp_t (id int, who text); CREATE VIEW public.mp_v AS SELECT 1 AS x").await;
     let t = env.class_oid("public", "mp_t").await;
     let v = env.class_oid("public", "mp_v").await;
-    let ctx = |table_oid| CreateContext { schema_oid: None, table_oid };
+    let ctx = |table_oid| CreateContext { schema_oid: None, table_oid, parent_oid: None };
     let dflt = |c| f.dm.defaults(f.server, f.db, ObjectKind::Policy, c, None);
 
     // Varsayılanlar: bağlam tablosunun adları + güncel RLS bayrakları.
@@ -3059,7 +3059,7 @@ async fn policy_body(ts: TestServer) {
     assert_eq!(d.table_rls, Some(RowSecurity { enabled: false, forced: false }));
     // Tablo bağlamı şart: yok → Invalid; görünüm → NotFound; tablo yok → NotFound; veritabanı yok → Invalid.
     assert!(matches!(dflt(ctx(None)).await, Err(Error::Invalid(_))));
-    assert!(matches!(dflt(CreateContext { schema_oid: Some(env.schema_oid("public").await), table_oid: None }).await, Err(Error::Invalid(_))));
+    assert!(matches!(dflt(CreateContext { schema_oid: Some(env.schema_oid("public").await), table_oid: None, parent_oid: None }).await, Err(Error::Invalid(_))));
     assert!(matches!(dflt(ctx(Some(v))).await, Err(Error::NotFound(_))));
     assert!(matches!(dflt(ctx(Some(u32::MAX - 7))).await, Err(Error::NotFound(_))));
     assert!(matches!(f.dm.defaults(f.server, None, ObjectKind::Policy, ctx(Some(t)), None).await, Err(Error::Invalid(_))));
@@ -3193,8 +3193,8 @@ async fn tablespace_body(ts: TestServer) {
     let Ok(ObjectDef::Tablespace(d)) = dflt(CreateContext::default()).await else { panic!("tablespace varsayılanları") };
     assert_eq!((d.name.as_str(), d.owner, d.location.as_str(), d.comment), ("", None, "", None));
     assert_eq!((d.options, d.editable, d.unsupported.len()), (TablespaceOptions::default(), true, 0));
-    assert!(matches!(dflt(CreateContext { schema_oid: Some(1), table_oid: None }).await, Err(Error::Invalid(_))));
-    assert!(matches!(dflt(CreateContext { schema_oid: None, table_oid: Some(1) }).await, Err(Error::Invalid(_))));
+    assert!(matches!(dflt(CreateContext { schema_oid: Some(1), table_oid: None, parent_oid: None }).await, Err(Error::Invalid(_))));
+    assert!(matches!(dflt(CreateContext { schema_oid: None, table_oid: Some(1), parent_oid: None }).await, Err(Error::Invalid(_))));
 
     // Konum hatası: dizin yok (58P01) → PG iletisi + konum ipucu; hiçbir ifade kalıcı değil → `created` yok.
     let bad = create(ObjectDef::Tablespace(rtablespace(&name, &format!("{root}/pgt_yok_dizin"))));
@@ -3280,7 +3280,7 @@ impl Fx {
     /// `defaults` çıktısı (üst tablo bağlamı).
     async fn part_defaults(&self, env: &Env, parent: &str) -> PartitionDef {
         let table_oid = Some(env.class_oid("public", parent).await);
-        let ctx = CreateContext { schema_oid: None, table_oid };
+        let ctx = CreateContext { schema_oid: None, table_oid, parent_oid: None };
         match self.dm.defaults(self.server, self.db, ObjectKind::Partition, ctx, None).await.unwrap() {
             ObjectDef::Partition(d) => d,
             other => panic!("bölüm bekleniyordu: {other:?}"),
@@ -3326,7 +3326,7 @@ async fn partition_body(ts: TestServer) {
     if env.version >= 110000 {
         assert_eq!(f.part_defaults(&env, "parh").await.bound, PartitionBound::Hash { modulus: 1, remainder: 0 });
     }
-    let ctx = |t| CreateContext { schema_oid: None, table_oid: t };
+    let ctx = |t| CreateContext { schema_oid: None, table_oid: t, parent_oid: None };
     let plain = Some(env.class_oid("public", "plain").await);
     let r = f.dm.defaults(f.server, f.db, ObjectKind::Partition, ctx(plain), None).await;
     assert!(matches!(&r, Err(Error::Invalid(m)) if m.contains("bölümlenmiş")), "{r:?}");
