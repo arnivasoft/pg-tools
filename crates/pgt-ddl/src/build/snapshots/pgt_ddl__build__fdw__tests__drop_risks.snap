@@ -1,0 +1,7 @@
+---
+source: crates/pgt-ddl/src/build/fdw.rs
+expression: out
+---
+[Destructive] DROP FOREIGN DATA WRAPPER w
+[DataLoss] DROP FOREIGN DATA WRAPPER "W x" CASCADE  -- Bağlı server, user mapping ve foreign table'lar da silinir.
+WARN: Bağlı server, user mapping ve foreign table'lar da silinir.

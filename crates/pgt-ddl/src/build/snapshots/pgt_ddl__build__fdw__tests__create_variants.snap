@@ -1,0 +1,20 @@
+---
+source: crates/pgt-ddl/src/build/fdw.rs
+expression: out
+---
+[Safe] CREATE FOREIGN DATA WRAPPER w
+
+[Safe] CREATE FOREIGN DATA WRAPPER w HANDLER public.pgt_h VALIDATOR public.pgt_v
+
+[Safe] CREATE FOREIGN DATA WRAPPER w HANDLER "Ext Şema"."H"
+
+[Safe] CREATE FOREIGN DATA WRAPPER w OPTIONS (debug 'true', q 'it''s')
+
+[Safe] CREATE FOREIGN DATA WRAPPER w
+[Safe] COMMENT ON FOREIGN DATA WRAPPER w IS 'it''s'
+
+[Safe] CREATE FOREIGN DATA WRAPPER w
+
+[Safe] CREATE FOREIGN DATA WRAPPER w HANDLER public.pgt_h VALIDATOR public.pgt_v OPTIONS (a '1', b '2')
+[Safe] COMMENT ON FOREIGN DATA WRAPPER w IS 'c'
+[Safe] ALTER FOREIGN DATA WRAPPER w OWNER TO "Bob Sahip"

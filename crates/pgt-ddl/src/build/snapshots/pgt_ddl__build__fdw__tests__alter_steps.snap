@@ -1,0 +1,42 @@
+---
+source: crates/pgt-ddl/src/build/fdw.rs
+expression: out
+---
+# yalnız ad
+[Safe] ALTER FOREIGN DATA WRAPPER w RENAME TO w2
+
+# handler kaldır
+[Destructive] ALTER FOREIGN DATA WRAPPER w NO HANDLER  -- Bu FDW'yi kullanan foreign table'ların davranışı değişir.
+
+# handler değiş
+[Destructive] ALTER FOREIGN DATA WRAPPER w HANDLER ext.h2  -- Bu FDW'yi kullanan foreign table'ların davranışı değişir.
+
+# validator değiş
+[Destructive] ALTER FOREIGN DATA WRAPPER w VALIDATOR public.v2  -- Mevcut seçenekler yeni doğrulayıcıyla yeniden denetlenmez; geçersiz kalabilir.
+
+# validator kaldır
+[Destructive] ALTER FOREIGN DATA WRAPPER w NO VALIDATOR  -- Mevcut seçenekler yeni doğrulayıcıyla yeniden denetlenmez; geçersiz kalabilir.
+
+# seçenek ADD/SET/DROP
+[Safe] ALTER FOREIGN DATA WRAPPER w OPTIONS (ADD c '3', SET b '20', DROP a)
+
+# yorum
+[Safe] COMMENT ON FOREIGN DATA WRAPPER w IS 'yeni'
+
+# yorum sil
+[Safe] COMMENT ON FOREIGN DATA WRAPPER w IS NULL
+
+# sahip
+[Safe] ALTER FOREIGN DATA WRAPPER w OWNER TO o2
+
+# ad + seçenek
+[Safe] ALTER FOREIGN DATA WRAPPER w RENAME TO w2
+[Safe] ALTER FOREIGN DATA WRAPPER w2 OPTIONS (DROP b)
+
+# hepsi
+[Safe] ALTER FOREIGN DATA WRAPPER w RENAME TO "W 2"
+[Destructive] ALTER FOREIGN DATA WRAPPER "W 2" HANDLER public.h2  -- Bu FDW'yi kullanan foreign table'ların davranışı değişir.
+[Destructive] ALTER FOREIGN DATA WRAPPER "W 2" NO VALIDATOR  -- Mevcut seçenekler yeni doğrulayıcıyla yeniden denetlenmez; geçersiz kalabilir.
+[Safe] ALTER FOREIGN DATA WRAPPER "W 2" OPTIONS (ADD z '9', DROP a, DROP b)
+[Safe] COMMENT ON FOREIGN DATA WRAPPER "W 2" IS 'k'
+[Safe] ALTER FOREIGN DATA WRAPPER "W 2" OWNER TO o2

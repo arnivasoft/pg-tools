@@ -1,0 +1,21 @@
+---
+source: crates/pgt-ddl/src/build/foreign_server.rs
+expression: out
+---
+[Safe] CREATE SERVER s FOREIGN DATA WRAPPER w
+
+[Safe] CREATE SERVER s TYPE 'it''s' VERSION 'it''s' FOREIGN DATA WRAPPER w
+
+[Safe] CREATE SERVER s TYPE '' FOREIGN DATA WRAPPER "Benim FDW"
+
+[Safe] CREATE SERVER s FOREIGN DATA WRAPPER w OPTIONS (host 'localhost', dbname 'x''y')
+
+[Safe] CREATE SERVER s FOREIGN DATA WRAPPER w
+[Safe] ALTER SERVER s OPTIONS (ADD password ********)  -- Gizli değer; uygulamada girilen değer kullanılır.
+WARN: Değer sunucuya düz metin olarak gider; sunucu günlüğüne (log_statement) ve pg_stat_statements'a düşebilir.
+
+[Safe] CREATE SERVER s TYPE 'pg' VERSION '16' FOREIGN DATA WRAPPER w OPTIONS (host 'h', port '5432')
+[Safe] ALTER SERVER s OPTIONS (ADD password ********)  -- Gizli değer; uygulamada girilen değer kullanılır.
+[Safe] COMMENT ON SERVER s IS 'k'
+[Safe] ALTER SERVER s OWNER TO "Bob"
+WARN: Değer sunucuya düz metin olarak gider; sunucu günlüğüne (log_statement) ve pg_stat_statements'a düşebilir.

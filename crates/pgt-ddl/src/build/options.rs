@@ -4,8 +4,6 @@
 //! Fark **ada göre** hesaplanır (`original` yalnız arayüz satır kimliğidir); liste küme olarak karşılaştırılır (sıra
 //! farkı değişiklik değildir). Gizli anahtarlar (`password` ile biten, büyük/küçük harf duyarsız; Plan 38 kuralı)
 //! genel listede yazılamaz: parola yalnız gizli değer yolundan (`crate::secret`) gider.
-// Plan 39a Task 4–5 üreticileri kullanır; o zamana dek yalnız testler çağırır.
-#![cfg_attr(not(test), allow(dead_code))]
 
 use pgt_catalog::mask::is_secret_key;
 
@@ -28,12 +26,37 @@ pub(crate) enum SecretKeys {
     Forbidden,
 }
 
-/// Yeni (yazılacak) liste: ad `check_ident`, gizli anahtar yok, ad aynı listede tekil (PG seçenek adları büyük/küçük
-/// harf duyarlıdır; karşılaştırma birebir), değer NUL içermez ve ≤ `MAX_OPTION_VALUE_BYTES`. Yollar
-/// `{path}[i].name` / `{path}[i].value` (ör. `options[0].name`, `columns[1].options[0].value`). İletiler ad ya da
-/// değer içermez.
+/// Oluşturma: listenin tamamı yazılır (`validate_written_options(path, &[], …)`).
 pub(crate) fn validate_options(path: &str, opts: &[GenericOption], secret: SecretKeys, errs: &mut Vec<FieldError>) {
+    validate_written_options(path, &[], opts, secret, errs);
+}
+
+/// Seçenek `ADD`/`SET` ile yazılacak mı: eski listede aynı adlı (birebir) ve aynı değerli öğe yoksa. `options_diff_sql`
+/// ile aynı ölçüt (gizli anahtarlar orada ayrıca atlanır; burada yazılırsa reddedilir).
+fn written(old: &[GenericOption], o: &GenericOption) -> bool {
+    find(old, &o.name).is_none_or(|p| p.value != o.value)
+}
+
+/// Yeni listenin YALNIZ yazılacak (`ADD`/`SET`) öğeleri doğrulanır (Global Constraint: alter yalnız değişen ya da
+/// ifadeye yazılan alanları doğrular; `settings::validate_written_settings` kalıbı). Değişmeyen yüklü öğe (uzun değer,
+/// alışılmadık ad, sızmış gizli anahtar) yorum gibi ilgisiz bir düzenlemeyi engellemez; `options_diff_sql` onu yazmaz.
+///
+/// Yazılan öğe: ad `check_ident`, gizli anahtar yok, ad tekil (PG seçenek adları büyük/küçük harf duyarlıdır;
+/// karşılaştırma birebir — yazılan öğe, kendinden önceki ya da yazılmayan aynı adlı öğeyle çakışırsa hata alır), değer
+/// NUL içermez ve ≤ `MAX_OPTION_VALUE_BYTES`. Yollar `{path}[i].name` / `{path}[i].value` (ör. `options[0].name`,
+/// `columns[1].options[0].value`). İletiler ad ya da değer içermez.
+pub(crate) fn validate_written_options(
+    path: &str,
+    old: &[GenericOption],
+    opts: &[GenericOption],
+    secret: SecretKeys,
+    errs: &mut Vec<FieldError>,
+) {
+    let w: Vec<bool> = opts.iter().map(|o| written(old, o)).collect();
     for (i, o) in opts.iter().enumerate() {
+        if !w[i] {
+            continue;
+        }
         let name_path = format!("{path}[{i}].name");
         let before = errs.len();
         check_ident(&name_path, &o.name, errs);
@@ -44,7 +67,7 @@ pub(crate) fn validate_options(path: &str, opts: &[GenericOption], secret: Secre
                     SecretKeys::Forbidden => SECRET_FORBIDDEN_MSG,
                 };
                 errs.push(err(&name_path, msg));
-            } else if opts[..i].iter().any(|p| p.name == o.name) {
+            } else if opts.iter().enumerate().any(|(j, p)| j != i && p.name == o.name && (j < i || !w[j])) {
                 errs.push(err(&name_path, DUPLICATE_OPTION_MSG));
             }
         }
@@ -83,22 +106,35 @@ fn find<'a>(opts: &'a [GenericOption], name: &str) -> Option<&'a GenericOption> 
 /// Değişiklik yan tümcesi (Karar 4), tek parça: `OPTIONS (ADD a 'x', SET b 'y', DROP c)`. Sıra: `ADD` (yalnız yeni
 /// listede; yeni liste sırası), `SET` (ikisinde, farklı değer; yeni liste sırası), `DROP` (yalnız eskide; eski liste
 /// sırası). Fark yoksa (sıra farkı dahil) `None`. `original` kullanılmaz: ad değişimi `DROP eski` + `ADD yeni`dir.
+///
+/// Gizli anahtarlı adlar (`is_secret_key`) iki tarafta da **yok sayılır**: gizli değer yalnız `PasswordChange` yolundan
+/// değişir. Yükleyici `password`'ü ayıklamayı unutursa eski listede kalan ad sessizce `DROP password` üretmez; yazılan
+/// gizli ad zaten doğrulamada reddedilir (savunma: düz metin parola genel `OPTIONS` ifadesine hiç girmez).
 pub(crate) fn options_diff_sql(old: &[GenericOption], new: &[GenericOption]) -> Option<String> {
+    let old = public(old);
+    let new = public(new);
+    let has = |list: &[&GenericOption], name: &str| list.iter().any(|o| o.name == name);
     let mut parts = vec![];
-    parts.extend(new.iter().filter(|n| find(old, &n.name).is_none()).map(|n| format!("ADD {}", pair(n))));
+    parts.extend(new.iter().filter(|n| !has(&old, &n.name)).map(|n| format!("ADD {}", pair(n))));
     parts.extend(
         new.iter()
-            .filter(|n| find(old, &n.name).is_some_and(|o| o.value != n.value))
+            .filter(|n| old.iter().any(|o| o.name == n.name && o.value != n.value))
             .map(|n| format!("SET {}", pair(n))),
     );
-    parts.extend(old.iter().filter(|o| find(new, &o.name).is_none()).map(|o| format!("DROP {}", quote_ident(&o.name))));
+    parts.extend(old.iter().filter(|o| !has(&new, &o.name)).map(|o| format!("DROP {}", quote_ident(&o.name))));
     (!parts.is_empty()).then(|| format!("OPTIONS ({})", parts.join(", ")))
 }
 
-/// Ada göre küme eşitliği (sıra ve `original` önemsiz): aynı adlar, her adda aynı değer.
+/// Gizli anahtarlı adlar ayıklanmış liste (`options_diff_sql` / `options_equal`).
+fn public(v: &[GenericOption]) -> Vec<&GenericOption> {
+    v.iter().filter(|o| !is_secret_key(&o.name)).collect()
+}
+
+/// Ada göre küme eşitliği (sıra ve `original` önemsiz): aynı adlar, her adda aynı değer. Gizli anahtarlı adlar
+/// `options_diff_sql` gibi yok sayılır (eşitlik ⇔ fark yok).
 pub(crate) fn options_equal(a: &[GenericOption], b: &[GenericOption]) -> bool {
     fn sorted(v: &[GenericOption]) -> Vec<(&str, &str)> {
-        let mut p: Vec<(&str, &str)> = v.iter().map(|o| (o.name.as_str(), o.value.as_str())).collect();
+        let mut p: Vec<(&str, &str)> = public(v).iter().map(|o| (o.name.as_str(), o.value.as_str())).collect();
         p.sort_unstable();
         p
     }
@@ -251,6 +287,62 @@ mod tests {
         assert!(e.is_empty(), "{e:?}");
         validate_old_option_names("options", &[o("a", "1"), o("", "1"), o("a\0", "1")], &mut e);
         assert_eq!(e.iter().map(|f| f.path.as_str()).collect::<Vec<_>>(), ["options[1].name", "options[2].name"]);
+    }
+
+    #[test]
+    fn only_written_options_are_validated() {
+        let long_name = "a".repeat(64);
+        let over_value = "v".repeat(MAX_OPTION_VALUE_BYTES + 1);
+        let written_errs = |old: &[GenericOption], new: &[GenericOption]| {
+            let mut e = vec![];
+            validate_written_options("options", old, new, SecretKeys::PasswordField, &mut e);
+            e.into_iter().map(|f| (f.path, f.message)).collect::<Vec<_>>()
+        };
+        // Yüklü (değişmeyen) öğeler katı kurala takılsa da doğrulanmaz: uzun ad, sınır üstü değer, denetim karakterli
+        // ad, sızmış gizli anahtar. Sıra farkı ve `original` önemsiz.
+        let old = [o(&long_name, "1"), o("a", &over_value), o("t	b", "x"), o("password", "gizli")];
+        let same = [o("password", "gizli"), o("t	b", "x"), o("a", &over_value), n(&long_name, "1")];
+        assert_eq!(written_errs(&old, &same), vec![]);
+        assert_eq!(options_diff_sql(&old, &same), None);
+        // Yazılan (yeni ya da değeri değişen) öğe katıdır; komşu değişmeyen öğeler hâlâ hata üretmez.
+        let mut changed = same.to_vec();
+        changed[2] = o("a", &format!("{over_value}x"));
+        changed.push(n("Yeni", "y"));
+        assert_eq!(written_errs(&old, &changed), vec![("options[2].value".to_string(), VALUE_TOO_LONG_MSG.to_string())]);
+        // Gizli anahtarın değerini genel listede değiştirmek ya da eklemek reddedilir.
+        let mut leak = same.to_vec();
+        leak[0] = o("password", "pgt_gizli_parola_7f3");
+        assert_eq!(written_errs(&old, &leak), vec![("options[0].name".to_string(), PASSWORD_FIELD_MSG.to_string())]);
+        assert_eq!(written_errs(&[], &[n("sslpassword", "x")]), vec![("options[0].name".to_string(), PASSWORD_FIELD_MSG.to_string())]);
+        // Yinelenen ad: yalnız yazılan öğe hata alır (önündeki ya da değişmeyen aynı adlıyla çakışınca).
+        assert_eq!(
+            written_errs(&[o("a", "1")], &[n("a", "2"), o("a", "1")]),
+            vec![("options[0].name".to_string(), DUPLICATE_OPTION_MSG.to_string())]
+        );
+        assert_eq!(
+            written_errs(&[], &[n("a", "1"), n("a", "2")]),
+            vec![("options[1].name".to_string(), DUPLICATE_OPTION_MSG.to_string())]
+        );
+        // Oluşturma = boş eski liste: her öğe yazılır.
+        let mut e = vec![];
+        validate_options("options", &same, SecretKeys::PasswordField, &mut e);
+        assert_eq!(e.iter().map(|f| f.path.as_str()).collect::<Vec<_>>(), ["options[0].name", "options[1].name", "options[2].value", "options[3].name"]);
+    }
+
+    #[test]
+    fn secret_keys_never_enter_the_diff() {
+        // Yükleyici gizli anahtarı ayıklamayı unutsa da genel fark onu ne düşürür ne yazar (yalnız `PasswordChange`).
+        for key in ["password", "PassWord", "sslpassword"] {
+            let old = [o("host", "h"), o(key, "pgt_gizli_parola_7f3")];
+            assert_eq!(options_diff_sql(&old, &[o("host", "h")]), None, "{key}");
+            assert!(options_equal(&old, &[o("host", "h")]));
+            assert_eq!(options_diff_sql(&old, &[o("host", "h2")]).unwrap(), "OPTIONS (SET host 'h2')");
+            assert_eq!(options_diff_sql(&old, &[]).unwrap(), "OPTIONS (DROP host)");
+            assert_eq!(options_diff_sql(&old, &old), None);
+            // Yeni tarafta (doğrulama atlatılsa bile) düz metin gizli değer ifadeye girmez.
+            assert_eq!(options_diff_sql(&[], &[n(key, "pgt_gizli_parola_7f3")]), None);
+            assert_eq!(options_diff_sql(&old, &[o("host", "h"), o(key, "başka")]), None);
+        }
     }
 
     #[test]

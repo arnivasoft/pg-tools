@@ -79,7 +79,6 @@ impl SecretSql<'_> {
 
     /// `head + render() + tail`; ara kopya (`render` çıktısı) sıfırlanır. Biçim işlevleri (`build::secret_forms`)
     /// bunu kullanır.
-    #[cfg_attr(not(test), allow(dead_code))] // Plan 39a Task 5 (Server / User Mapping biçimleri) kullanır.
     pub(crate) fn embed(&self, head: &str, tail: &str) -> String {
         let v = self.render();
         let mut out = String::with_capacity(head.len() + v.len() + tail.len());

@@ -2637,7 +2637,7 @@ mod tests {
         let ok = Secret::new(MARKER);
         let def = schema_def();
         let add = [secret_stmt("ALTER USER MAPPING FOR app SERVER s OPTIONS (ADD password ********)")];
-        // `build::secret_forms` bu görevde tüm türlerde boş: hiçbir rol dışı gizli ifade somutlaşmaz.
+        // `build::secret_forms` gizli değeri olmayan türlerde (ör. şema) boş: o türde hiçbir gizli ifade somutlaşmaz.
         assert!(build::secret_forms(&def, SecretSql::Redacted).is_empty());
         assert!(matches!(materialize_for(&add, Some(&def), None, Some(&ok)), Err(Error::Invalid(m)) if m == INVALID_DEF));
         assert!(matches!(materialize_for(&add, Some(&def), None, None), Err(Error::Invalid(m)) if m == SECRET_MISSING));
