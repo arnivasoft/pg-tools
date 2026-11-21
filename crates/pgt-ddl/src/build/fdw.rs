@@ -12,7 +12,7 @@
 
 use super::options::{SecretKeys, options_create_sql, options_diff_sql, options_equal, validate_old_option_names, validate_options, validate_written_options};
 use super::routine::READ_ONLY_MSG;
-use super::{BuildCtx, check_ident, check_old_ident, check_schema_ident, check_text, err, stmt};
+use super::{BuildCtx, check_ident, check_old_ident, check_text, err, is_system_schema, stmt};
 use crate::model::{FieldError, ForeignDataWrapperDef, ProcRef};
 use crate::plan::{Plan, Risk, Statement};
 use crate::quote::{qualified, quote_ident, quote_literal};
@@ -36,9 +36,18 @@ pub(super) fn comment_stmt(object: &str, q: &str, comment: Option<&str>) -> Stat
     stmt(format!("COMMENT ON {object} {q} IS {value}"), Risk::Safe, None)
 }
 
-/// Fonksiyon başvurusu: şema `check_schema_ident`, ad `check_ident` (yollar `{path}.schema` / `{path}.name`).
+pub const PROC_SCHEMA_MSG: &str = "Sistem şemaları (pg_catalog dışındaki pg_*, information_schema) kullanılamaz.";
+
+/// Fonksiyon başvurusu (yollar `{path}.schema` / `{path}.name`): şema ve ad `check_ident`. Başvuru nesne oluşturma
+/// değildir: yerleşik doğrulayıcı (`pg_catalog.postgresql_fdw_validator`) seçilebilmeli, bu yüzden `pg_catalog`
+/// izinlidir; diğer sistem şemaları (`pg_toast`, `pg_temp_*` vb., `information_schema`) reddedilir.
 fn check_proc(path: &str, p: &ProcRef, e: &mut Vec<FieldError>) {
-    check_schema_ident(&format!("{path}.schema"), &p.schema, e);
+    let schema_path = format!("{path}.schema");
+    let before = e.len();
+    check_ident(&schema_path, &p.schema, e);
+    if e.len() == before && p.schema != "pg_catalog" && is_system_schema(&p.schema) {
+        e.push(err(&schema_path, PROC_SCHEMA_MSG));
+    }
     check_ident(&format!("{path}.name"), &p.name, e);
 }
 
@@ -286,9 +295,16 @@ mod tests {
     fn create_validation() {
         assert_eq!(create_err(&ForeignDataWrapperDef { name: "".into(), ..f() })[0].0, "name");
         assert_eq!(create_err(&ForeignDataWrapperDef { owner: s(""), ..f() })[0].0, "owner");
+        // `pg_catalog` başvurusu izinli; ad yine katı.
         let e = create_err(&ForeignDataWrapperDef { handler: p("pg_catalog", ""), validator: p("", "v\n"), ..f() });
         let paths: Vec<&str> = e.iter().map(|(p, _)| p.as_str()).collect();
-        assert_eq!(paths, ["handler.schema", "handler.name", "validator.schema", "validator.name"]);
+        assert_eq!(paths, ["handler.name", "validator.schema", "validator.name"]);
+        // Diğer sistem şemaları reddedilir (büyük/küçük harf duyarlı PG kuralı: `PG_x` kullanıcı şemasıdır).
+        for schema in ["pg_toast", "pg_temp_3", "information_schema", "pg_Catalog"] {
+            let e = create_err(&ForeignDataWrapperDef { validator: p(schema, "v"), ..f() });
+            assert_eq!(e, vec![("validator.schema".to_string(), PROC_SCHEMA_MSG.to_string())], "{schema}");
+        }
+        assert!(bcreate(&o(&ForeignDataWrapperDef { handler: p("PG_x", "h"), ..f() }), &ctx()).is_ok());
         assert_eq!(create_err(&ForeignDataWrapperDef { comment: s("a\0b"), ..f() })[0].0, "comment");
         // Gizli anahtar FDW seçeneklerinde hiç yazılamaz (Forbidden iletisi; değer iletiye girmez).
         for key in ["password", "sslpassword"] {
@@ -380,10 +396,33 @@ mod tests {
     }
 
     #[test]
+    fn builtin_validator_is_selectable() {
+        let builtin = p("pg_catalog", "postgresql_fdw_validator");
+        let d = ForeignDataWrapperDef { validator: builtin.clone(), ..f() };
+        let mut out = String::new();
+        let p1 = create_ok(&d);
+        assert_eq!(sqls(&p1), ["CREATE FOREIGN DATA WRAPPER w VALIDATOR pg_catalog.postgresql_fdw_validator"]);
+        out.push_str(&format!("# create\n{}\n", render(&p1)));
+        // Kullanıcı doğrulayıcısından yerleşiğe geri dönüş (Destructive + not) ve yerleşikten çıkış.
+        let l = loaded();
+        let back = ForeignDataWrapperDef { validator: builtin, ..l.clone() };
+        let p2 = alter_ok(&l, &back);
+        assert_eq!(sqls(&p2), ["ALTER FOREIGN DATA WRAPPER w VALIDATOR pg_catalog.postgresql_fdw_validator"]);
+        assert_eq!((p2.statements[0].risk, p2.statements[0].note.as_deref()), (Risk::Destructive, Some(VALIDATOR_NOTE)));
+        out.push_str(&format!("# alter → yerleşik\n{}\n", render(&p2)));
+        let p3 = alter_ok(&back, &l);
+        assert_eq!(sqls(&p3), ["ALTER FOREIGN DATA WRAPPER w VALIDATOR public.pgt_v"]);
+        out.push_str(&format!("# alter yerleşik → kullanıcı\n{}\n", render(&p3)));
+        assert!(alter_ok(&back, &back).statements.is_empty());
+        insta::assert_snapshot!(out);
+    }
+
+    #[test]
     fn alter_validation_and_read_only() {
         let l = loaded();
         assert_eq!(alter_err(&l, &ForeignDataWrapperDef { name: "a\nb".into(), ..l.clone() }), ["name"]);
-        assert_eq!(alter_err(&l, &ForeignDataWrapperDef { handler: p("pg_catalog", "h"), ..l.clone() }), ["handler.schema"]);
+        assert_eq!(alter_err(&l, &ForeignDataWrapperDef { handler: p("pg_toast", "h"), ..l.clone() }), ["handler.schema"]);
+        assert_eq!(alter_err(&l, &ForeignDataWrapperDef { validator: p("information_schema", "v"), ..l.clone() }), ["validator.schema"]);
         assert_eq!(alter_err(&l, &ForeignDataWrapperDef { validator: p("s", ""), ..l.clone() }), ["validator.name"]);
         assert_eq!(alter_err(&l, &ForeignDataWrapperDef { owner: s(""), ..l.clone() }), ["owner"]);
         assert_eq!(alter_err(&l, &ForeignDataWrapperDef { comment: s("\0"), ..l.clone() }), ["comment"]);

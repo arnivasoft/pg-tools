@@ -1,0 +1,12 @@
+---
+source: crates/pgt-ddl/src/build/fdw.rs
+expression: out
+---
+# create
+[Safe] CREATE FOREIGN DATA WRAPPER w VALIDATOR pg_catalog.postgresql_fdw_validator
+
+# alter → yerleşik
+[Destructive] ALTER FOREIGN DATA WRAPPER w VALIDATOR pg_catalog.postgresql_fdw_validator  -- Mevcut seçenekler yeni doğrulayıcıyla yeniden denetlenmez; geçersiz kalabilir.
+
+# alter yerleşik → kullanıcı
+[Destructive] ALTER FOREIGN DATA WRAPPER w VALIDATOR public.pgt_v  -- Mevcut seçenekler yeni doğrulayıcıyla yeniden denetlenmez; geçersiz kalabilir.
