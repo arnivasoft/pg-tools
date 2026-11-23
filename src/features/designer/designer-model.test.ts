@@ -72,6 +72,21 @@ describe("kindLabel / defName", () => {
       editable: true, unsupported: [],
     })).toBe("w");
   });
+  it("Plan 39b türleri: etiketler; publication/subscription yalnız ad", () => {
+    expect(kindLabel("publication")).toBe("Publication");
+    expect(kindLabel("subscription")).toBe("Subscription");
+    expect(defName({
+      kind: "publication", name: "p", owner: null, allTables: false, tables: [], schemas: [],
+      publish: { insert: true, update: true, delete: true, truncate: true }, viaPartitionRoot: false,
+      publishGeneratedColumns: null, comment: null, editable: true, unsupported: [],
+    })).toBe("p");
+    expect(defName({
+      kind: "subscription", name: "sb", owner: null, connection: "keep", connectionMasked: null, passwordSet: null,
+      publications: ["p"], enabled: true, slotName: null, noSlot: false, createSlot: true, copyData: true, connect: true,
+      synchronousCommit: "off", binary: false, streaming: "off", twoPhase: false, disableOnError: false, origin: "any",
+      passwordRequired: true, runAsOwner: false, failover: false, comment: null, editable: true, unsupported: [],
+    })).toBe("sb");
+  });
   it("Plan 34 türleri: etiketler; politika tablo bağlamlı ad, tablespace yalnız ad", () => {
     expect(kindLabel("policy")).toBe("Politika");
     expect(kindLabel("tablespace")).toBe("Tablespace");
@@ -551,12 +566,13 @@ const redactedView = (p: Partial<PlanView> = {}): PlanView =>
   view({ statements: [stmt("CREATE ROLE r LOGIN"), { ...stmt("ALTER ROLE r PASSWORD ********"), redacted: true }], ...p });
 
 describe("Plan 15: sunucu kapsamı, gizlenmiş plan, parola kapısı", () => {
-  it("isServerScoped: yalnızca database, role ve tablespace (partition ve FDW ailesi değil)", () => {
+  it("isServerScoped: yalnızca database, role ve tablespace (partition, FDW ailesi ve publication/subscription değil)", () => {
     const table: Record<ObjectKind, boolean> = {
       schema: false, sequence: false, extension: false, index: false, table: false, view: false, materialized_view: false,
       database: true, role: true, function: false, procedure: false, trigger: false, type: false, domain: false, policy: false,
       tablespace: true, partition: false,
       foreign_data_wrapper: false, foreign_server: false, user_mapping: false, foreign_table: false,
+      publication: false, subscription: false,
     };
     for (const [k, v] of Object.entries(table)) expect(isServerScoped(k as ObjectKind)).toBe(v);
   });

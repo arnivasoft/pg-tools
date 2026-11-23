@@ -261,6 +261,7 @@ impl Acc {
             cascade: false,
             force: false,
             concurrently: false,
+            keep_slot: false,
         };
         self.plan(phase, build::drop_with(def, o, ctx));
         match def {

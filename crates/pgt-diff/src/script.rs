@@ -218,6 +218,8 @@ fn kind_label(k: ObjectKind) -> &'static str {
         ObjectKind::ForeignServer => "Foreign Server",
         ObjectKind::UserMapping => "User Mapping",
         ObjectKind::ForeignTable => "Foreign Table",
+        ObjectKind::Publication => "Publication",
+        ObjectKind::Subscription => "Subscription",
     }
 }
 
@@ -246,6 +248,9 @@ fn kind_rank(k: ObjectKind) -> u8 {
         ObjectKind::ForeignServer => 18,
         ObjectKind::UserMapping => 19,
         ObjectKind::ForeignTable => 20,
+        // Publication / Subscription da girmez (Plan 39b Karar 22); sıra yalnız derleme uyumu için.
+        ObjectKind::Publication => 21,
+        ObjectKind::Subscription => 22,
     }
 }
 

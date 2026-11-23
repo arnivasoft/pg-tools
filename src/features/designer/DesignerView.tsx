@@ -45,6 +45,9 @@ const FORMS: Record<ObjectKind, FormEntry> = {
   foreign_server: { view: formMissing, paths: FORM_PATHS.foreign_server },
   user_mapping: { view: formMissing, paths: FORM_PATHS.user_mapping },
   foreign_table: { view: formMissing, paths: FORM_PATHS.foreign_table },
+  // Plan 39b: Publication/Subscription formları da Plan 40'ta.
+  publication: { view: formMissing, paths: FORM_PATHS.publication },
+  subscription: { view: formMissing, paths: FORM_PATHS.subscription },
 };
 
 // Plan 22: yetki sekmelerinin formları (`variant !== "object"`; ayrı tembel parçalar, kendi prop tipleriyle). Hata yolları

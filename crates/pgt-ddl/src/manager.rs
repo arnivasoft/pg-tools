@@ -79,6 +79,10 @@ pub enum PlanRequest {
         #[serde(default)]
         #[ts(as = "Option<bool>", optional)]
         concurrently: bool,
+        /// Yalnızca Subscription: "Slotu bırakarak sil" (uzak replikasyon slotu silinmez; Plan 39b). TS'de isteğe bağlı.
+        #[serde(default, rename = "keepSlot")]
+        #[ts(as = "Option<bool>", optional)]
+        keep_slot: bool,
     },
     /// Nesne yetkileri (GRANT/REVOKE; Plan 20). `old` yüklenen etkin ACL'ye eşit olmalı (bkz. `Alter`).
     Privileges { object: ObjectRef, old: AclDef, new: AclDef, cascade: bool },
@@ -538,6 +542,9 @@ fn read_only_refusal(req: &PlanRequest) -> Option<String> {
         ObjectDef::ForeignServer(d) => (d.editable, &d.unsupported),
         ObjectDef::UserMapping(d) => (d.editable, &d.unsupported),
         ObjectDef::ForeignTable(d) => (d.editable, &d.unsupported),
+        // Plan 39b (R5): eklentiye ait yayın, okunamayan/bilinmeyen abonelik seçenekleri, geçersiz UTF-8.
+        ObjectDef::Publication(d) => (d.editable, &d.unsupported),
+        ObjectDef::Subscription(d) => (d.editable, &d.unsupported),
         _ => return None,
     };
     refuse(editable, unsupported.first())
@@ -1561,6 +1568,8 @@ impl DdlManager {
                 (ObjectKind::UserMapping, FIND_USER_MAPPING_SQL.into(), p)
             }
             ObjectDef::ForeignTable(d) => (ObjectKind::ForeignTable, FIND_FOREIGN_TABLE_SQL.into(), text(&[&d.schema, &d.name])),
+            // Geçici: oid araması Task 7'de (Plan 39b); en iyi çaba → `None`.
+            ObjectDef::Publication(_) | ObjectDef::Subscription(_) => return None,
         };
         let row = self
             .mgr
@@ -1932,6 +1941,8 @@ impl DdlManager {
                     unsupported: vec![],
                 })
             }
+            // Geçici: varsayılanlar Task 7'de (Plan 39b).
+            ObjectKind::Publication | ObjectKind::Subscription => return invalid("henüz desteklenmiyor"),
             ObjectKind::Partition => {
                 let Some(table_oid) = ctx.table_oid else {
                     return invalid("Bölüm yalnızca bir bölümlenmiş tablo altında oluşturulabilir.");
@@ -2129,9 +2140,9 @@ pub(crate) fn plan_view(req: &PlanRequest, version_num: u32) -> PlanView {
         PlanRequest::DefaultPrivileges { old, new, .. } => build::default_acl::default_privileges(&ctx(false), old, new),
         PlanRequest::Create { def, concurrently } => build::create(def, &ctx(*concurrently)),
         PlanRequest::Alter { old, new, .. } => build::alter(old, new, &ctx(false)),
-        PlanRequest::Drop { def, cascade, force, concurrently, .. } => build::drop_with(
+        PlanRequest::Drop { def, cascade, force, concurrently, keep_slot, .. } => build::drop_with(
             def,
-            build::DropOptions { cascade: *cascade, force: *force, concurrently: *concurrently },
+            build::DropOptions { cascade: *cascade, force: *force, concurrently: *concurrently, keep_slot: *keep_slot },
             &ctx(false),
         ),
         // REINDEX CONCURRENTLY `ReindexOptions`'tan gelir (`ctx.concurrently` kullanılmaz).
@@ -2429,7 +2440,7 @@ mod tests {
 
     #[test]
     fn request_and_outcome_json_shapes() {
-        let r = PlanRequest::Drop { object: ObjectRef { kind: ObjectKind::Schema, oid: 1 }, def: schema("a"), cascade: true, force: false, concurrently: false };
+        let r = PlanRequest::Drop { object: ObjectRef { kind: ObjectKind::Schema, oid: 1 }, def: schema("a"), cascade: true, force: false, concurrently: false, keep_slot: false };
         let v = serde_json::to_value(&r).unwrap();
         assert_eq!(v["op"], "drop");
         assert_eq!(v["def"]["kind"], "schema");
@@ -2557,10 +2568,10 @@ mod tests {
     #[test]
     fn plan_view_drop_passes_force() {
         let object = ObjectRef { kind: ObjectKind::Schema, oid: 1 };
-        let v = plan_view(&PlanRequest::Drop { object, def: schema("a"), cascade: false, force: true, concurrently: false }, 160000);
+        let v = plan_view(&PlanRequest::Drop { object, def: schema("a"), cascade: false, force: true, concurrently: false, keep_slot: false }, 160000);
         assert!(v.empty);
         assert_eq!(v.errors[0].path, "force");
-        let v = plan_view(&PlanRequest::Drop { object, def: schema("a"), cascade: false, force: false, concurrently: false }, 160000);
+        let v = plan_view(&PlanRequest::Drop { object, def: schema("a"), cascade: false, force: false, concurrently: false, keep_slot: false }, 160000);
         assert!(!v.empty && v.errors.is_empty());
     }
 
@@ -3160,7 +3171,7 @@ mod tests {
         let mut new = ro.clone();
         new.comment = Some("x".into());
         let alter = PlanRequest::Alter { object, old: ObjectDef::Function(ro.clone()), new: ObjectDef::Function(new) };
-        let drop = PlanRequest::Drop { object, def: ObjectDef::Function(ro.clone()), cascade: false, force: false, concurrently: false };
+        let drop = PlanRequest::Drop { object, def: ObjectDef::Function(ro.clone()), cascade: false, force: false, concurrently: false, keep_slot: false };
         for req in [&alter, &drop] {
             let m = read_only_refusal(req).expect("salt okunur reddedilmeli");
             assert!(m.starts_with(READ_ONLY_PREFIX), "{m}");
@@ -3171,7 +3182,7 @@ mod tests {
         // Gerekçe ilk girdiden, genel biçimde.
         assert_eq!(read_only_refusal(&drop).unwrap(), format!("{READ_ONLY_PREFIX}{}", read_only_reason(Some("LANGUAGE c"))));
         // Düzenlenebilir nesne ve create geçer.
-        let ok = PlanRequest::Drop { object, def: ObjectDef::Function(func("f", &[])), cascade: false, force: false, concurrently: false };
+        let ok = PlanRequest::Drop { object, def: ObjectDef::Function(func("f", &[])), cascade: false, force: false, concurrently: false, keep_slot: false };
         assert_eq!(read_only_refusal(&ok), None);
         assert_eq!(read_only_refusal(&PlanRequest::Create { def: ObjectDef::Function(ro.clone()), concurrently: false }), None);
         // Beş türün her biri.
@@ -3183,11 +3194,11 @@ mod tests {
         (dm.editable, dm.unsupported) = (false, vec![]);
         let p = ObjectDef::Procedure(FunctionDef { returns: None, ..ro.clone() });
         for def in [p, ObjectDef::Trigger(t), ObjectDef::Type(ty), ObjectDef::Domain(dm)] {
-            let req = PlanRequest::Drop { object: ObjectRef { kind: def.kind(), oid: 1 }, def, cascade: true, force: false, concurrently: false };
+            let req = PlanRequest::Drop { object: ObjectRef { kind: def.kind(), oid: 1 }, def, cascade: true, force: false, concurrently: false, keep_slot: false };
             assert!(read_only_refusal(&req).is_some_and(|m| m.starts_with(READ_ONLY_PREFIX)), "{req:?}");
         }
         // Eski türler bu kapıdan etkilenmez.
-        assert_eq!(read_only_refusal(&PlanRequest::Drop { object, def: schema("s"), cascade: false, force: false, concurrently: false }), None);
+        assert_eq!(read_only_refusal(&PlanRequest::Drop { object, def: schema("s"), cascade: false, force: false, concurrently: false, keep_slot: false }), None);
     }
 
     fn policy(name: &str) -> PolicyDef {
@@ -3243,7 +3254,7 @@ mod tests {
         let ro_pol = PolicyDef { editable: false, unsupported: vec!["komut 'zz_gizli'".into()], ..policy("zz_gizli") };
         for def in [t(ro_ts), p(ro_pol)] {
             let object = ObjectRef { kind: def.kind(), oid: 1 };
-            let drop = PlanRequest::Drop { object, def: def.clone(), cascade: false, force: false, concurrently: false };
+            let drop = PlanRequest::Drop { object, def: def.clone(), cascade: false, force: false, concurrently: false, keep_slot: false };
             let alter = PlanRequest::Alter { object, old: def.clone(), new: def.clone() };
             for r in [&drop, &alter] {
                 let m = read_only_refusal(r).expect("salt okunur reddedilmeli");
@@ -3251,11 +3262,11 @@ mod tests {
             }
             assert_eq!(read_only_refusal(&PlanRequest::Create { def, concurrently: false }), None);
         }
-        let ok = PlanRequest::Drop { object: ObjectRef { kind: ObjectKind::Policy, oid: 1 }, def: p(policy("p")), cascade: false, force: false, concurrently: false };
+        let ok = PlanRequest::Drop { object: ObjectRef { kind: ObjectKind::Policy, oid: 1 }, def: p(policy("p")), cascade: false, force: false, concurrently: false, keep_slot: false };
         assert_eq!(read_only_refusal(&ok), None);
         // Nesne denetimi: iki tür de yeniden yükleme eşitliği ister.
         assert!(matches!(object_check(&ok), Some(Expected::Def(o, d)) if o.kind == ObjectKind::Policy && *d == p(policy("p"))));
-        let drop_ts = PlanRequest::Drop { object: ObjectRef { kind: ObjectKind::Tablespace, oid: 2 }, def: t(tablespace("a")), cascade: false, force: false, concurrently: false };
+        let drop_ts = PlanRequest::Drop { object: ObjectRef { kind: ObjectKind::Tablespace, oid: 2 }, def: t(tablespace("a")), cascade: false, force: false, concurrently: false, keep_slot: false };
         assert!(matches!(object_check(&drop_ts), Some(Expected::Def(o, _)) if o.kind == ObjectKind::Tablespace));
         // Tablespace sunucu kapsamlıdır: `database_oid` gerekmez.
         assert_eq!(apply_target(&drop_ts, None).unwrap(), Target::Maintenance);
@@ -3294,7 +3305,7 @@ mod tests {
         // Salt okunur kapısı: alter ve drop, gerekçe genel ve adsız; create geçer.
         let ro = PartitionDef { editable: false, unsupported: vec!["sınır ifadesi ayrıştırılamadı".into()], ..partition("zz_gizli") };
         let object = ObjectRef { kind: ObjectKind::Partition, oid: 1 };
-        let drop = PlanRequest::Drop { object, def: pt(ro.clone()), cascade: false, force: false, concurrently: false };
+        let drop = PlanRequest::Drop { object, def: pt(ro.clone()), cascade: false, force: false, concurrently: false, keep_slot: false };
         let alter = PlanRequest::Alter { object, old: pt(ro.clone()), new: pt(ro.clone()) };
         for r in [&drop, &alter] {
             let m = read_only_refusal(r).expect("salt okunur reddedilmeli");
@@ -3303,13 +3314,13 @@ mod tests {
         assert_eq!(read_only_reason(Some("bölümleme stratejisi 'x'")), "desteklenmeyen bölümleme stratejisi");
         assert_eq!(read_only_reason(Some("sınır ifadesi ayrıştırılamadı")), "sınır ifadesi ayrıştırılamadı");
         assert_eq!(read_only_refusal(&PlanRequest::Create { def: pt(ro), concurrently: false }), None);
-        let ok = PlanRequest::Drop { object, def: pt(partition("c")), cascade: false, force: false, concurrently: false };
+        let ok = PlanRequest::Drop { object, def: pt(partition("c")), cascade: false, force: false, concurrently: false, keep_slot: false };
         assert_eq!(read_only_refusal(&ok), None);
         // Nesne denetimi yeniden yükleme eşitliği ister; bölüm veritabanı kapsamlıdır.
         assert!(matches!(object_check(&ok), Some(Expected::Def(o, d)) if o.kind == ObjectKind::Partition && *d == pt(partition("c"))));
         assert_eq!(apply_target(&ok, Some(7)).unwrap(), Target::Database(7));
         // `concurrently` Drop'tan plana geçer: PG 14+'da CONCURRENTLY, normal ayırmada yok; PG 13'te alan hatası.
-        let drop = |concurrently| PlanRequest::Drop { object, def: pt(partition("c")), cascade: false, force: false, concurrently };
+        let drop = |concurrently| PlanRequest::Drop { object, def: pt(partition("c")), cascade: false, force: false, concurrently, keep_slot: false };
         let v = plan_view(&drop(true), 160000);
         assert!(v.errors.is_empty() && v.statements.len() == 1 && !v.statements[0].transactional, "{v:?}");
         assert!(v.statements[0].sql.ends_with(" CONCURRENTLY"), "{}", v.statements[0].sql);
@@ -3318,7 +3329,7 @@ mod tests {
         assert_eq!(plan_view(&drop(true), 130000).errors[0].path, "concurrently");
         // Diğer türlerde `concurrently` alan hatasıdır.
         let o = ObjectRef { kind: ObjectKind::Schema, oid: 1 };
-        let v = plan_view(&PlanRequest::Drop { object: o, def: schema("a"), cascade: false, force: false, concurrently: true }, 160000);
+        let v = plan_view(&PlanRequest::Drop { object: o, def: schema("a"), cascade: false, force: false, concurrently: true, keep_slot: false }, 160000);
         assert_eq!(v.errors[0].path, "concurrently");
     }
 
@@ -3541,7 +3552,7 @@ mod tests {
         for def in defs {
             let object = ObjectRef { kind: def.kind(), oid: 1 };
             let alter = PlanRequest::Alter { object, old: def.clone(), new: def.clone() };
-            let drop = PlanRequest::Drop { object, def: def.clone(), cascade: true, force: false, concurrently: false };
+            let drop = PlanRequest::Drop { object, def: def.clone(), cascade: true, force: false, concurrently: false, keep_slot: false };
             for req in [&alter, &drop] {
                 let msg = read_only_refusal(req).unwrap_or_else(|| panic!("salt okunur reddedilmeli: {:?}", def.kind()));
                 assert!(msg.starts_with(READ_ONLY_PREFIX), "{msg}");
@@ -3553,7 +3564,7 @@ mod tests {
         }
         // Düzenlenebilir nesne geçer.
         let ok = ObjectDef::ForeignServer(srv_def("s"));
-        let drop = PlanRequest::Drop { object: ObjectRef { kind: ok.kind(), oid: 1 }, def: ok, cascade: false, force: false, concurrently: false };
+        let drop = PlanRequest::Drop { object: ObjectRef { kind: ok.kind(), oid: 1 }, def: ok, cascade: false, force: false, concurrently: false, keep_slot: false };
         assert_eq!(read_only_refusal(&drop), None);
     }
 
@@ -3806,7 +3817,7 @@ mod tests {
         let def = ObjectDef::ForeignDataWrapper(w);
         let reqs = [
             PlanRequest::Alter { object, old: def.clone(), new },
-            PlanRequest::Drop { object, def, cascade: true, force: false, concurrently: false },
+            PlanRequest::Drop { object, def, cascade: true, force: false, concurrently: false, keep_slot: false },
         ];
         for req in reqs {
             let o = ApplyOptions {
@@ -3897,7 +3908,7 @@ mod tests {
         let object = ObjectRef { kind: ObjectKind::Function, oid: 1 };
         let alter = PlanRequest::Alter { object, old: ObjectDef::Function(f.clone()), new: ObjectDef::Function(l.clone()) };
         assert!(HintCtx::of(&alter).leakproof);
-        let drop = PlanRequest::Drop { object, def: ObjectDef::Function(l), cascade: false, force: false, concurrently: false };
+        let drop = PlanRequest::Drop { object, def: ObjectDef::Function(l), cascade: false, force: false, concurrently: false, keep_slot: false };
         assert!(!HintCtx::of(&drop).leakproof);
     }
 
@@ -3950,7 +3961,7 @@ mod tests {
         let comment = alter(&|n| n.comment = Some("c".into()));
         let limit = alter(&|n| n.connection_limit = 5);
         let no_conn = alter(&|n| n.connection_limit = 0);
-        let drop = PlanRequest::Drop { object, def: ObjectDef::Database(d("postgres")), cascade: false, force: false, concurrently: false };
+        let drop = PlanRequest::Drop { object, def: ObjectDef::Database(d("postgres")), cascade: false, force: false, concurrently: false, keep_slot: false };
         for r in [&rename, &move_ts, &close, &no_conn, &drop] {
             assert!(touches_maintenance(r, "postgres"), "{r:?}");
             assert!(!touches_maintenance(r, "other"), "{r:?}");

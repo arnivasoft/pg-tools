@@ -107,6 +107,9 @@ export const FDW_PATHS: ReadonlySet<string> = new Set();
 export const FOREIGN_SERVER_PATHS: ReadonlySet<string> = new Set();
 export const USER_MAPPING_PATHS: ReadonlySet<string> = new Set();
 export const FOREIGN_TABLE_PATHS: ReadonlySet<string> = new Set();
+/** Publication / Subscription (Plan 39b): formlar Plan 40'ta; o zamana kadar boş küme. */
+export const PUBLICATION_PATHS: ReadonlySet<string> = new Set();
+export const SUBSCRIPTION_PATHS: ReadonlySet<string> = new Set();
 /** Tür → bilinen yollar (testte denetlenir; her `ObjectKind` için tanımlı). */
 export const FORM_PATHS: Record<ObjectKind, ReadonlySet<string>> = {
   schema: SCHEMA_PATHS, extension: EXTENSION_PATHS, sequence: SEQUENCE_PATHS, index: INDEX_PATHS, table: TABLE_PATHS,
@@ -114,7 +117,7 @@ export const FORM_PATHS: Record<ObjectKind, ReadonlySet<string>> = {
   function: ROUTINE_PATHS, procedure: ROUTINE_PATHS, trigger: TRIGGER_PATHS, type: TYPE_PATHS, domain: DOMAIN_PATHS,
   policy: POLICY_PATHS, tablespace: TABLESPACE_PATHS, partition: PARTITION_PATHS,
   foreign_data_wrapper: FDW_PATHS, foreign_server: FOREIGN_SERVER_PATHS, user_mapping: USER_MAPPING_PATHS,
-  foreign_table: FOREIGN_TABLE_PATHS,
+  foreign_table: FOREIGN_TABLE_PATHS, publication: PUBLICATION_PATHS, subscription: SUBSCRIPTION_PATHS,
 };
 
 /**

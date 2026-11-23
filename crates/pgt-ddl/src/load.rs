@@ -143,6 +143,10 @@ pub async fn server_version(mgr: &ConnectionManager, server: Uuid) -> Result<u32
 /// Sunucu kapsamlı türlerin (Database/Role/Tablespace) istemci alan yoldan yüklenmesinde döndürülen ileti.
 pub const SERVER_SCOPED_MSG: &str = "Veritabanı, rol ve tablespace bu yolla yüklenmez (bakım bağlantısı gerekir).";
 
+/// Subscription'ın istemci alan yoldan (`load_in`) yüklenmesinde döndürülen ileti (Plan 39b Karar 16): 42501 yedeği
+/// ayrı sorgu ister ve çağıranın transaction'ını bozabilir.
+pub const SUBSCRIPTION_LOAD_IN_MSG: &str = "Abonelik bu yolla yüklenmez (yetki yedeği ayrı sorgu ister).";
+
 /// İstemci alan yolun kapsam denetimi: sunucu kapsamlı türler (Database/Role/Tablespace) bakım bağlantısı ister → `Invalid`.
 pub(crate) fn in_scope(kind: ObjectKind) -> Result<()> {
     if kind.server_scoped() { Err(Error::Invalid(SERVER_SCOPED_MSG.to_string())) } else { Ok(()) }
@@ -221,13 +225,15 @@ pub async fn load(mgr: &ConnectionManager, server: Uuid, database_oid: impl Into
         ObjectKind::ForeignServer => parse_foreign_server(run_oid(mgr, server, database_oid, &FOREIGN_SERVER_SQL, obj.oid).await?),
         ObjectKind::UserMapping => parse_user_mapping(run_oid(mgr, server, database_oid, &USER_MAPPING_SQL, obj.oid).await?),
         ObjectKind::ForeignTable => load_foreign_table(mgr, server, database_oid, obj.oid).await,
+        // Geçici: yükleyiciler Task 6'da (Plan 39b).
+        ObjectKind::Publication | ObjectKind::Subscription => Err(Error::Invalid("henüz desteklenmiyor".to_string())),
     }
 }
 
 /// Şema kapsamlı türleri (Schema, Sequence, Extension, Index, Table, View, MaterializedView, Function, Procedure,
 /// Trigger, Type, Domain, Policy, Partition, ForeignDataWrapper, ForeignServer, UserMapping, ForeignTable) verilen
 /// istemcide yükler. Sorgular, sıra ve normalleştirme `load` ile aynıdır.
-/// Database/Role/Tablespace → `Error::Invalid(SERVER_SCOPED_MSG)`. Sorgu hatası `Error::from_query` ile eşlenir.
+/// Database/Role/Tablespace → `Error::Invalid(SERVER_SCOPED_MSG)`; Subscription → `Error::Invalid(SUBSCRIPTION_LOAD_IN_MSG)`. Sorgu hatası `Error::from_query` ile eşlenir.
 pub async fn load_in(client: &Client, version_num: u32, obj: ObjectRef) -> Result<ObjectDef> {
     in_scope(obj.kind)?;
     let (v, oid) = (PgVersion(version_num), obj.oid);
@@ -252,6 +258,10 @@ pub async fn load_in(client: &Client, version_num: u32, obj: ObjectRef) -> Resul
         ObjectKind::ForeignServer => parse_foreign_server(query_oid(client, v, &FOREIGN_SERVER_SQL, oid).await.map_err(q)?),
         ObjectKind::UserMapping => parse_user_mapping(query_oid(client, v, &USER_MAPPING_SQL, oid).await.map_err(q)?),
         ObjectKind::ForeignTable => parse_foreign_table(fetch_foreign_table(client, v, oid).await.map_err(q)?),
+        // Geçici: yükleyici Task 6'da (Plan 39b).
+        ObjectKind::Publication => Err(Error::Invalid("henüz desteklenmiyor".to_string())),
+        // Karar 16: kalıcı ret (havuzlu `load` yolu kullanılır).
+        ObjectKind::Subscription => Err(Error::Invalid(SUBSCRIPTION_LOAD_IN_MSG.to_string())),
     }
 }
 
@@ -2118,6 +2128,8 @@ mod tests {
             ObjectKind::ForeignServer,
             ObjectKind::UserMapping,
             ObjectKind::ForeignTable,
+            ObjectKind::Publication,
+            ObjectKind::Subscription,
         ];
         for k in scoped {
             assert!(in_scope(k).is_ok(), "{k:?}");

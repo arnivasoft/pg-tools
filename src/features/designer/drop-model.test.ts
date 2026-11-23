@@ -28,7 +28,7 @@ describe("dropRequest", () => {
     expect(dropRequest({ kind: "database", oid: 5 }, def(), false).force).toBe(false);
   });
 
-  it("dropOptionsFor: database → FORCE (CASCADE yok); role/policy/tablespace/user_mapping → hiçbiri; partition → CONCURRENTLY; diğerleri → CASCADE", () => {
+  it("dropOptionsFor: database → FORCE (CASCADE yok); role/policy/tablespace/user_mapping/publication/subscription → hiçbiri; partition → CONCURRENTLY; diğerleri → CASCADE", () => {
     const table: Record<ObjectKind, { cascade: boolean; force: boolean; concurrently?: boolean }> = {
       schema: { cascade: true, force: false }, sequence: { cascade: true, force: false }, extension: { cascade: true, force: false },
       index: { cascade: true, force: false }, table: { cascade: true, force: false }, view: { cascade: true, force: false },
@@ -41,6 +41,8 @@ describe("dropRequest", () => {
       // Plan 39a: FDW/Server/Foreign Table CASCADE ile silinir; User Mapping'de CASCADE yoktur.
       foreign_data_wrapper: { cascade: true, force: false }, foreign_server: { cascade: true, force: false },
       foreign_table: { cascade: true, force: false }, user_mapping: { cascade: false, force: false },
+      // Plan 39b: Publication/Subscription silmede CASCADE yoktur ("Slotu bırakarak sil" Plan 40'ta).
+      publication: { cascade: false, force: false }, subscription: { cascade: false, force: false },
     };
     for (const [k, v] of Object.entries(table)) expect(dropOptionsFor(k as ObjectKind)).toEqual({ concurrently: false, ...v });
   });

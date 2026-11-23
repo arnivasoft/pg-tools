@@ -138,13 +138,29 @@ fn defs() -> Vec<(ObjectKind, Value)> {
                    "options": [{"name": "table_name", "value": "t", "original": "table_name"}],
                    "comment": null, "editable": true, "unsupported": []}),
         ),
+        (
+            ObjectKind::Publication,
+            json!({"kind": "publication", "name": "p", "owner": "me", "allTables": false,
+                   "tables": [{"schema": "public", "name": "t", "columns": ["id"], "where": "(id > 0)"}], "schemas": [],
+                   "publish": {"insert": true, "update": true, "delete": true, "truncate": true}, "viaPartitionRoot": false,
+                   "publishGeneratedColumns": null, "comment": null, "editable": true, "unsupported": []}),
+        ),
+        (
+            ObjectKind::Subscription,
+            json!({"kind": "subscription", "name": "sb", "owner": "me", "connection": "keep",
+                   "connectionMasked": "host=db password=********", "passwordSet": true, "publications": ["p"],
+                   "enabled": true, "slotName": "sb", "noSlot": false, "createSlot": true, "copyData": true, "connect": true,
+                   "synchronousCommit": "off", "binary": false, "streaming": "off", "twoPhase": false, "disableOnError": false,
+                   "origin": "any", "passwordRequired": true, "runAsOwner": false, "failover": false,
+                   "comment": null, "editable": true, "unsupported": []}),
+        ),
     ]
 }
 
 #[test]
 fn every_object_kind_has_a_json_fixture() {
     let kinds: Vec<ObjectKind> = defs().into_iter().map(|(k, _)| k).collect();
-    assert_eq!(kinds.len(), 21);
+    assert_eq!(kinds.len(), 23);
     for k in [
         ObjectKind::Function,
         ObjectKind::Procedure,
@@ -158,6 +174,8 @@ fn every_object_kind_has_a_json_fixture() {
         ObjectKind::ForeignServer,
         ObjectKind::UserMapping,
         ObjectKind::ForeignTable,
+        ObjectKind::Publication,
+        ObjectKind::Subscription,
     ] {
         assert!(kinds.contains(&k), "{k:?}");
     }
@@ -221,7 +239,7 @@ fn plan_requests_parse_for_every_kind() {
         assert!(matches!(&c, PlanRequest::Create { def, concurrently: false } if def.kind() == kind));
         let a: PlanRequest = roundtrip(json!({"op": "alter", "object": {"kind": kind, "oid": 16384}, "old": def, "new": def}));
         assert!(matches!(&a, PlanRequest::Alter { new, object, .. } if new.kind() == kind && object.kind == kind));
-        let d: PlanRequest = roundtrip(json!({"op": "drop", "object": {"kind": kind, "oid": 16384}, "def": def, "cascade": true, "force": false, "concurrently": false}));
+        let d: PlanRequest = roundtrip(json!({"op": "drop", "object": {"kind": kind, "oid": 16384}, "def": def, "cascade": true, "force": false, "concurrently": false, "keepSlot": false}));
         assert!(matches!(&d, PlanRequest::Drop { def, cascade: true, .. } if def.kind() == kind));
         // `object` zorunludur: eksik olan alter/drop reddedilir.
         assert!(serde_json::from_value::<PlanRequest>(json!({"op": "drop", "def": def, "cascade": true})).is_err());
@@ -253,7 +271,7 @@ fn apply_options_parse() {
     assert!(!format!("{o:?}").contains("p@ss"));
     assert_eq!(serde_json::to_value(&o).unwrap()["password"], "********");
     // Drop isteği `force: true` taşır.
-    let d: PlanRequest = roundtrip(json!({"op": "drop", "object": {"kind": "database", "oid": 1}, "def": defs()[0].1, "cascade": false, "force": true, "concurrently": false}));
+    let d: PlanRequest = roundtrip(json!({"op": "drop", "object": {"kind": "database", "oid": 1}, "def": defs()[0].1, "cascade": false, "force": true, "concurrently": false, "keepSlot": false}));
     assert!(matches!(d, PlanRequest::Drop { force: true, .. }));
 }
 
@@ -266,8 +284,23 @@ fn drop_request_concurrently_defaults_false() {
     assert!(matches!(d, PlanRequest::Drop { concurrently: false, .. }));
     let mut with = base;
     with["concurrently"] = json!(true);
+    with["keepSlot"] = json!(false);
     let d: PlanRequest = roundtrip(with);
     assert!(matches!(d, PlanRequest::Drop { concurrently: true, .. }));
+}
+
+#[test]
+fn drop_request_keep_slot_defaults_false() {
+    let sub = defs().into_iter().find(|(k, _)| *k == ObjectKind::Subscription).unwrap().1;
+    let base = json!({"op": "drop", "object": {"kind": "subscription", "oid": 1}, "def": sub, "cascade": false, "force": false});
+    // Alan yokken `false` (mevcut ön yüz çağrıları değişmez; Plan 39b).
+    let d: PlanRequest = serde_json::from_value(base.clone()).unwrap();
+    assert!(matches!(d, PlanRequest::Drop { keep_slot: false, .. }));
+    let mut with = base;
+    with["concurrently"] = json!(false);
+    with["keepSlot"] = json!(true);
+    let d: PlanRequest = roundtrip(with);
+    assert!(matches!(d, PlanRequest::Drop { keep_slot: true, .. }));
 }
 
 #[test]
