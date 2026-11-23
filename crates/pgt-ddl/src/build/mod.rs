@@ -30,6 +30,7 @@ pub mod schema;
 pub mod sequence;
 pub mod settings;
 mod sqlscan;
+pub mod subscription;
 pub mod table;
 pub mod table_alter;
 pub mod table_constraint;
@@ -61,13 +62,15 @@ pub(crate) const SECRET_PLAINTEXT_WARNING: &str =
 /// aynı sırada olmalıdır. Rol bu yolu kullanmaz (SCRAM yolu; `manager::materialize_for`).
 ///
 /// Server ve User Mapping: `[ADD, SET]` biçimleri (`foreign_server::password_forms`, `user_mapping::password_forms`;
-/// mapping kimliği server + rol); bu kollar `ctx`'i yok sayar. Subscription (Plan 39b Karar 3) create metni sürüme
-/// bağlıdır (`WITH` listesi), bu yüzden `ctx` alır; kolu Task 5'te bağlanır (o zamana dek boş liste). Diğer türlerde
-/// boş liste = bu türde gizli ifade somutlaşamaz (`INVALID_DEF`).
-pub(crate) fn secret_forms(def: &ObjectDef, _ctx: &BuildCtx, v: SecretSql<'_>) -> Vec<String> {
+/// mapping kimliği server + rol); bu kollar `ctx`'i yok sayar. Subscription (Plan 39b Karar 3): `[CREATE, CONNECTION]`
+/// (`subscription::create_sql`, `subscription::connection_sql`); create metni sürüme bağlıdır (`WITH` listesi), bu
+/// yüzden `ctx` planı üreten bağlamla aynı olmalıdır. Diğer türlerde boş liste = bu türde gizli ifade somutlaşamaz
+/// (`INVALID_DEF`).
+pub(crate) fn secret_forms(def: &ObjectDef, ctx: &BuildCtx, v: SecretSql<'_>) -> Vec<String> {
     match def {
         ObjectDef::ForeignServer(d) => foreign_server::password_forms(&d.name, v).into(),
         ObjectDef::UserMapping(d) => user_mapping::password_forms(&d.server, d.role.as_deref(), v).into(),
+        ObjectDef::Subscription(d) => vec![subscription::create_sql(d, ctx, v), subscription::connection_sql(&d.name, v)],
         _ => Vec::new(),
     }
 }
@@ -264,8 +267,7 @@ pub fn validate(def: &ObjectDef, ctx: &BuildCtx) -> Vec<FieldError> {
         ObjectDef::UserMapping(d) => user_mapping::validate(ctx, d),
         ObjectDef::ForeignTable(d) => foreign_table::validate(ctx, d),
         ObjectDef::Publication(d) => publication::validate(ctx, d),
-        // Geçici: doğrulayıcı sonraki görevde (Plan 39b Task 5).
-        ObjectDef::Subscription(_) => vec![err("object", "henüz desteklenmiyor")],
+        ObjectDef::Subscription(d) => subscription::validate(ctx, d),
     }
 }
 
@@ -491,8 +493,7 @@ pub fn create(def: &ObjectDef, ctx: &BuildCtx) -> Result<Plan, Vec<FieldError>> 
         ObjectDef::UserMapping(d) => user_mapping::create(ctx, d),
         ObjectDef::ForeignTable(d) => foreign_table::create(ctx, d),
         ObjectDef::Publication(d) => publication::create(ctx, d),
-        // Geçici: üretici sonraki görevde (Plan 39b Task 5); `validate` zaten reddeder.
-        ObjectDef::Subscription(_) => Err(vec![err("object", "henüz desteklenmiyor")]),
+        ObjectDef::Subscription(d) => subscription::create(ctx, d),
     }
 }
 
@@ -562,10 +563,9 @@ pub fn alter(old: &ObjectDef, new: &ObjectDef, ctx: &BuildCtx) -> Result<Plan, V
         // Publication kendi doğrulamasını yapar: tablo/şema küme farkı, yalnızca yazılan öğeler, `allTables`
         // değiştirilemez, salt okunur kapısı (Plan 39b Karar 6, 8).
         (ObjectDef::Publication(o), ObjectDef::Publication(n)) => return publication::alter(ctx, o, n),
-        // Geçici: üretici sonraki görevde (Plan 39b Task 5).
-        (ObjectDef::Subscription(_), ObjectDef::Subscription(_)) => {
-            return Err(vec![err("object", "henüz desteklenmiyor")]);
-        }
+        // Subscription kendi doğrulamasını yapar: yalnızca yazılan alanlar, slot/failover durum kuralları, `two_phase`
+        // create-only, salt okunur kapısı (Plan 39b Karar 11, 13).
+        (ObjectDef::Subscription(o), ObjectDef::Subscription(n)) => return subscription::alter(ctx, o, n),
         _ => {}
     }
     checked(new, ctx)?;
@@ -660,8 +660,8 @@ pub fn drop_with(def: &ObjectDef, o: DropOptions, ctx: &BuildCtx) -> Result<Plan
         ObjectDef::ForeignTable(d) => foreign_table::drop(d, cascade),
         // Publication CASCADE bilmez (yukarıda alan hatası).
         ObjectDef::Publication(d) => publication::drop(d),
-        // Geçici: üretici sonraki görevde (Plan 39b Task 5); `cascade`/`keepSlot` kuralları yukarıda.
-        ObjectDef::Subscription(_) => Err(vec![err("object", "henüz desteklenmiyor")]),
+        // Subscription CASCADE bilmez (yukarıda alan hatası); "Slotu bırakarak sil" üç ifadelik akış.
+        ObjectDef::Subscription(d) => subscription::drop(d, o.keep_slot),
     }
 }
 
@@ -1104,10 +1104,9 @@ mod tests {
         })
     }
 
-    /// Plan 39b Task 3: tür başına gizli değer kuralı; Subscription biçim listesi Task 5'e dek boş (materializer
-    /// `INVALID_DEF` verir).
+    /// Plan 39b Task 3/5: tür başına gizli değer kuralı; Subscription biçimleri `[CREATE, CONNECTION]` (sürüme bağlı).
     #[test]
-    fn secret_rule_per_kind_and_subscription_forms_pending() {
+    fn secret_rule_per_kind_and_subscription_forms() {
         use crate::secret::{CONNINFO_RULE, PASSWORD_RULE};
         let server = ObjectDef::ForeignServer(ForeignServerDef {
             name: "s".into(),
@@ -1142,7 +1141,10 @@ mod tests {
         let sub = subscription();
         assert_eq!(secret_rule(&sub), &CONNINFO_RULE);
         assert_eq!(secret_rule(&sub).max_bytes, 8192);
-        assert!(secret_forms(&sub, &ctx(), SecretSql::Redacted).is_empty());
+        let forms = secret_forms(&sub, &ctx(), SecretSql::Redacted);
+        assert_eq!(forms.len(), 2);
+        assert!(forms[0].starts_with("CREATE SUBSCRIPTION sb CONNECTION '********' PUBLICATION p"), "{forms:?}");
+        assert_eq!(forms[1], "ALTER SUBSCRIPTION sb CONNECTION '********'");
         assert_eq!(secret_rule(&ObjectDef::Schema(SchemaDef { name: "a".into(), owner: None, comment: None })), &PASSWORD_RULE);
     }
 
@@ -1156,9 +1158,9 @@ mod tests {
             assert_eq!(paths, ["keepSlot"], "{d:?}");
             assert_eq!(e[0].message, KEEP_SLOT_KIND_MSG);
         }
-        // Subscription'da `keepSlot` dağıtıcı kuralına takılmaz (üretici kolu Task 5'e dek geçici).
-        let e = drop_with(&subscription(), keep, &ctx()).unwrap_err();
-        assert!(e.iter().all(|e| e.path != "keepSlot"), "{e:?}");
+        // Subscription'da `keepSlot` dağıtıcı kuralına takılmaz: etkin, slotlu abonelikte üç ifade.
+        let p = drop_with(&subscription(), keep, &ctx()).unwrap();
+        assert_eq!(p.statements.len(), 3);
         assert!(!DropOptions::default().keep_slot);
     }
 

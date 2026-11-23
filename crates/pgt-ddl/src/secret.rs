@@ -86,7 +86,8 @@ impl Drop for Secret {
 
 /// Gizli değerin ifadedeki yeri: önizleme için tırnaksız `********` (kopyalanıp çalıştırılırsa sözdizimi hatası verir),
 /// çalıştırma için `quote_literal(değer)`. Aynı biçim işlevi iki hâlde de çağrılır; materializer önce `Redacted`
-/// metnini plandakiyle birebir karşılaştırır.
+/// metnini plandakiyle birebir karşılaştırır. `Copy`: tek biçim listesinde birden çok biçim aynı değerle kurulur.
+#[derive(Clone, Copy)]
 pub(crate) enum SecretSql<'a> {
     Redacted,
     Value(&'a Secret),
@@ -116,7 +117,6 @@ impl SecretSql<'_> {
     /// Tırnaklı yer tutuculu biçim (Plan 39b Karar 3; Subscription `CONNECTION`): `Redacted` → `head + '********' +
     /// tail`, `Value` → `head + quote_literal(değer) + tail` (`\` varsa `E'…'`). Ara kopya sıfırlanır. NUL değer
     /// buraya ulaşmaz: materializer kabul kuralını (`check_secret_value_with`) biçimlerden önce uygular.
-    #[cfg_attr(not(test), expect(dead_code, reason = "Subscription biçimleri Plan 39b Task 5'te bağlanır"))]
     pub(crate) fn embed_literal(&self, head: &str, tail: &str) -> String {
         match self {
             SecretSql::Redacted => format!("{head}'{REDACTED}'{tail}"),

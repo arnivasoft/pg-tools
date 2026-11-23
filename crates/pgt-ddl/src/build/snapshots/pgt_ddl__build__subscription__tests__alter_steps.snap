@@ -1,0 +1,59 @@
+---
+source: crates/pgt-ddl/src/build/subscription.rs
+expression: out
+---
+# yalnız ad (PG 170000)
+[Safe] ALTER SUBSCRIPTION s RENAME TO s2
+
+# ad + bağlantı (PG 170000)
+[Safe] ALTER SUBSCRIPTION s RENAME TO "Yeni Ad"
+[Safe] ALTER SUBSCRIPTION "Yeni Ad" CONNECTION '********'  -- Gizli değer; uygulamada girilen değer kullanılır.
+WARN: Değer sunucuya düz metin olarak gider; sunucu günlüğüne (log_statement) ve pg_stat_statements'a düşebilir.
+
+# devre dışı bırak (PG 170000)
+[Destructive] ALTER SUBSCRIPTION s DISABLE  -- Çoğaltma durur.
+
+# yayın kümesi, SKIP REFRESH (PG 100000)
+[Destructive] ALTER SUBSCRIPTION s SET PUBLICATION p1, p3 SKIP REFRESH  -- Yayın listesi değişir; çıkarılan yayınların tabloları artık çoğaltılmaz.
+WARN: Yeni yayınların tabloları REFRESH PUBLICATION ile eşitlenene dek çoğaltılmaz.
+
+# yayın kümesi, refresh = false (PG 110000)
+[Destructive] ALTER SUBSCRIPTION s SET PUBLICATION p1, p3 WITH (refresh = false)  -- Yayın listesi değişir; çıkarılan yayınların tabloları artık çoğaltılmaz.
+WARN: Yeni yayınların tabloları REFRESH PUBLICATION ile eşitlenene dek çoğaltılmaz.
+
+# SET seçenekleri (PG 170000)
+[Safe] ALTER SUBSCRIPTION s SET (synchronous_commit = 'remote_apply', binary = true, streaming = parallel, disable_on_error = true, origin = 'none', password_required = false, run_as_owner = true)
+
+# devre dışı bırak + slot değişimi (PG 170000)
+[Destructive] ALTER SUBSCRIPTION s DISABLE  -- Çoğaltma durur.
+[Destructive] ALTER SUBSCRIPTION s SET (slot_name = 'yeni_slot')  -- Eski replikasyon slotu yayıncıda kalır ve WAL biriktirir; gerekmiyorsa pg_drop_replication_slot ile elle silin.
+
+# devre dışı abonelikte slotu kaldır (PG 170000)
+[Destructive] ALTER SUBSCRIPTION s SET (slot_name = NONE)  -- Eski replikasyon slotu yayıncıda kalır ve WAL biriktirir; gerekmiyorsa pg_drop_replication_slot ile elle silin.
+
+# slotsuzdan slota (PG 170000)
+[Safe] ALTER SUBSCRIPTION s SET (slot_name = 'x')
+
+# failover (devre dışı) (PG 170000)
+[Safe] ALTER SUBSCRIPTION s SET (failover = true)
+
+# etkinleştir (PG 170000)
+[Safe] ALTER SUBSCRIPTION s ENABLE
+
+# REFRESH (PG 170000)
+[Destructive non-tx] ALTER SUBSCRIPTION s REFRESH PUBLICATION  -- Yeni tablolar eşitlenir (copy_data açıksa veri kopyalanır); yayından çıkan tabloların çoğaltması durur.
+
+# tam sıra (PG 170000)
+[Safe] ALTER SUBSCRIPTION s RENAME TO s2
+[Safe] ALTER SUBSCRIPTION s2 CONNECTION '********'  -- Gizli değer; uygulamada girilen değer kullanılır.
+[Destructive] ALTER SUBSCRIPTION s2 SET PUBLICATION p3 WITH (refresh = false)  -- Yayın listesi değişir; çıkarılan yayınların tabloları artık çoğaltılmaz.
+[Safe] ALTER SUBSCRIPTION s2 SET (synchronous_commit = 'local')
+[Destructive non-tx] ALTER SUBSCRIPTION s2 REFRESH PUBLICATION WITH (copy_data = false)  -- Yeni tablolar eşitlenir (copy_data açıksa veri kopyalanır); yayından çıkan tabloların çoğaltması durur.
+[Safe] COMMENT ON SUBSCRIPTION s2 IS NULL
+[Safe] ALTER SUBSCRIPTION s2 OWNER TO "Yeni Sahip"
+WARN: Değer sunucuya düz metin olarak gider; sunucu günlüğüne (log_statement) ve pg_stat_statements'a düşebilir.
+
+# devre dışı: slot + etkinleştir + REFRESH (PG 170000)
+[Destructive] ALTER SUBSCRIPTION s SET (slot_name = 'yeni', failover = true)  -- Eski replikasyon slotu yayıncıda kalır ve WAL biriktirir; gerekmiyorsa pg_drop_replication_slot ile elle silin.
+[Safe] ALTER SUBSCRIPTION s ENABLE
+[Destructive non-tx] ALTER SUBSCRIPTION s REFRESH PUBLICATION  -- Yeni tablolar eşitlenir (copy_data açıksa veri kopyalanır); yayından çıkan tabloların çoğaltması durur.

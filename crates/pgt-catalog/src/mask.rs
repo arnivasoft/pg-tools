@@ -32,8 +32,10 @@ pub fn mask_conninfo(conninfo: &str) -> String {
 
 /// `mask_conninfo` çıktısı ve dizgede parola olup olmadığı (Plan 39b Karar 2): ayrıştırma başarılıysa
 /// `Some(<anahtarı birebir 'password' (büyük/küçük harf duyarsız) olan bir öğe ya da URI kullanıcı-parolası var mı>)`;
-/// `sslpassword` vb. sayılmaz (yalnız maskelenir). Belirsiz dizge (maske tümüyle `MASK`) → `None`. Her girdide
-/// `.0 == mask_conninfo(girdi)`.
+/// `sslpassword` vb. sayılmaz (yalnız maskelenir). **Boş parola sayılmaz** (`password=`, `password=''`,
+/// `postgresql://u:@h`): libpq boş parolayı saklamaz, sunucunun `password_required` denetimi de yalnız boş olmayan
+/// parolayı sayar. Yinelenen anahtarda libpq gibi son değer geçerlidir (URI'de sorgu parametresi kullanıcı-parolasından
+/// sonra işlenir). Belirsiz dizge (maske tümüyle `MASK`) → `None`. Her girdide `.0 == mask_conninfo(girdi)`.
 pub fn conninfo_mask_state(conninfo: &str) -> (String, Option<bool>) {
     let rest = conninfo.trim_start();
     let lower = rest.get(..13).unwrap_or(rest).to_ascii_lowercase();
@@ -80,7 +82,7 @@ fn suspicious_value(value: &str) -> bool {
 }
 
 /// `anahtar = değer` biçimi (libpq `conninfo_parse` kuralları: tırnaklı değerde `\'`/`\\` kaçışları). İkinci
-/// değer: birebir `password` anahtarı görüldü mü.
+/// değer: birebir `password` anahtarının (son) değeri boş değil mi.
 fn mask_keyword_value(s: &str) -> Option<(String, bool)> {
     let b = s.as_bytes();
     let mut out = String::with_capacity(s.len());
@@ -146,7 +148,10 @@ fn mask_keyword_value(s: &str) -> Option<(String, bool)> {
             }
         }
         if is_secret_key(key) {
-            password |= is_password_key(key);
+            if is_password_key(key) {
+                // Son değer geçerli (libpq); boş parola saklanmaz.
+                password = !value.0.is_empty();
+            }
             out.push_str(&s[copied..key_start]);
             out.push_str(key);
             out.push('=');
@@ -179,7 +184,8 @@ fn percent_decode(s: &str) -> Option<String> {
 }
 
 /// URI biçimi: `postgres(ql)://[kullanıcı[:parola]@][konak][/vt][?anahtar=değer&…]`. `start` önekin başladığı bayt.
-/// İkinci değer: kullanıcı-parolası (`kullanıcı:…@`, boş parola dahil) ya da birebir `password` sorgu anahtarı var mı.
+/// İkinci değer: boş olmayan kullanıcı-parolası (`kullanıcı:…@`) ya da birebir `password` sorgu anahtarının (son)
+/// değeri boş değil mi (boş parola libpq'da saklanmaz; maske yine yazılır).
 fn mask_uri(s: &str, start: usize) -> Option<(String, bool)> {
     let after = start + s[start..].find("://")? + 3;
     // libpq kullanıcı bilgisini ilk `/`'ye kadar arar; birden çok `@` ya da `/`'den sonra `@` belirsizdir.
@@ -196,7 +202,7 @@ fn mask_uri(s: &str, start: usize) -> Option<(String, bool)> {
             let userinfo = &s[after..at];
             match userinfo.find(':') {
                 Some(colon) => {
-                    password = true;
+                    password = colon + 1 < userinfo.len();
                     out.push_str(&s[..after + colon + 1]);
                     out.push_str(MASK);
                     out.push('@');
@@ -227,7 +233,9 @@ fn mask_uri(s: &str, start: usize) -> Option<(String, bool)> {
                 return None;
             }
             if is_secret_key(&decoded_key) {
-                password |= is_password_key(&decoded_key);
+                if is_password_key(&decoded_key) {
+                    password = !value.is_empty();
+                }
                 return Some(format!("{key}={MASK}"));
             }
             if suspicious_value(&percent_decode(value)?) {
@@ -325,6 +333,18 @@ mod tests {
             ("postgresql://h/db?sslpassword=SECRET", "postgresql://h/db?sslpassword=********", Some(false)),
             ("postgresql://h/db", "postgresql://h/db", Some(false)),
             ("postgresql://u@h/db", "postgresql://u@h/db", Some(false)),
+            // Boş parola sayılmaz (libpq saklamaz); maske yine yazılır.
+            ("host=h password=", "host=h password=********", Some(false)),
+            ("host=h password='' user=u", "host=h password=******** user=u", Some(false)),
+            ("host=h password = ''", "host=h password=********", Some(false)),
+            ("postgresql://u:@h", "postgresql://u:********@h", Some(false)),
+            ("postgresql://u:@h/db?password=", "postgresql://u:********@h/db?password=********", Some(false)),
+            ("postgresql://h/db?password=", "postgresql://h/db?password=********", Some(false)),
+            // Yinelenen anahtar: son değer geçerli (libpq).
+            ("password=SECRET host=h password=''", "password=******** host=h password=********", Some(false)),
+            ("password='' password=SECRET", "password=******** password=********", Some(true)),
+            ("postgresql://u:SECRET@h/db?password=", "postgresql://u:********@h/db?password=********", Some(false)),
+            ("postgresql://u:@h/db?password=SECRET", "postgresql://u:********@h/db?password=********", Some(true)),
             ("password='SECRET host=h", MASK, None),
             ("host=h SECRET", MASK, None),
             ("postgres://u:SE@CRET@h/db", MASK, None),

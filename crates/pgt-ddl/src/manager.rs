@@ -2889,7 +2889,7 @@ mod tests {
         assert!(password_gate(&add, Some(&ok), Some(&def)).is_ok());
     }
 
-    /// Plan 39b Task 3: biçim listesi henüz boş Subscription tanımı (Task 5 bağlar).
+    /// Plan 39b: Subscription tanımı (PG 17 ve altı varsayılanları; `streaming = Off`).
     fn subscription_def() -> ObjectDef {
         ObjectDef::Subscription(SubscriptionDef {
             name: "sb".into(),
@@ -2956,15 +2956,37 @@ mod tests {
         assert!(matches!(password_gate(&[], Some(&ok), Some(&sub)), Err(Error::Invalid(m)) if m == PASSWORD_NOT_USED));
     }
 
+    /// Plan 39b Task 5: create planının gizli ifadesi yalnız planı üreten sürüm bağlamıyla somutlaşır (PG 17 ↔ PG 18
+    /// `streaming = Off` farklı create metni verir → yanlış sürümle kurulan biçim eşleşmez, `INVALID_DEF`).
     #[test]
-    fn materialize_for_subscription_uses_conninfo_rule_and_pending_forms() {
+    fn materialize_for_subscription_uses_conninfo_rule_and_version_bound_forms() {
         let sub = subscription_def();
         let ctx = BuildCtx { version_num: 180000, concurrently: false };
-        let red = [secret_stmt("CREATE SUBSCRIPTION sb CONNECTION '********' PUBLICATION p")];
-        // Biçim listesi bu görevde boş: hiçbir gizli metin somutlaşmaz.
-        assert!(build::secret_forms(&sub, &ctx, SecretSql::Redacted).is_empty());
+        let v17 = BuildCtx { version_num: 170000, concurrently: false };
         let ok = Secret::new(&format!("host=h password={MARKER}"));
-        let e = materialize_for(&red, Some(&sub), None, Some(&ok), &ctx).unwrap_err();
+        let plan17 = build::create(&sub, &v17).unwrap();
+        let plan18 = build::create(&sub, &ctx).unwrap();
+        assert_eq!(plan17.statements[0].sql, "CREATE SUBSCRIPTION sb CONNECTION '********' PUBLICATION p");
+        assert_eq!(plan18.statements[0].sql, "CREATE SUBSCRIPTION sb CONNECTION '********' PUBLICATION p WITH (streaming = false)");
+        for (plan, right, wrong) in [(&plan17, &v17, &ctx), (&plan18, &ctx, &v17)] {
+            let exec = materialize_for(&plan.statements, Some(&sub), None, Some(&ok), right).unwrap();
+            match &exec[0].sql {
+                ExecSql::Secret(p) => {
+                    assert_eq!(p.sql(), plan.statements[0].sql.replace("'********'", &format!("'host=h password={MARKER}'")));
+                }
+                _ => panic!("gizli ifade somutlaşmadı"),
+            }
+            assert!(!exec[0].transactional, "connect && create_slot → transaction dışı");
+            assert!(!format!("{exec:?}").contains(MARKER));
+            let e = materialize_for(&plan.statements, Some(&sub), None, Some(&ok), wrong).unwrap_err();
+            assert!(matches!(&e, Error::Invalid(m) if m == INVALID_DEF), "{e:?}");
+        }
+        // Alter CONNECTION ifadesi 1. biçimle eşleşir (sürümden bağımsız).
+        let red = [secret_stmt("ALTER SUBSCRIPTION sb CONNECTION '********'")];
+        assert!(materialize_for(&red, Some(&sub), None, Some(&ok), &v17).is_ok());
+        // Biçimlerde olmayan gizli metin somutlaşmaz.
+        let forged = [secret_stmt("CREATE SUBSCRIPTION sb CONNECTION '********' PUBLICATION x")];
+        let e = materialize_for(&forged, Some(&sub), None, Some(&ok), &ctx).unwrap_err();
         assert!(matches!(&e, Error::Invalid(m) if m == INVALID_DEF));
         let e = materialize_for(&red, Some(&sub), None, None, &ctx).unwrap_err();
         assert!(matches!(&e, Error::Invalid(m) if m == SECRET_CONNECTION_MISSING));

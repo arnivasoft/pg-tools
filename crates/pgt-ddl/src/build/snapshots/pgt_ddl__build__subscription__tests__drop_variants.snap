@@ -1,0 +1,29 @@
+---
+source: crates/pgt-ddl/src/build/subscription.rs
+expression: out
+---
+# slotlu
+[Destructive non-tx] DROP SUBSCRIPTION s  -- Yayıncıdaki replikasyon slotu da silinir; yayıncıya bağlanılamazsa silme başarısız olur.
+
+# slotsuz
+[Destructive] DROP SUBSCRIPTION s  -- Abonelik silinir; slot yoktur.
+
+# keepSlot + etkin
+[Destructive] ALTER SUBSCRIPTION s DISABLE  -- Çoğaltma durur.
+[Safe] ALTER SUBSCRIPTION s SET (slot_name = NONE)
+[Destructive] DROP SUBSCRIPTION s  -- Uzak slot silinmez; yayıncıda pg_drop_replication_slot ile elle silin.
+WARN: Uzak slot silinmez; yayıncıda pg_drop_replication_slot ile elle silin.
+
+# keepSlot + devre dışı
+[Safe] ALTER SUBSCRIPTION s SET (slot_name = NONE)
+[Destructive] DROP SUBSCRIPTION s  -- Uzak slot silinmez; yayıncıda pg_drop_replication_slot ile elle silin.
+WARN: Uzak slot silinmez; yayıncıda pg_drop_replication_slot ile elle silin.
+
+# keepSlot + slotsuz
+[Destructive] DROP SUBSCRIPTION s  -- Abonelik silinir; slot yoktur.
+
+# hostile ad
+[Destructive] ALTER SUBSCRIPTION "s""; DROP DATABASE x; --" DISABLE  -- Çoğaltma durur.
+[Safe] ALTER SUBSCRIPTION "s""; DROP DATABASE x; --" SET (slot_name = NONE)
+[Destructive] DROP SUBSCRIPTION "s""; DROP DATABASE x; --"  -- Uzak slot silinmez; yayıncıda pg_drop_replication_slot ile elle silin.
+WARN: Uzak slot silinmez; yayıncıda pg_drop_replication_slot ile elle silin.
