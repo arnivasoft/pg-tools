@@ -9,8 +9,10 @@
 //! - **Karşılaştırma:** tablolar `(schema, name)` anahtarlı küme, kolonlar küme, süzgeç metin eşitliği, şemalar küme;
 //!   PG ≥ 18'de `publish_generated_columns = None` ≡ `Some(Excluded)`. `alter(x, x)` boş plandır.
 //! - **Alter sırası:** RENAME → çıkarılan tabloların DROP'u (Destructive) → kolon listesi/süzgeci değişen tabloların
-//!   DROP'u (Safe + not) → eklenen ve yeniden eklenen tabloların ADD'i → şema DROP (Destructive) → şema ADD → tek
+//!   DROP'u (Safe + not) → şema DROP (Destructive) → eklenen ve yeniden eklenen tabloların ADD'i → şema ADD → tek
 //!   `SET (…)` (yalnız değişen parametreler; bir işlem kapanıyorsa Destructive) → COMMENT → OWNER TO (en sonda).
+//!   Karar 8'den sapma: şema DROP'u tablo ADD'inden önce gelir; aksi hâlde şema yayından çıkarılırken eklenen kolon
+//!   listeli tablo, şema henüz yayındayken PG 15–18 tarafından reddedilir.
 //! - **Serbest SQL:** yalnız süzgeç (`tables[i].where`) → `check_free_sql` + `wrap`; nihai ifade `composed_is_clean`.
 //!   Alter yalnız yazılan tabloları doğrular: yüklü süzgeç (ör. düz `\`) dokunulmadıkça engel olmaz.
 //! - **Salt okunur** (`editable = false`): değişiklikli alter ve drop `object` hatası.
@@ -39,7 +41,8 @@ pub const DUPLICATE_TABLE_MSG: &str = "Tablo listede yineleniyor.";
 pub const EMPTY_COLUMNS_MSG: &str = "Kolon listesi boş olamaz; tüm kolonlar için listeyi kaldırın.";
 pub const DUPLICATE_COLUMN_MSG: &str = "Kolon listede yineleniyor.";
 pub const DUPLICATE_SCHEMA_MSG: &str = "Şema listede yineleniyor.";
-pub const SCHEMA_COLUMNS_MSG: &str = "TABLES IN SCHEMA içeren yayında kolon listesi kullanılamaz.";
+pub const SCHEMA_COLUMNS_MSG: &str =
+    "TABLES IN SCHEMA içeren yayında kolon listesi kullanılamaz; kolon listesini ya da şemaları kaldırın.";
 const COMPOSED_BROKEN: &str = "Süzgeç, yerleştirildiği ifadeyi bozuyor";
 
 const PG11: u32 = 110000;
@@ -305,19 +308,6 @@ pub fn alter(ctx: &BuildCtx, old: &PublicationDef, new: &PublicationDef) -> Resu
         old.schemas.iter().enumerate().filter(|(_, s)| !new.schemas.contains(s)).collect();
     let added_schemas: Vec<usize> = (0..new.schemas.len()).filter(|&k| !old.schemas.contains(&new.schemas[k])).collect();
 
-    let mut e = vec![];
-    check_old_ident("old.name", &old.name, &mut e);
-    for (i, t) in &removed {
-        check_old_schema_ident(&format!("old.tables[{i}].schema"), &t.schema, &mut e);
-        check_old_ident(&format!("old.tables[{i}].name"), &t.name, &mut e);
-    }
-    for (k, s) in &removed_schemas {
-        check_old_schema_ident(&format!("old.schemas[{k}]"), s, &mut e);
-    }
-    if !e.is_empty() {
-        return Err(e);
-    }
-
     let name_changed = old.name != new.name;
     let tables_changed = !removed.is_empty() || !added.is_empty() || !rebuilt.is_empty();
     let schemas_changed = !removed_schemas.is_empty() || !added_schemas.is_empty();
@@ -339,8 +329,21 @@ pub fn alter(ctx: &BuildCtx, old: &PublicationDef, new: &PublicationDef) -> Resu
         || owner_changed
         || all_tables_changed
         || lists_differ;
+    // Salt okunur kapısı eski taraf denetiminden önce: salt okunur nesne `old.*` değil `object` hatası alır.
     if !old.editable && changed {
         return Err(vec![err("object", READ_ONLY_MSG)]);
+    }
+    let mut e = vec![];
+    check_old_ident("old.name", &old.name, &mut e);
+    for (i, t) in &removed {
+        check_old_schema_ident(&format!("old.tables[{i}].schema"), &t.schema, &mut e);
+        check_old_ident(&format!("old.tables[{i}].name"), &t.name, &mut e);
+    }
+    for (k, s) in &removed_schemas {
+        check_old_schema_ident(&format!("old.schemas[{k}]"), s, &mut e);
+    }
+    if !e.is_empty() {
+        return Err(e);
     }
     if all_tables_changed {
         return Err(vec![err("allTables", ALL_TABLES_CHANGE_MSG)]);
@@ -380,6 +383,12 @@ pub fn alter(ctx: &BuildCtx, old: &PublicationDef, new: &PublicationDef) -> Resu
         let sql = format!("ALTER PUBLICATION {q} DROP TABLE ONLY {}", qualified(&t.schema, &t.name));
         statements.push(stmt(sql, Risk::Safe, Some(PUB_TABLE_REBUILD_NOTE)));
     }
+    // Karar 8'den sapma: şema DROP'u tablo ADD'lerinden önce. Şema yayından çıkarılırken kolon listeli tablo
+    // ekleniyorsa, şema hâlâ yayındayken ADD PG 15–18'de reddedilir ("Column lists cannot be specified …").
+    for (_, s) in &removed_schemas {
+        let sql = format!("ALTER PUBLICATION {q} DROP TABLES IN SCHEMA {}", quote_ident(s));
+        statements.push(stmt(sql, Risk::Destructive, Some(SCHEMA_DROP_NOTE)));
+    }
     for (i, t) in new.tables.iter().enumerate() {
         if !added.contains(&i) && !rebuilt.contains(&i) {
             continue;
@@ -393,10 +402,6 @@ pub fn alter(ctx: &BuildCtx, old: &PublicationDef, new: &PublicationDef) -> Resu
     }
     if !e.is_empty() {
         return Err(e);
-    }
-    for (_, s) in &removed_schemas {
-        let sql = format!("ALTER PUBLICATION {q} DROP TABLES IN SCHEMA {}", quote_ident(s));
-        statements.push(stmt(sql, Risk::Destructive, Some(SCHEMA_DROP_NOTE)));
     }
     for &k in &added_schemas {
         let sql = format!("ALTER PUBLICATION {q} ADD TABLES IN SCHEMA {}", quote_ident(&new.schemas[k]));
@@ -921,6 +926,86 @@ mod tests {
         assert!(alter_ok(v, &old, &reorder).statements.is_empty());
         let rewrite = PublicationDef { tables: vec![tc("public", "t", &["a"], Some(r"(x = 'a\b'::text)")), t("public", "u")], ..b() };
         assert_eq!(alter_paths(v, &old, &rewrite), ["tables[0].where"]);
+    }
+
+    /// Fix 1: şema DROP'u tablo ADD'inden önce (kolon listeli tablo, şema yayındayken eklenemez); ters yönde kolon
+    /// listesi kaldırılıp şema eklenir (tablo DROP/ADD şema ADD'inden önce).
+    #[test]
+    fn alter_schema_drop_before_table_add() {
+        let v = 150000;
+        let with_schema = PublicationDef { tables: vec![t("public", "u")], schemas: vec!["s".into()], ..b() };
+        let cols = PublicationDef { tables: vec![t("public", "u"), tc("public", "t", &["a"], None)], schemas: vec![], ..b() };
+        let to_cols = alter_ok(v, &with_schema, &cols);
+        assert_eq!(
+            sqls(&to_cols),
+            ["ALTER PUBLICATION p DROP TABLES IN SCHEMA s", "ALTER PUBLICATION p ADD TABLE ONLY public.t (a)"]
+        );
+        let old_cols = PublicationDef { tables: vec![tc("public", "t", &["a"], None)], ..b() };
+        let new_schema = PublicationDef { tables: vec![t("public", "t")], schemas: vec!["s".into()], ..b() };
+        let to_schema = alter_ok(v, &old_cols, &new_schema);
+        assert_eq!(
+            sqls(&to_schema),
+            [
+                "ALTER PUBLICATION p DROP TABLE ONLY public.t",
+                "ALTER PUBLICATION p ADD TABLE ONLY public.t",
+                "ALTER PUBLICATION p ADD TABLES IN SCHEMA s",
+            ]
+        );
+        // Tam sıra: tablo DROP'ları, şema DROP'ları, tablo ADD'leri, şema ADD'leri.
+        let old_all = PublicationDef {
+            tables: vec![t("public", "x"), tc("public", "r", &[], Some("a > 1"))],
+            schemas: vec!["s".into()],
+            ..b()
+        };
+        let new_all = PublicationDef {
+            tables: vec![tc("public", "r", &[], Some("a > 2")), t("public", "w")],
+            schemas: vec!["s2".into()],
+            ..b()
+        };
+        let all = alter_ok(v, &old_all, &new_all);
+        let mut out = String::new();
+        let cases = [
+            ("şema çıkar + kolon listeli tablo ekle", &to_cols),
+            ("kolon listesi kaldır + şema ekle", &to_schema),
+            ("tam sıra", &all),
+        ];
+        for (label, p) in cases {
+            out.push_str(&format!("# {label}\n"));
+            out.push_str(&render(p));
+            out.push('\n');
+        }
+        insta::assert_snapshot!(out);
+        assert_eq!(
+            sqls(&all),
+            [
+                "ALTER PUBLICATION p DROP TABLE ONLY public.x",
+                "ALTER PUBLICATION p DROP TABLE ONLY public.r",
+                "ALTER PUBLICATION p DROP TABLES IN SCHEMA s",
+                "ALTER PUBLICATION p ADD TABLE ONLY public.r WHERE (a > 2\n)",
+                "ALTER PUBLICATION p ADD TABLE ONLY public.w",
+                "ALTER PUBLICATION p ADD TABLES IN SCHEMA s2",
+            ]
+        );
+    }
+
+    /// Fix 1: salt okunur kapısı eski taraf denetiminden önce (`old.*` değil `object`).
+    #[test]
+    fn alter_read_only_before_old_checks() {
+        let v = 150000;
+        let ro = PublicationDef {
+            name: "".into(),
+            tables: vec![t("public", "")],
+            schemas: vec!["".into()],
+            editable: false,
+            unsupported: vec!["x".into()],
+            ..b()
+        };
+        let new = PublicationDef { tables: vec![], schemas: vec![], ..ro.clone() };
+        assert_eq!(alter_err(v, &ro, &new), [("object".into(), READ_ONLY_MSG.into())]);
+        // Düzenlenebilir aynı tanımda eski taraf hataları görünür.
+        let ed = PublicationDef { editable: true, unsupported: vec![], ..ro.clone() };
+        let paths = alter_paths(v, &ed, &PublicationDef { editable: true, unsupported: vec![], ..new });
+        assert_eq!(paths, ["old.name", "old.tables[0].name", "old.schemas[0]"]);
     }
 
     #[test]
