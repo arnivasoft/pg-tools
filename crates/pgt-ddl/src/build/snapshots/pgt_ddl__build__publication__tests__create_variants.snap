@@ -1,0 +1,60 @@
+---
+source: crates/pgt-ddl/src/build/publication.rs
+expression: out
+---
+# boş (PG 150000)
+[Safe] CREATE PUBLICATION p
+
+# tüm tablolar (PG 150000)
+[Safe] CREATE PUBLICATION p FOR ALL TABLES
+
+# PG 10 tablolar (PG 100000)
+[Safe] CREATE PUBLICATION p FOR TABLE ONLY public.t, ONLY public.u
+
+# PG 15 Unicode/tırnaklı (PG 150000)
+[Safe] CREATE PUBLICATION p FOR TABLE ONLY "Şema x"."Tab""lo", TABLE ONLY public."select"
+
+# PG 15 kolon + WHERE (PG 150000)
+[Safe] CREATE PUBLICATION p FOR TABLE ONLY public.t (id, v) WHERE (id > 10
+), TABLE ONLY public.u WITH (publish = 'insert, update')
+
+# PG 15 süzgeç + şemalar (PG 150000)
+[Safe] CREATE PUBLICATION p FOR TABLE ONLY public.t WHERE (id > 10
+), TABLES IN SCHEMA s1, TABLES IN SCHEMA "Şema 2"
+
+# PG 10 varsayılan publish (PG 100000)
+[Safe] CREATE PUBLICATION p
+
+# PG 11 varsayılan publish (PG 110000)
+[Safe] CREATE PUBLICATION p
+
+# PG 11 truncate kapalı (PG 110000)
+[Safe] CREATE PUBLICATION p WITH (publish = 'insert, update, delete')
+
+# tümü kapalı (PG 110000)
+[Safe] CREATE PUBLICATION p WITH (publish = '')
+
+# PG 13 via root (PG 130000)
+[Safe] CREATE PUBLICATION p WITH (publish_via_partition_root = true)
+
+# PG 18 gencols stored (PG 180000)
+[Safe] CREATE PUBLICATION p WITH (publish_generated_columns = stored)
+
+# PG 18 gencols none (PG 180000)
+[Safe] CREATE PUBLICATION p
+
+# PG 18 gencols yok (PG 180000)
+[Safe] CREATE PUBLICATION p
+
+# yorum + sahip (PG 150000)
+[Safe] CREATE PUBLICATION p
+[Safe] COMMENT ON PUBLICATION p IS 'it''s'
+[Safe] ALTER PUBLICATION p OWNER TO "Bob Sahip"
+
+# boş yorum (PG 150000)
+[Safe] CREATE PUBLICATION p
+
+# süzgeç yorumla biter (PG 150000)
+[Safe] CREATE PUBLICATION p FOR TABLE ONLY public.t WHERE (a > 1 -- k
+
+)

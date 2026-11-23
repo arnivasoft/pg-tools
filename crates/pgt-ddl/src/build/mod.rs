@@ -23,6 +23,7 @@ pub(crate) mod options;
 pub mod partition;
 pub mod pgtype;
 pub mod policy;
+pub mod publication;
 pub mod role;
 pub mod routine;
 pub mod schema;
@@ -262,8 +263,9 @@ pub fn validate(def: &ObjectDef, ctx: &BuildCtx) -> Vec<FieldError> {
         ObjectDef::ForeignServer(d) => foreign_server::validate(ctx, d),
         ObjectDef::UserMapping(d) => user_mapping::validate(ctx, d),
         ObjectDef::ForeignTable(d) => foreign_table::validate(ctx, d),
-        // Geçici: doğrulayıcılar sonraki görevlerde (Plan 39b Task 4–5).
-        ObjectDef::Publication(_) | ObjectDef::Subscription(_) => vec![err("object", "henüz desteklenmiyor")],
+        ObjectDef::Publication(d) => publication::validate(ctx, d),
+        // Geçici: doğrulayıcı sonraki görevde (Plan 39b Task 5).
+        ObjectDef::Subscription(_) => vec![err("object", "henüz desteklenmiyor")],
     }
 }
 
@@ -488,8 +490,9 @@ pub fn create(def: &ObjectDef, ctx: &BuildCtx) -> Result<Plan, Vec<FieldError>> 
         ObjectDef::ForeignServer(d) => foreign_server::create(ctx, d),
         ObjectDef::UserMapping(d) => user_mapping::create(ctx, d),
         ObjectDef::ForeignTable(d) => foreign_table::create(ctx, d),
-        // Geçici: üreticiler sonraki görevlerde (Plan 39b Task 4–5); `validate` zaten reddeder.
-        ObjectDef::Publication(_) | ObjectDef::Subscription(_) => Err(vec![err("object", "henüz desteklenmiyor")]),
+        ObjectDef::Publication(d) => publication::create(ctx, d),
+        // Geçici: üretici sonraki görevde (Plan 39b Task 5); `validate` zaten reddeder.
+        ObjectDef::Subscription(_) => Err(vec![err("object", "henüz desteklenmiyor")]),
     }
 }
 
@@ -556,8 +559,11 @@ pub fn alter(old: &ObjectDef, new: &ObjectDef, ctx: &BuildCtx) -> Result<Plan, V
         // table kolonları `original` ile eşlenir.
         (ObjectDef::UserMapping(o), ObjectDef::UserMapping(n)) => return user_mapping::alter(ctx, o, n),
         (ObjectDef::ForeignTable(o), ObjectDef::ForeignTable(n)) => return foreign_table::alter(ctx, o, n),
-        // Geçici: üreticiler sonraki görevlerde (Plan 39b Task 4–5).
-        (ObjectDef::Publication(_), ObjectDef::Publication(_)) | (ObjectDef::Subscription(_), ObjectDef::Subscription(_)) => {
+        // Publication kendi doğrulamasını yapar: tablo/şema küme farkı, yalnızca yazılan öğeler, `allTables`
+        // değiştirilemez, salt okunur kapısı (Plan 39b Karar 6, 8).
+        (ObjectDef::Publication(o), ObjectDef::Publication(n)) => return publication::alter(ctx, o, n),
+        // Geçici: üretici sonraki görevde (Plan 39b Task 5).
+        (ObjectDef::Subscription(_), ObjectDef::Subscription(_)) => {
             return Err(vec![err("object", "henüz desteklenmiyor")]);
         }
         _ => {}
@@ -652,8 +658,10 @@ pub fn drop_with(def: &ObjectDef, o: DropOptions, ctx: &BuildCtx) -> Result<Plan
         // User mapping CASCADE bilmez (yukarıda alan hatası); foreign table CASCADE DataLoss.
         ObjectDef::UserMapping(d) => user_mapping::drop(d),
         ObjectDef::ForeignTable(d) => foreign_table::drop(d, cascade),
-        // Geçici: üreticiler sonraki görevlerde (Plan 39b Task 4–5); `cascade`/`keepSlot` kuralları yukarıda.
-        ObjectDef::Publication(_) | ObjectDef::Subscription(_) => Err(vec![err("object", "henüz desteklenmiyor")]),
+        // Publication CASCADE bilmez (yukarıda alan hatası).
+        ObjectDef::Publication(d) => publication::drop(d),
+        // Geçici: üretici sonraki görevde (Plan 39b Task 5); `cascade`/`keepSlot` kuralları yukarıda.
+        ObjectDef::Subscription(_) => Err(vec![err("object", "henüz desteklenmiyor")]),
     }
 }
 
