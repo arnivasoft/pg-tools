@@ -11,13 +11,13 @@ expression: out
 # keepSlot + etkin
 [Destructive] ALTER SUBSCRIPTION s DISABLE  -- Çoğaltma durur.
 [Safe] ALTER SUBSCRIPTION s SET (slot_name = NONE)
-[Destructive] DROP SUBSCRIPTION s  -- Uzak slot silinmez; yayıncıda pg_drop_replication_slot ile elle silin.
-WARN: Uzak slot silinmez; yayıncıda pg_drop_replication_slot ile elle silin.
+[Destructive] DROP SUBSCRIPTION s  -- Uzak slot silinmez; yayıncıda pg_drop_replication_slot ile elle silin. Tamamlanmamış tablo eşitleme slotları (pg_<oid>_sync_…) da yayıncıda kalabilir.
+WARN: Uzak slot silinmez; yayıncıda pg_drop_replication_slot ile elle silin. Tamamlanmamış tablo eşitleme slotları (pg_<oid>_sync_…) da yayıncıda kalabilir.
 
 # keepSlot + devre dışı
 [Safe] ALTER SUBSCRIPTION s SET (slot_name = NONE)
-[Destructive] DROP SUBSCRIPTION s  -- Uzak slot silinmez; yayıncıda pg_drop_replication_slot ile elle silin.
-WARN: Uzak slot silinmez; yayıncıda pg_drop_replication_slot ile elle silin.
+[Destructive] DROP SUBSCRIPTION s  -- Uzak slot silinmez; yayıncıda pg_drop_replication_slot ile elle silin. Tamamlanmamış tablo eşitleme slotları (pg_<oid>_sync_…) da yayıncıda kalabilir.
+WARN: Uzak slot silinmez; yayıncıda pg_drop_replication_slot ile elle silin. Tamamlanmamış tablo eşitleme slotları (pg_<oid>_sync_…) da yayıncıda kalabilir.
 
 # keepSlot + slotsuz
 [Destructive] DROP SUBSCRIPTION s  -- Abonelik silinir; slot yoktur.
@@ -25,5 +25,5 @@ WARN: Uzak slot silinmez; yayıncıda pg_drop_replication_slot ile elle silin.
 # hostile ad
 [Destructive] ALTER SUBSCRIPTION "s""; DROP DATABASE x; --" DISABLE  -- Çoğaltma durur.
 [Safe] ALTER SUBSCRIPTION "s""; DROP DATABASE x; --" SET (slot_name = NONE)
-[Destructive] DROP SUBSCRIPTION "s""; DROP DATABASE x; --"  -- Uzak slot silinmez; yayıncıda pg_drop_replication_slot ile elle silin.
-WARN: Uzak slot silinmez; yayıncıda pg_drop_replication_slot ile elle silin.
+[Destructive] DROP SUBSCRIPTION "s""; DROP DATABASE x; --"  -- Uzak slot silinmez; yayıncıda pg_drop_replication_slot ile elle silin. Tamamlanmamış tablo eşitleme slotları (pg_<oid>_sync_…) da yayıncıda kalabilir.
+WARN: Uzak slot silinmez; yayıncıda pg_drop_replication_slot ile elle silin. Tamamlanmamış tablo eşitleme slotları (pg_<oid>_sync_…) da yayıncıda kalabilir.

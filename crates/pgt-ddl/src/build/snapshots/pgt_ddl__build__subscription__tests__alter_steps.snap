@@ -35,7 +35,7 @@ WARN: Yeni yayınların tabloları REFRESH PUBLICATION ile eşitlenene dek çoğ
 [Safe] ALTER SUBSCRIPTION s SET (slot_name = 'x')
 
 # failover (devre dışı) (PG 170000)
-[Safe] ALTER SUBSCRIPTION s SET (failover = true)
+[Safe non-tx] ALTER SUBSCRIPTION s SET (failover = true)
 
 # etkinleştir (PG 170000)
 [Safe] ALTER SUBSCRIPTION s ENABLE
@@ -54,6 +54,7 @@ WARN: Yeni yayınların tabloları REFRESH PUBLICATION ile eşitlenene dek çoğ
 WARN: Değer sunucuya düz metin olarak gider; sunucu günlüğüne (log_statement) ve pg_stat_statements'a düşebilir.
 
 # devre dışı: slot + etkinleştir + REFRESH (PG 170000)
-[Destructive] ALTER SUBSCRIPTION s SET (slot_name = 'yeni', failover = true)  -- Eski replikasyon slotu yayıncıda kalır ve WAL biriktirir; gerekmiyorsa pg_drop_replication_slot ile elle silin.
+[Destructive] ALTER SUBSCRIPTION s SET (slot_name = 'yeni')  -- Eski replikasyon slotu yayıncıda kalır ve WAL biriktirir; gerekmiyorsa pg_drop_replication_slot ile elle silin.
+[Safe non-tx] ALTER SUBSCRIPTION s SET (failover = true)
 [Safe] ALTER SUBSCRIPTION s ENABLE
 [Destructive non-tx] ALTER SUBSCRIPTION s REFRESH PUBLICATION  -- Yeni tablolar eşitlenir (copy_data açıksa veri kopyalanır); yayından çıkan tabloların çoğaltması durur.

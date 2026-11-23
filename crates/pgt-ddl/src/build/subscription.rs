@@ -9,7 +9,10 @@
 //!   `build::secret_forms` aynı işlevleri çağırır (birebir eşleşme). `connection_masked`/`password_set` okunmaz.
 //! - **Sürüm kapıları (Karar 11):** `WITH`/`SET` yalnız sürüm varsayılanından farklı (create) ya da değişen (alter)
 //!   parametreleri yazar; desteklemeyen sürümde alanın yolunda `version_err`. PG 18 `streaming` varsayılanı `parallel`.
-//! - **Transaction dışı (Karar 14):** `connect && create_slot` CREATE, `REFRESH PUBLICATION`, slotlu DROP.
+//! - **Transaction dışı (Karar 14 + düzeltme turu 1):** `connect && create_slot` CREATE, `REFRESH PUBLICATION`, slotlu
+//!   DROP ve PG 17 `SET (failover = …)`. PG 17 `AlterSubscription` failover değişiminde `PreventInTransactionBlock`
+//!   çağırır, slotsuz ve etkin aboneliği reddeder ve slotu ifade başındaki adla değiştirir: bu yüzden failover ayrı
+//!   ifadedir, slot `SET`'inden sonra ve ENABLE'dan önce gelir.
 //! - **Alter sırası (Karar 13):** RENAME → CONNECTION → DISABLE → SET PUBLICATION → SET (…) → ENABLE → REFRESH →
 //!   COMMENT → OWNER TO. Slot/failover değişimi devre dışı abonelik ister.
 //! - **Denetçi kararı (Plan 39b Task 5):** var olan slottan ayrılan `SET (slot_name = …)` (başka ada ya da `NONE`)
@@ -36,7 +39,8 @@ pub(crate) const SAME_CLUSTER_SLOT_WARNING: &str =
 pub(crate) const SUBSCRIPTION_REFRESH_WARNING: &str =
     "Yeni yayınların tabloları REFRESH PUBLICATION ile eşitlenene dek çoğaltılmaz.";
 /// "Slotu bırakarak sil": DROP ifadesinin notu ve plan uyarısı (Karar 17).
-pub(crate) const KEEP_SLOT_NOTE: &str = "Uzak slot silinmez; yayıncıda pg_drop_replication_slot ile elle silin.";
+pub(crate) const KEEP_SLOT_NOTE: &str = "Uzak slot silinmez; yayıncıda pg_drop_replication_slot ile elle silin. \
+                                         Tamamlanmamış tablo eşitleme slotları (pg_<oid>_sync_…) da yayıncıda kalabilir.";
 /// Var olan slottan ayrılan `SET (slot_name = …)` (denetçi kararı; Destructive).
 pub(crate) const SLOT_CHANGE_NOTE: &str =
     "Eski replikasyon slotu yayıncıda kalır ve WAL biriktirir; gerekmiyorsa pg_drop_replication_slot ile elle silin.";
@@ -60,6 +64,9 @@ pub const SLOT_NAME_REQUIRED_MSG: &str =
 pub const REFRESH_CREATE_MSG: &str = "Yalnız düzenlemede kullanılır.";
 pub const REFRESH_DISABLED_MSG: &str = "REFRESH PUBLICATION etkin abonelik ister.";
 pub const TWO_PHASE_MSG: &str = "two_phase yalnız oluşturmada ayarlanır.";
+pub const FAILOVER_NO_SLOT_MSG: &str = "Slotsuz abonelikte failover ayarlanamaz.";
+pub const REFRESH_TWO_PHASE_MSG: &str =
+    "two_phase açıkken copy_data ile yenileme yapılamaz; veri kopyalamayı kapatın.";
 pub const DISABLE_FIRST_MSG: &str = "Bu değişiklik için aboneliği devre dışı bırakın.";
 
 const PG11: u32 = 110000;
@@ -260,13 +267,15 @@ fn with_items(d: &SubscriptionDef, version_num: u32) -> Vec<String> {
     w
 }
 
-/// Alter `SET (…)` öğeleri: yalnız değişenler (slot önce, sonra tablo sırası); `two_phase` alter'da yazılmaz.
+/// Alter `SET (…)` öğeleri: yalnız değişenler (slot önce, sonra tablo sırası); `two_phase` alter'da yazılmaz,
+/// `failover` ayrı ve transaction dışı ifadedir (PG 17 `PreventInTransactionBlock`).
 fn set_items(old: &SubscriptionDef, new: &SubscriptionDef) -> Vec<String> {
     let mut w = vec![];
     if slot_state(old) != slot_state(new) {
         w.extend(slot_sql(new));
     }
-    w.extend(PARAMS.iter().filter(|&&p| p != Param::TwoPhase && !p.same(old, new)).map(|p| p.sql(new)));
+    let separate = [Param::TwoPhase, Param::Failover];
+    w.extend(PARAMS.iter().filter(|p| !separate.contains(p) && !p.same(old, new)).map(|p| p.sql(new)));
     w
 }
 
@@ -444,8 +453,13 @@ pub fn alter(ctx: &BuildCtx, old: &SubscriptionDef, new: &SubscriptionDef) -> Re
         let path = if old.no_slot != new.no_slot { "noSlot" } else { "slotName" };
         e.push(err(path, DISABLE_FIRST_MSG));
     }
-    if params.contains(&Param::Failover) && stays_enabled {
-        e.push(err("failover", DISABLE_FIRST_MSG));
+    // PG 17: failover slot ister ve ifade anında abonelik devre dışı olmalı (DISABLE önce, ENABLE sonra gelir).
+    if params.contains(&Param::Failover) {
+        if new.no_slot {
+            e.push(err("failover", FAILOVER_NO_SLOT_MSG));
+        } else if stays_enabled {
+            e.push(err("failover", DISABLE_FIRST_MSG));
+        }
     }
     if params.contains(&Param::TwoPhase) {
         e.push(err("twoPhase", TWO_PHASE_MSG));
@@ -454,6 +468,9 @@ pub fn alter(ctx: &BuildCtx, old: &SubscriptionDef, new: &SubscriptionDef) -> Re
     check_versions(v, new, &written, &mut e);
     if refresh.is_some() && !new.enabled {
         e.push(err("refreshPublication", REFRESH_DISABLED_MSG));
+    } else if refresh.is_some_and(|r| r.copy_data) && new.two_phase && v >= PG15 {
+        // PG 15+: two_phase açık abonelikte `REFRESH PUBLICATION` yalnız `copy_data = false` ile çalışır.
+        e.push(err("refreshPublication", REFRESH_TWO_PHASE_MSG));
     }
     if comment_changed && let Some(c) = &new.comment {
         check_text("comment", c, &mut e);
@@ -471,6 +488,9 @@ pub fn alter(ctx: &BuildCtx, old: &SubscriptionDef, new: &SubscriptionDef) -> Re
     if name_changed {
         statements.push(stmt(format!("ALTER SUBSCRIPTION {} RENAME TO {q}", quote_ident(&old.name)), Risk::Safe, None));
     }
+    // Karar 13: CONNECTION, `SET (password_required = false)`'tan ÖNCE çalışır (sıra bilinçli; değiştirilmez). PG 16+
+    // parolasız yeni bağlantı dizgesini `password_required = true` iken reddeder: süper kullanıcı olmayan sahip için
+    // ikisi birlikte istenirse önce ayrı bir alter ile `password_required` kapatılmalıdır.
     if connection_changed {
         statements.push(secret_stmt(connection_sql(&new.name, SecretSql::Redacted), true));
     }
@@ -489,6 +509,11 @@ pub fn alter(ctx: &BuildCtx, old: &SubscriptionDef, new: &SubscriptionDef) -> Re
         let orphans_slot = slot_changed && !old.no_slot;
         let (risk, note) = if orphans_slot { (Risk::Destructive, Some(SLOT_CHANGE_NOTE)) } else { (Risk::Safe, None) };
         statements.push(stmt(alter(&format!("SET ({})", set.join(", "))), risk, note));
+    }
+    // PG 17 failover: ayrı, transaction dışı; slot SET'inden sonra (yeni slot adıyla), ENABLE'dan önce. Risk Safe
+    // (Karar 15: SET (…)).
+    if params.contains(&Param::Failover) {
+        statements.push(stmt_nt(alter(&format!("SET ({})", Param::Failover.sql(new))), Risk::Safe, None));
     }
     if enable {
         statements.push(stmt(alter("ENABLE"), Risk::Safe, None));
@@ -635,7 +660,9 @@ mod tests {
         for x in p.statements.iter().filter(|x| !x.transactional) {
             let ok = x.sql.starts_with("CREATE SUBSCRIPTION ")
                 || x.sql.starts_with("DROP SUBSCRIPTION ")
-                || x.sql.contains(" REFRESH PUBLICATION");
+                || x.sql.contains(" REFRESH PUBLICATION")
+                || x.sql.ends_with(" SET (failover = true)")
+                || x.sql.ends_with(" SET (failover = false)");
             assert!(ok, "{}", x.sql);
         }
     }
@@ -995,7 +1022,10 @@ mod tests {
         let p = run(8);
         assert_eq!(sqls(&p), ["ALTER SUBSCRIPTION s SET (slot_name = 'x')"]);
         assert_eq!((p.statements[0].risk, p.statements[0].note.as_deref()), (Risk::Safe, None));
-        assert_eq!(sqls(&run(9)), ["ALTER SUBSCRIPTION s SET (failover = true)"]);
+        let p = run(9);
+        assert_eq!(sqls(&p), ["ALTER SUBSCRIPTION s SET (failover = true)"]);
+        assert!(!p.statements[0].transactional);
+        assert_eq!(p.statements[0].risk, Risk::Safe);
         let p = run(10);
         assert_eq!(sqls(&p), ["ALTER SUBSCRIPTION s ENABLE"]);
         assert_eq!(p.statements[0].risk, Risk::Safe);
@@ -1025,11 +1055,66 @@ mod tests {
         assert_eq!(
             sqls(&run(13)),
             [
-                "ALTER SUBSCRIPTION s SET (slot_name = 'yeni', failover = true)",
+                "ALTER SUBSCRIPTION s SET (slot_name = 'yeni')",
+                "ALTER SUBSCRIPTION s SET (failover = true)",
                 "ALTER SUBSCRIPTION s ENABLE",
                 "ALTER SUBSCRIPTION s REFRESH PUBLICATION",
             ]
         );
+    }
+
+    /// Düzeltme turu 1: PG 17 failover ayrı, transaction dışı ifade; slot SET'inden sonra, ENABLE'dan önce; slotsuz ve
+    /// ifade anında etkin abonelikte alan hatası.
+    #[test]
+    fn failover_is_separate_and_non_transactional() {
+        let v = 170000;
+        let l = loaded();
+        let d = disabled();
+        // DISABLE + failover aynı alter'da: DISABLE (tx), failover (non-tx).
+        let p = alter_ok(v, &l, &SubscriptionDef { enabled: false, failover: true, ..l.clone() });
+        assert_eq!(sqls(&p), ["ALTER SUBSCRIPTION s DISABLE", "ALTER SUBSCRIPTION s SET (failover = true)"]);
+        let tx: Vec<bool> = p.statements.iter().map(|x| x.transactional).collect();
+        assert_eq!(tx, [true, false]);
+        // Slot değişimi + failover: failover slot SET'inden sonra, ayrı ifade; diğer SET parametreleri slotla birlikte.
+        let p = alter_ok(v, &d, &SubscriptionDef { slot_name: s("yeni"), failover: true, binary: true, ..d.clone() });
+        assert_eq!(
+            sqls(&p),
+            ["ALTER SUBSCRIPTION s SET (slot_name = 'yeni', binary = true)", "ALTER SUBSCRIPTION s SET (failover = true)"]
+        );
+        assert_eq!(risks(&p), [Risk::Destructive, Risk::Safe]);
+        assert!(p.statements[0].transactional && !p.statements[1].transactional);
+        // Failover kapatma da ayrı.
+        let on = SubscriptionDef { failover: true, ..d.clone() };
+        assert_eq!(sqls(&alter_ok(v, &on, &d)), ["ALTER SUBSCRIPTION s SET (failover = false)"]);
+        // Slotsuz abonelik: failover alan hatası (slotsuza geçişte de).
+        assert_eq!(alter_err(v, &slotless(), &SubscriptionDef { failover: true, ..slotless() }), e1("failover", FAILOVER_NO_SLOT_MSG));
+        let to_none = SubscriptionDef { no_slot: true, slot_name: None, failover: true, ..d.clone() };
+        assert_eq!(alter_err(v, &d, &to_none), e1("failover", FAILOVER_NO_SLOT_MSG));
+        // İfade anında etkin: hata; devre dışıdan etkinleştirme aynı alter'da serbest (failover ENABLE'dan önce).
+        assert_eq!(alter_err(v, &l, &SubscriptionDef { failover: true, ..l.clone() }), e1("failover", DISABLE_FIRST_MSG));
+        let p = alter_ok(v, &d, &SubscriptionDef { enabled: true, failover: true, ..d.clone() });
+        assert_eq!(sqls(&p), ["ALTER SUBSCRIPTION s SET (failover = true)", "ALTER SUBSCRIPTION s ENABLE"]);
+        // Sürüm kapısı değişmedi.
+        assert_eq!(alter_paths(160000, &d, &SubscriptionDef { failover: true, ..d.clone() }), ["failover"]);
+    }
+
+    /// Düzeltme turu 1: PG 15+ two_phase açıkken `REFRESH PUBLICATION` yalnız `copy_data = false` ile.
+    #[test]
+    fn refresh_with_two_phase() {
+        let tp = SubscriptionDef { two_phase: true, ..loaded() };
+        let copy = SubscriptionDef { refresh_publication: Some(RefreshPublication { copy_data: true }), ..tp.clone() };
+        assert_eq!(alter_err(150000, &tp, &copy), e1("refreshPublication", REFRESH_TWO_PHASE_MSG));
+        assert_eq!(alter_err(170000, &tp, &copy), e1("refreshPublication", REFRESH_TWO_PHASE_MSG));
+        let no_copy = SubscriptionDef { refresh_publication: Some(RefreshPublication { copy_data: false }), ..tp.clone() };
+        assert_eq!(sqls(&alter_ok(170000, &tp, &no_copy)), ["ALTER SUBSCRIPTION s REFRESH PUBLICATION WITH (copy_data = false)"]);
+        // two_phase kapalıyken copy_data serbest.
+        let l = loaded();
+        alter_ok(170000, &l, &SubscriptionDef { refresh_publication: Some(RefreshPublication { copy_data: true }), ..l.clone() });
+    }
+
+    #[test]
+    fn keep_slot_note_mentions_sync_slots() {
+        assert!(KEEP_SLOT_NOTE.contains("pg_drop_replication_slot") && KEEP_SLOT_NOTE.contains("pg_<oid>_sync_"));
     }
 
     /// Denetçi kararı (Plan 39b Task 5): var olan slottan ayrılan `SET (slot_name = …)` Destructive + not; slotsuz
