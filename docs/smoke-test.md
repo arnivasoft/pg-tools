@@ -1071,3 +1071,29 @@ Bu planda yalnız arka uç vardır; diyalog ve menü Plan 40'tadır. GUI maddele
 - FDW/server/foreign table yetkileri (`GRANT USAGE …`) Plan 20 matrisinde yoktur; `IMPORT FOREIGN SCHEMA` backlog'dadır.
 
 Ölçümler (Plan 39a sonu): index-*.js = 126132 B, başlangıç kümesi 153805 B (değişmedi; ön yüz dosyası değişmedi). Tam matris (PG 10–18, `-SkipPerf`, port tabanı 55600 kopyasıyla) Görev 7'de `2d88849` üzerinde 2007 geçti / 0 başarısız; Görev 8 yalnız belge içerdiğinden yeniden koşulmadı.
+
+## Nesne diyalogları: Publication / Subscription arka ucu (Plan 39b)
+
+Bu planda yalnız arka uç vardır; diyalog ve menü Plan 40'tadır. GUI maddeleri bu yüzden `[—]` işaretlidir. Arka uç davranışı Docker matrisiyle (PG 10–18) doğrulanır (`crates/pgt-ddl/tests/pub_sub_roundtrip.rs`); ayrıntı `docs/testing.md` ve spec §15.
+
+Ön koşul (Plan 40 sonrası): `wal_level = logical` olan iki Docker PG (yayıncı ve abone; tercihen 10, 13, 16 ve 17+); yayıncıda tablo ve yayın; süper kullanıcı olmayan bir rol.
+
+- [ ] Publication: tablo (kolon listesi ve satır süzgeci `WHERE`, PG 15+), şema (`TABLES IN SCHEMA`), `publish` işlemleri, via root ve `publish_generated_columns` (PG 18) ile oluştur; tablo ekle/çıkar, yeniden adlandır, sil. Tablolar her zaman `ONLY` ile yazılır. **[—]**
+- [ ] Publication riskleri: tablo ya da şema çıkarma, bir `publish` işlemini kapatma ve DROP Destructive onayı ister; işlem açma Safe'tir. Kolon listesi + `TABLES IN SCHEMA` birlikte ve eski sürümde (PG < 15) kolon/WHERE alan hatasıdır. **[—]**
+- [ ] Subscription: bağlantı dizgesi alanı (parola türünde, tek satır) ile oluştur; önizlemede `CONNECTION '********'` ve düz metin uyarısı; değer girilmezse "bağlantı dizgesi girilmedi" hatası. "Query Tool'da aç" kapalıdır. **[—]**
+- [ ] Subscription düzenleme: bağlantı dizgesini yeniden gir (`CONNECTION`, tam dizge), yayın listesini değiştir (uyarı: yeni tablolar REFRESH ile eşitlenir), `DISABLE`/`ENABLE`, `synchronous_commit` vb. `SET`; REFRESH PUBLICATION eylemi (Destructive; devre dışı abonelikte seçilemez). **[—]**
+- [ ] Slot: slotlu abonelikte slot değişimi önce aboneliği devre dışı bırakmayı ister; mevcut slottan ayrılmak Destructive, slotsuz abonelikte slot atamak Safe. PG 17+ failover devre dışı abonelik ve slot ister. **[—]**
+- [ ] Subscription silme: "Slotu bırakarak sil" kutusu; yayıncıya bağlanılamıyorsa normal silme başarısız olur ve ipucu bu kutuyu önerir. Publication/Subscription silmede CASCADE seçeneği yoktur. **[—]**
+- [ ] PG 10–13 kısıtlı rol: Inspector görünür, diyalog satır içi yetki hatası. PG 14+ kısıtlı rolde abonelik düzenlenebilir ve bağlantı maskesi boş görünür. **[—]**
+- [ ] Hata ipuçları: süper kullanıcı olmadan abonelik oluşturma ve `FOR ALL TABLES` yayını (42501), PG 10–12'de bölümlenmiş tabloyu yayına ekleme (0A000), devre dışı abonelikte REFRESH. **[—]**
+
+**Bilinen sınırlar:**
+
+- Aynı PostgreSQL kümesindeki yayıncıya `create_slot = true` ile oluşturma askıda kalır (planda uyarı gösterilir); slotu yayıncıda önceden oluşturup "Slot oluştur"u kapatın.
+- Bağlantı dizgesi kısmi düzenlenemez (tam dizge yeniden girilir); `two_phase` yalnız oluşturmada ayarlanır; `ALTER SUBSCRIPTION … SKIP`, `ADD/DROP PUBLICATION` yoktur; `SET PUBLICATION` her sürümde `WITH (refresh = false)` ile yazılır (PG 10 `SKIP REFRESH` kaldırıldı).
+- Yayın tabloları her zaman `ONLY` ile yazılır.
+- Bağlantı dizgesi sunucuya düz metin gider; sunucu günlüğüne (`log_statement`) ve `pg_stat_statements`'a düşebilir. Bağlantı dizgesi içeren planlarda sunucu NOTICE/WARNING metinleri sabit metinle değiştirilir; gizli olmayan planlarda (slotlu DROP, REFRESH) PG iletisi adres içerebilir.
+- Publication/Subscription yetkileri (`GRANT`) Plan 20 matrisinde yoktur.
+- Tablo eşitleme (tablesync) slotları yayıncıda kalabilir; `keepSlot` ile silmede uzak slot elle silinmelidir.
+
+Ölçümler (Plan 39b sonu): index-*.js = 126132 B, başlangıç kümesi 153805 B (değişmedi). Tam matris (PG 10–18, `-SkipPerf`, port tabanı 55600 kopyasıyla) Görev 7'de `a335f7d` üzerinde 2075 geçti / 0 başarısız; Görev 8 yalnız belge içerdiğinden yeniden koşulmadı.

@@ -1,7 +1,7 @@
 # pg-tools — Alt Proje 5c: Kalan Nesne Diyalogları Tasarımı (Policy, Tablespace, Bölümler, FDW, Publication, Subscription)
 
 - **Tarih:** 2026-11-19
-- **Durum:** Plan 34–38 ve 39a uygulandı; 39b ve 40 kalan
+- **Durum:** Plan 34–38, 39a ve 39b uygulandı; Plan 40 (ön yüz) kalan
 - **Kapsam:** Explorer'da bulunup diyaloğu olmayan **RLS politikası** ve **tablespace**; bölümlü tabloya **bölüm oluşturma / bağlama / ayırma**; ağaçta henüz bulunmayan **Foreign Data Wrapper, Foreign Server, User Mapping, Foreign Table, Publication, Subscription** (önce Explorer düğümleri, sonra diyaloglar).
 - **Temel:** `docs/superpowers/specs/2026-10-06-object-dialogs-design.md` (mimari §2, risk modeli §3, arayüz §4, güvenlik §6, test §7 ve tüm sözleşme notları) ile `docs/superpowers/specs/2026-10-16-object-dialogs-routines-types-design.md` (R5 salt okunur kuralı, `editable`/`unsupported`, eklentiye ait nesneler, `OWNER TO` en sonda) **aynen geçerlidir**. Bu belge yalnızca yeni türleri, kurallarını ve kararlarını ekler; ana spec'in §1.3 "kapsam dışı" listesinden RLS politikaları, FDW/publication/subscription diyalogları, partition oluşturma/bağlama ve tablespace oluşturma çıkarılır.
 - **Kullanıcı kararı (2026-11-19):** dört grubun tamamı kapsamda. Plan 33 CSV içe aktarmaya ayrılmıştır; bu alt proje Plan 34'ten başlar.
@@ -477,3 +477,118 @@ Aşağıdaki maddeler **gönderilen** davranışı anlatır (kod ve Docker PG 10
   - `PublicationDef`: `all_tables` (yalnız create), tablolar (kolon listesi, satır süzgeci `WHERE`), şemalar, `publish` işlemleri, `via_partition_root`, `publish_generated_columns` (PG 18+); sürüm kapıları alan hatasıdır (PG < 15 kolon listesi/`WHERE`/`TABLES IN SCHEMA`, PG 10 `truncate`, PG < 13 `via_partition_root`, PG < 18 `publish_generated_columns`). `WHERE` serbest SQL kapısından geçer. Bir `publish` işleminin kapatılması Destructive.
   - `SubscriptionDef`: `connection: PasswordChange` (create'te `set` zorunlu), salt okunur `connection_masked` ve `password_set`; slot/`create_slot`/`copy_data`/`connect` ve sürüme bağlı `WITH` seçenekleri; create'in kendisi **tek gizli ifadedir** (önizlemede tüm bağlantı dizgesi maskeli); `REFRESH PUBLICATION` eylem niyeti; `DROP` için `keepSlot` ("Slotu bırakarak sil").
   - Gizli değer sözleşmesi (§14.4) aynen geçerlidir; `secret_forms` Subscription kolu eklenir; slot varyantı Docker testleri `wal_level=logical` ister (çalışma anında `SHOW wal_level` ile denetlenir, değilse atlanır). Ayrıntı: `docs/superpowers/plans/2026-11-21-object-dialogs-p39a-fdw-arka-uc.md` sonundaki "Plan 39b kapsam notu".
+
+## 15. Plan 39b sözleşme notları (Plan 40 için)
+
+Aşağıdaki maddeler **gönderilen** davranışı anlatır (kod ve Docker PG 10–18 testleriyle doğrulandı); plan taslağından ayrıldığı yerde bu bölüm geçerlidir. Kapsam: Publication ve Subscription arka ucu (`crates/pgt-ddl`: `build/{publication,subscription}.rs`, `load.rs`, `manager.rs`, `target.rs`, `secret.rs`; `crates/pgt-catalog/src/mask.rs`). Diyalog, menü ve ağaç kancaları Plan 40'tadır.
+
+### 15.1 Model ve salt okunurluk
+
+- `ObjectDef` etiketi `kind`: `publication`, `subscription`; ikisi de veritabanı kapsamlıdır. `ObjectRef.oid`: `pg_publication.oid`, `pg_subscription.oid`.
+- `PublicationDef` (camelCase): `name, owner, allTables, tables, schemas, publish, viaPartitionRoot, publishGeneratedColumns, comment, editable, unsupported`. `PublicationTable { schema, name, columns (string[]|null), where (string|null) }` (Rust'ta `row_filter`, TS'de `where`). `PublishOps { insert, update, delete, truncate }`. `publishGeneratedColumns`: `none | stored | null` (PG 18 öncesi `null`; PG 18+ yükleyici her zaman dolu döner, `null` ile `none` eşdeğerdir).
+- `SubscriptionDef` (camelCase): `name, owner, connection, connectionMasked, passwordSet, publications, enabled, slotName, noSlot, createSlot, copyData, connect, synchronousCommit (off|local|remote_write|remote_apply|on), binary, streaming (off|on|parallel), twoPhase, disableOnError, origin (any|none), passwordRequired, runAsOwner, failover, comment, editable, unsupported, refreshPublication?`.
+- **`editable` ve `unsupported` için serde varsayılanı yoktur** (iki türde de; §14.1 kuralı): yeni tanım `editable: true, unsupported: []` ile gönderilir (`ddl_defaults` doldurur).
+- **Salt okunurlar:** `connectionMasked` ve `passwordSet` (yalnız yükleyici doldurur; üretici ve istemci değeri yetkili değildir, nesne denetimi karşılaştırır), `editable`, `unsupported`. `slotName` yükte her zaman **gerçek ad** (`subslotname`; NULL → `null` + `noSlot = true`; adı abonelik adına eşit olsa da yazılır). `createSlot`, `copyData` ve `connect` **katalogda saklanmaz**: yükleyici üçünü `true` döndürür, alter'da yok sayılır (yazılmaz, doğrulanmaz, farkı sayılmaz).
+- **`connection: PasswordChange`** (`keep | set | clear`, varsayılan `keep`): **create'te `set` zorunludur** (aksi `connection`: "Yeni abonelik için bağlantı dizgesi gerekir."); `clear` her yerde alan hatasıdır (`connection`: "Bağlantı dizgesi kaldırılamaz."). Alter'da `keep` ifade üretmez, `set` **tam** dizgeyi yeniden ister (kısmi düzenleme yoktur).
+- **`connectionMasked` / `passwordSet`** (`conninfo_mask_state` → `(maske, Option<bool>)`): `passwordSet` yalnız anahtarı **birebir `password`** olan öğe (büyük/küçük harf duyarsız) ya da URI kullanıcı-parolası için `true` olur; `sslpassword` vb. yalnız maskelenir, sayılmaz. **Boş parola `Some(false)`** (`password=`, `password=''`, `postgresql://u:@h`, URI `?password=`); **anahtar yinelenirse son değer geçerlidir** (libpq; URI'de sorgu parametresi kullanıcı-parolasından sonra gelir). **Belirsiz dizge** (maske tümüyle `********`) → `None`. `subconninfo` okunamıyorsa (PG 14+ kısıtlı rol) ikisi de `None` olur ve abonelik **düzenlenebilir kalır**.
+- **`refreshPublication`** `{ copyData }` bir **eylem niyetidir**: yükleyici döndürmez (`null`, TS'de isteğe bağlı), alter'da gönderilir; create'te alan hatasıdır (`refreshPublication`: "Yalnız düzenlemede kullanılır.").
+- **`PlanRequest::Drop.keepSlot`** (TS'de isteğe bağlı, varsayılan `false`): yalnız Subscription; başka türde `keepSlot` alan hatasıdır.
+- **`unsupported` biçimleri ve R5:** eklentiye ait yayın (`EXTENSION <e> (eklentiye ait)`), geçersiz UTF-8, `abonelik seçenekleri okunamadı (yetki)` (modellenen bir seçenek sütunu okunamıyor; bilinmeyen değerle `SET` farkı hesaplanamaz), `desteklenmeyen synchronous_commit değeri`, `desteklenmeyen streaming değeri`; tanınmayan `publish_generated_columns` / `two_phase` / `origin` değeri genel gerekçeye düşer. Gerekçe metinleri sabittir ve ad/değer içermez (`read_only_reason` `PREFIXES` 51 → 54). Okunamayan `subconninfo` salt okunur **yapmaz**.
+
+### 15.2 Alan yolları (`FieldError.path`) ve iletiler
+
+- Ortak: `name`, `owner`, `comment`, `cascade`, `object` (salt okunur ve durum kapıları), `old.*` (bayat/geçersiz yüklü tanım), `keepSlot`.
+- Publication: `allTables` ("Tüm tablolar seçimi oluşturulduktan sonra değiştirilemez; yeniden oluşturun."), `tables`/`schemas` (FOR ALL TABLES ile birlikte olamaz), `tables[i].name` (yinelenen tablo), `tables[i].columns` (boş liste; yinelenen kolon; **herhangi bir `TABLES IN SCHEMA` ile birlikte kolon listesi**; PG < 15), `tables[i].columns[k]`, `tables[i].where` (serbest SQL kapısı; PG < 15), `schemas[k]`, `publish.truncate` (PG 10), `viaPartitionRoot` (PG < 13), `publishGeneratedColumns` (PG < 18).
+- Subscription: `connection`, `publications` ("En az bir yayın gerekir."), `publications[i]`, `enabled` / `createSlot` / `copyData` (`connect = false` iken kapalı olmalı; slotsuzda `enabled`/`createSlot`), `slotName` (slot adı kuralı `[a-z0-9_]`, ≤ 63 bayt; "Slot yok" ile birlikte verilemez; alter'da boş bırakılamaz), `noSlot`, `failover`, `twoPhase` ("two_phase yalnız oluşturmada ayarlanır."), `refreshPublication`, `cascade`; sürüm kapıları ilgili alanın yolunda (`binary`, `streaming`, `twoPhase`, `disableOnError`, `origin`, `passwordRequired`, `runAsOwner`, `failover`).
+- **Sürüm kapısı her zaman alan hatasıdır.** Alter yalnız **yazılan ya da değişen** alanları doğrular; çıkarılan öğeler gevşek denetlenir (`check_old_*`).
+- **Durum kuralları (Subscription alter):** slot (`slotName`/`noSlot`) ya da `failover` değişimi **devre dışı abonelik** ister (etkin abonelik: "Bu değişiklik için aboneliği devre dışı bırakın."; aynı alter'da `DISABLE` varsa ya da devre dışıdan etkinleştirilirken serbest); `refreshPublication` etkin abonelik ister ("REFRESH PUBLICATION etkin abonelik ister."); PG 15+ `twoPhase` açıkken `copyData = true` ile REFRESH alan hatasıdır (`refreshPublication`: "two_phase açıkken copy_data ile yenileme yapılamaz; veri kopyalamayı kapatın.").
+- **Failover:** PG 17+; slotsuz abonelikte (`noSlot`) ya da ifade anında etkin abonelikte alan hatası (`failover`); metinler `DISABLE_FIRST_MSG` ve "Slotsuz abonelikte failover ayarlanamaz.".
+
+### 15.3 Kurallar
+
+- **İfade sırası.** Publication alter: `RENAME`, çıkarılan tablolar `DROP TABLE ONLY`, kolon/süzgeci değişen tablonun `DROP`'u, **çıkarılan şemalar `DROP TABLES IN SCHEMA`**, eklenen/yeniden eklenen tablolar `ADD TABLE ONLY`, `ADD TABLES IN SCHEMA`, tek `SET (…)`, `COMMENT`, `OWNER TO`. **Şema DROP'ları tablo ADD'lerinden önce gelir** (Karar 8'den bilinçli sapma): şema yayından çıkarılırken kolon listeli tablo eklenirse, ADD şema hâlâ yayındayken PG 15–18'de reddedilirdi. Subscription alter: `RENAME`, gizli `CONNECTION` (yeni adla), `DISABLE`, `SET PUBLICATION … WITH (refresh = false)`, `SET (…)`, slot `SET`'inden sonra ayrı `SET (failover = …)`, `ENABLE`, `REFRESH PUBLICATION`, `COMMENT`, `OWNER TO` (REFRESH, sahiplik değişmeden önce çalışır). Create: tür ifadesi → `COMMENT` → `OWNER TO`.
+- **Tablolar `ONLY` ile yazılır** (create ve alter; `pg_publication_rel` satırlarıyla birebir eşleşme, kalıtım çocukları kendi satırlarıyla yüklenir ve yeniden yazılır).
+- **Sürüm tablosu:** `truncate` PG 11+, `publish_via_partition_root` PG 13+, kolon listesi / `WHERE` / `TABLES IN SCHEMA` PG 15+, `publish_generated_columns` PG 18+; Subscription: `binary`/`streaming` 14 (`streaming = parallel` 16), `two_phase`/`disable_on_error` 15, `origin`/`password_required`/`run_as_owner` 16, `failover` 17. **`publish_generated_columns = none/stored` tırnaksızdır** (PG 18'de doğrulandı). **PG 18'de `streaming` varsayılanı `parallel`'dir** (create → load → eşit, sabit nokta). **Kolon listesi ile herhangi bir `TABLES IN SCHEMA` birlikte alan hatasıdır** (PG ile aynı). Üretici yalnız **sürüm varsayılanından farklı** değeri `WITH`/`SET`'e yazar.
+- **PG 10 `SKIP REFRESH` kaldırıldı.** PG 10 `SET PUBLICATION … SKIP REFRESH` sözdizimini tanımaz (42601, Docker); `WITH (refresh = false)` PG 10'da da kabul edilir ve transaction içinde çalışır. **Her sürümde `SET PUBLICATION <q>, … WITH (refresh = false)` yazılır** (plan Karar 13, Review Focus ve Kapanış bu yönde düzeltildi).
+- **PG 16+ `password_required`:** sahibi süper kullanıcı olmayan aboneliğe parolasız bağlantı dizgesi `2F003` ile reddedilir. Alter'da `CONNECTION` ifadesi `SET (password_required = false)`'tan **önce** çalışır (Karar 13 sırası): aynı planda ikisi de verilirse CONNECTION yine `2F003` alır (Docker PG 16/17/18); önce `password_required = false`, sonra parolasız dizge ayrı iki planda çalışır.
+- **Risk:**
+
+| İşlem | Risk |
+|---|---|
+| Publication tablo ya da şema **çıkarma** (`DROP TABLE ONLY`, `DROP TABLES IN SCHEMA`) | Destructive |
+| Publication `SET (publish = …)`: en az bir işlem `true → false` oluyorsa | Destructive |
+| Publication `SET (publish = …)`: yalnız işlem açılıyorsa | Safe |
+| Kolon listesi/süzgeç değişiminin `DROP` + `ADD` çifti (aynı transaction'da) | Safe (not `PUB_TABLE_REBUILD_NOTE`) |
+| `publish_via_partition_root` / `publish_generated_columns` değişimi | Safe (via root için not) |
+| Subscription `DISABLE`, `SET PUBLICATION`, `REFRESH PUBLICATION` | Destructive |
+| Subscription slotundan **ayrılma** (başka ada ya da `NONE`'a `SET (slot_name = …)`) | Destructive (not `SLOT_CHANGE_NOTE`: eski slot yayıncıda kalır ve WAL biriktirir) |
+| Slotsuz abonelikte `NONE → 'x'` | Safe (bırakılan slot yoktur) |
+| `failover`, `CONNECTION`, `ENABLE`, `SET (…)`, `RENAME`, `COMMENT`, `OWNER TO`, `ADD TABLE`, `ADD TABLES IN SCHEMA` | Safe |
+| `DROP PUBLICATION`, `DROP SUBSCRIPTION` (her biçim) | Destructive; `cascade = true` alan hatası (`cascade`) |
+| DataLoss | Bu planda yok (üretim ad onayı istenmez) |
+
+  `publish_via_partition_root` notu: "Bölüm değişiklikleri kök tablo adıyla ya da bölüm adıyla yayınlanır; abonedeki tablo eşlemesi etkilenir." (**Safe, notlu**).
+- **Transaction dışı ifadeler** (`stmt_nt`; bunlardan önceki transaction bloğu kalıcılaşır, kısmi uygulama kuralı geçerlidir): (1) `CREATE SUBSCRIPTION` **slotla** (`connect && createSlot`); (2) `DROP SUBSCRIPTION` **slotla** (`!noSlot`); (3) `ALTER SUBSCRIPTION … REFRESH PUBLICATION`; (4) **failover** (PG 17+) `ALTER SUBSCRIPTION <q> SET (failover = …)`: **kendi ifadesi**, slot `SET`'inden **sonra**, ENABLE'dan önce, Safe; transaction içinde `25001`, etkin abonelikte ve slotsuzda `55000` verir (Docker PG 17/18 doğruladı), bu yüzden slotsuz ya da hâlâ etkin abonelikte alan hatasıdır. Aynı kümedeki yayıncıya `createSlot = true` ile CREATE askıda kalır (`SAME_CLUSTER_SLOT_WARNING` uyarısı); bu yol yalnız birim düzeyinde sınanır.
+- **`keepSlot` üçlüsü** ("Slotu bırakarak sil"): `DISABLE` (yalnız etkinse), `SET (slot_name = NONE)`, `DROP SUBSCRIPTION` **transaction içinde** çalışır (Docker PG 10–18 doğruladı; Karar 17 yedeğine gerek kalmadı). Uzak slot silinmez (`KEEP_SLOT_NOTE`; tamamlanmamış tablo eşitleme slotları `pg_<oid>_sync_…` da kalabilir). `keepSlot` ile `noSlot` birlikte hata değil, sıradan slotsuz DROP'tur.
+- **Uyarılar:** `SAME_CLUSTER_SLOT_WARNING`, `SUBSCRIPTION_REFRESH_WARNING` (yayın kümesi değişti, etkin abonelik, `refreshPublication` yok), `SECRET_PLAINTEXT_WARNING`, `KEEP_SLOT_NOTE`. Uyarılar yalnız plan boş değilse eklenir.
+- **Boş plan:** `alter(loaded, loaded)` iki türde de boştur (sabit nokta); yayın sırası farkı fark sayılmaz (küme); `createSlot/copyData/connect` ve `connectionMasked/passwordSet` farkı yok sayılır; yalnız `refreshPublication` farkıyla yalnız REFRESH ifadesi üretilir.
+- **`identity_changed`:** iki türde ad farkı. **`created`:** Publication `pubname`; Subscription `subname` + bağlı veritabanı (PG 10–13'te kısıtlı rolde `oid` okunamaz → 42501 → en iyi çaba `None`).
+
+### 15.4 Gizli bağlantı sözleşmesi
+
+- **`CREATE SUBSCRIPTION` ifadesinin kendisi** ve alter'daki **`ALTER SUBSCRIPTION <ad> CONNECTION …`** gizli ifadelerdir (planda en çok bir tane). Önizleme **tırnaklı** `CONNECTION '********'` gösterir (39a Server/User Mapping biçiminden bilinçli ayrılık: kopyalanan metin PG'nin conninfo denetiminden geçsin). Create metni `secret_forms`'ta `create_sql(d, ctx, v)` ile **birebir aynı işlevle** kurulur.
+- Değer yalnız **`ApplyOptions.password`** ile gelir ve **tam bağlantı dizgesidir**; sınır **8192 bayt** (boş değil, NUL yok; iletiler `CONNINFO_EMPTY_MSG`, `CONNINFO_NUL_MSG`, `CONNINFO_TOO_LONG_MSG`, değer/uzunluk yankılanmaz). Eksik değer: kod `role_password_missing`, ileti `SECRET_CONNECTION_MISSING` ("Bu plan bir bağlantı dizgesi ayarlıyor; değer girilmedi."); gizli ifadesi olmayan planda gelen değer `PASSWORD_NOT_USED`.
+- **Sürüme bağlılık:** create metni `WITH` listesi sürüme bağlıdır (PG 18 `streaming` varsayılanı), bu yüzden `secret_forms`/materializer `BuildCtx` alır; **`apply` sürümü bir kez okur** ve hem `plan_view` hem materializer'a aynı `BuildCtx`'i verir. Yanlış bağlamla somutlaştırma `INVALID_DEF`'tir.
+- **Gizli plan sabitleri (§14.4 aynen):** hata iletisi `SECRET_FAILURE_MESSAGE`, `detail`/`hint` silinir, `sqlstate` korunur, gizli ifadede konum `None`; **sunucu iletileri (NOTICE/WARNING) ve `outcome_unknown` çıktısı gizli planda sabit metindir** (`SECRET_MESSAGE_HIDDEN`; severity ve SQLSTATE korunur). Docker'da `current_query()` yazdıran bir event trigger'ın hem create hem CONNECTION alter'ında değeri yankılayabileceği gösterildi; bu yüzden metin sabittir. Gizli olmayan Subscription planlarında (slotlu DROP, REFRESH, DISABLE …) PG iletisi olduğu gibi gelir ve **adres/kullanıcı içerebilir** → toast'ta yalnız özet gösterilir (spec §6).
+- **"Query Tool'da aç"** planda herhangi bir `redacted` ifade varsa kapalıdır (create planı ve `connection = set` alter'ı).
+- **Ön yüz (Plan 40 işi):** designer-controller parola istemi `kind === "subscription" && connection === "set"` için genişletilmelidir (alan etiketi "Bağlantı dizgesi", `type=password`, tek satır); eksik değer `role_password_missing` + `SECRET_CONNECTION_MISSING` olarak okunur.
+- Ham `subconninfo` yükleyicide satır okunur okunmaz maskelenir ve `secret::zero` ile silinir; `connectionMasked` yalnız maske taşır. Günlük: `tracing` çağrıları ad, slot, süzgeç ya da dizge yazmaz (`logging.rs`: `pub_sub_logging_is_secret_name_free`). Dizge sunucuya düz metin gider (`log_statement`, `pg_stat_statements`).
+
+### 15.5 `defaults`, hedefler, silme ve açılır listeler
+
+- **`defaults`** bağlamsızdır (`schemaOid`/`tableOid`/`parentOid` dolu gelirse kodsuz `invalid`; bağlantı açılmadan) ve **sürüme göredir**. Publication: `allTables = false`, `tables = schemas = []`, `publish = { insert, update, delete: true, truncate: PG ≥ 11 }`, `viaPartitionRoot = false`, `publishGeneratedColumns = PG ≥ 18 ? none : null`. Subscription: `connection = set`, `connectionMasked = passwordSet = null`, `publications = []`, `enabled = createSlot = copyData = connect = true`, `slotName = null`, `noSlot = false`, `synchronousCommit = off`, `streaming = PG ≥ 18 ? parallel : off`, `origin = any`, `passwordRequired = true`, diğer bool'lar `false`. Hepsinde `editable = true`, `unsupported = []`.
+- **Hedefler:**
+
+| Düğüm | Hedef | `refreshNodeId` |
+|---|---|---|
+| `db:D/pubs` | create Publication | — |
+| `db:D/pub:O` | object Publication | `db:D/pubs` |
+| `db:D/subs` | create Subscription | — |
+| `db:D/sub:O` | object Subscription | `db:D/subs` |
+
+  Geçersiz konumlar boştur (`db:D/sch:N/pubs`, `db:D/sch:N/pub:O`, `db:D/fdw:F/sub:O`, `db:D/sch:N/subs`, tek parça `pub:O`, `sub:O`, `pubs`, `subs`).
+- **Bulma:** `FIND_PUBLICATION_SQL` (`pubname`), `FIND_SUBSCRIPTION_SQL` (`subname` + `subdbid` = bağlı veritabanı).
+- **Silme:** Subscription'da diyalog "Slotu bırakarak sil" kutusu gösterir (`keepSlot`); Publication ve Subscription'da CASCADE seçeneği yoktur.
+- **Açılır listeler:** yeni istek yoktur. Publication tabloları `tables` (+ kolon listesi için `table_columns`), şemalar (`schemas`) ve roller mevcut isteklerdir; Subscription yayın adları uzak sunucudadır (serbest liste).
+
+### 15.6 Yükleyiciler ve okuma izni
+
+- Publication: `load` ve `load_in` desteklenir. **Subscription yalnız havuzlu `load`** (tek `mgr.run`; 42501 yedeği çağıranın transaction'ını bozabileceği için `load_in` desteklenmez: `Invalid(SUBSCRIPTION_LOAD_IN_MSG)`).
+- Subscription sütunları `has_column_privilege` ile ölçülür; okunamayan zorunlu sütun varsa `Invalid(SUBSCRIPTION_PRIVILEGE_MSG)`. **PG 10–13'te kısıtlı rol** `subsynccommit` ve `oid`'i okuyamaz → diyalog **satır içi yetki hatası** gösterir (toast yok); **Plan 38 Inspector nesneyi yine gösterir** (istatistik yedeği). **PG 14+:** `oid` ve modellenen seçenekler okunur, `subconninfo` okunamıyorsa abonelik düzenlenebilir kalır (`connectionMasked`/`passwordSet = null`).
+- `SUB_BY_STATS` yedeği (oid süzgeci 42501 verince `pg_stat_subscription` ad eşlemesi) yalnız sütun yetkileri **elle** verildiğinde devreye girer; Docker `subscription_read_permissions` ile `GRANT SELECT (subsynccommit)` + `REVOKE SELECT (oid)` senaryosunu sınar. Ad başka veritabanında da varsa eşleşme yoktur → `NotFound("subscription")`.
+
+### 15.7 İpuçları (gerçek SQLSTATE'ler; kod her zaman hatadan okunur)
+
+| SQLSTATE | Durum | İpucu |
+|---|---|---|
+| `42501` | `CREATE SUBSCRIPTION` | `SUBSCRIPTION_SUPERUSER_HINT` |
+| `42501` | `CREATE/ALTER PUBLICATION` + `FOR ALL TABLES` / `TABLES IN SCHEMA` | `PUBLICATION_SUPERUSER_HINT` (`FOR TABLE` genel `PRIVILEGE_HINT`) |
+| `42601` (PG 10–13) / `55000` (PG 14+) | **devre dışı** abonelikte `REFRESH PUBLICATION` | `SUBSCRIPTION_REFRESH_DISABLED_HINT` |
+| `XX000` (PG 10–13) / `08006` (PG 14+) | bağlanamayan **slotlu** `DROP SUBSCRIPTION` | `SUBSCRIPTION_DROP_CONNECT_HINT`: **`override_hint_for`** (spec §4.2: PG yeni sürümlerde kendi İngilizce ipucunu verir; XX000 genel kod olduğundan tür + ifade öneki birlikte aranır; çok satırlı libpq iletisinden kod ayrıştırılamaz) |
+| `0A000` (PG 10–12) | bölümlenmiş tabloyu `ADD TABLE ONLY` | `PUBLICATION_PARTITIONED_HINT`: **`override_hint_for`** (PG kendi İngilizce ipucunu verir; plan Karar 19 bunu `hint_for`'a koymuştu) |
+| `42710` | yinelenen yayın/abonelik, tablo zaten yayında | özel ipucu yok |
+
+`keepSlot` ile silme bağlanamayan abonelikte başarılı olur (slot yoktur).
+
+### 15.8 Test, bütçe, sınırlar ve kalan iş
+
+- **Testler:** Docker `crates/pgt-ddl/tests/pub_sub_roundtrip.rs` (Publication create/load/alter sabit noktası; Subscription transaction içi varyant `connect = false`; slot varyantı `wal_level = logical` ile; REFRESH ve slotlu DROP transaction dışı; `keepSlot` üçlüsü; okuma izinleri; `pub_sub_sqlstates_are_pinned`; `manager_defaults_created_and_secret_end_to_end`; `pub_sub_gates`), `tests/load_in.rs` (Publication `load == load_in`, Subscription `Invalid`), `tests/logging.rs` (`pub_sub_logging_is_secret_name_free`). Abonelik testleri `SUB_LOCK` ile serileşir, `cleanup_replication` ile temizlenir. Birim: `build/{publication,subscription}.rs` (+ insta anlık görüntüleri), `secret.rs`, `mask.rs`, `manager.rs`, `target.rs`.
+- **Ölçüm:** tam matris (PG 10–18, 9 sürüm, `-SkipPerf`, port tabanı 55600 kopyası) Task 7'de **`a335f7d` üzerinde 2075 geçti / 0 başarısız**; Task 8 yalnız belge değiştirdiğinden matris yeniden koşulmadı.
+- **Matris betiği:** `scripts/test-matrix.ps1`'e **`wal_level=logical`** (`max_replication_slots=20`, `max_wal_senders=20`) eklendi. **`-PortBase` hâlâ ayrı `fix/test-matrix-port-base` dalındadır**; matris bu makinede port tabanı 55600 olan bir kopyayla koşulur.
+- **Ana paket bütçesi:** ana paket **126,132 B**, başlangıç **153,805 B** (değişmedi). Plan 40'ın `ddl-kinds.ts`/menü kancası **adı konmuş telafi** ister.
+- **Son düzeltme turunda ele alınacak (bilinen sınırlar):**
+  - `PARTIAL_APPLY_HINT` yalnız **başarısız ifade** transaction dışıysa eklenir; create'te transaction dışı CREATE başarılı, ardından transaction içi COMMENT/OWNER başarısız olursa (`committed = 1`, `created` dolu) ipucu eklenmez. Kural `committed > 0` ve öncesinde transaction dışı ifade olacak biçimde gevşetilecek.
+  - `2F003` (PG 16+ parolasız dizge) için kural ipucu yok.
+  - `XX000` ipucu metni "Yayıncıya bağlanılamadı" der; XX000 slot bırakılamaması gibi başka nedenleri de kapsar ("bağlanılamadı ya da slot bırakılamadı" olacak).
+  - `42501` + `FOR ALL TABLES` eşleşmesi metin aramasıdır ve fazla geniştir; daraltılacak.
+- **Diğer bilinen sınırlar:** `find_created` PG 10–13'te kısıtlı rol için `None` döner (en iyi çaba); REFRESH-devre-dışı ipucu Docker'da **ulaşılamaz** (üretici alan hatası ve nesne denetimi yönetici yolunu önce kapatır; yalnız birim düzeyinde sabit); tablo eşitleme (tablesync) slotları yayıncıda kalabilir; aynı kümede `createSlot = true` askıda kalır (uyarı vardır); bağlantı dizgesi kısmi düzenlenemez; `two_phase` yalnız create'te; `ALTER SUBSCRIPTION … SKIP` ve `ADD/DROP PUBLICATION` yoktur; yetkiler (`GRANT`) Plan 20 matrisinde yoktur; çoğaltma izleme backlog'dadır.
