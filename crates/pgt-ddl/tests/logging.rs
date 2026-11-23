@@ -6,7 +6,7 @@ mod common;
 use std::io::Write;
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
-use common::{cleanup, cleanup_cluster, cleanup_in, cluster_name, guarded, servers, setup, setup_in};
+use common::{RT_PREFIX, cleanup, cleanup_cluster, cleanup_in, cleanup_replication, cluster_name, guarded, servers, setup, setup_in};
 use pgt_core::config::ServerConfig;
 use pgt_core::registry::Registry;
 use pgt_core::testing::TestServer;
@@ -900,4 +900,126 @@ async fn fdw_logging_body(ts: TestServer) {
     let r = run(create(ObjectDef::ForeignServer(srv(&format!("{FDW_NAME}_pg"), "postgres_fdw"))), Some(FDW_MARKER)).await;
     let Ok(ApplyOutcome::Failed { sqlstate, .. }) = r else { panic!("HV00D bekleniyordu") };
     assert_eq!(sqlstate.as_deref(), Some("HV00D"));
+}
+
+// ================================================================================================================
+// Plan 39b: Publication / Subscription — gizli bağlantı dizgesi, ad, süzgeç ve maske günlüğe girmez
+// ================================================================================================================
+
+/// Bu ikilideki tek abonelik testi: `pub_sub_roundtrip.rs`'in `SUB_LOCK`'u süreç genelidir ve test ikilileri sırayla
+/// koşar; burada da kilit (gövde + temizlik boyunca) aynı kuralı belgeler.
+static SUB_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+#[tokio::test]
+async fn pub_sub_logging_is_secret_name_free() {
+    let buf = capture();
+    let _lock = SUB_LOCK.lock().await;
+    for ts in servers() {
+        guarded(pub_sub_logging_body(ts.clone()), cleanup_replication(&ts, RT_PREFIX, &["m_logps"])).await;
+        let out = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
+        // Yalnız tür/işlem/sayı/kod (metin yazdırılmaz: sızıntı varsa iletiyle yayılmasın).
+        for marker in ["DDL uygulandı", "DDL uygulanamadı", "Publication", "Subscription", "42710"] {
+            assert!(out.contains(marker), "günlükte {marker:?} yok");
+        }
+        // Gizli işaret, ad/slot adı, süzgeç/yorum değeri ve maskeli bağlantı parçası.
+        for secret in [FDW_MARKER, FDW_NAME, FDW_VALUE, "host=127.0.0.1 port="] {
+            assert!(!out.contains(secret), "günlükte {secret:?} var");
+        }
+        if let Some(p) = ts.password.as_deref().filter(|p| !p.is_empty()) {
+            assert!(!out.contains(p), "günlükte parola var");
+        }
+    }
+}
+
+async fn pub_sub_logging_body(ts: TestServer) {
+    cleanup_replication(&ts, RT_PREFIX, &["m_logps"]).await;
+    let env = setup(&ts, "m_logps").await;
+    let (dm, _dir) = manager(&ts.config, env.mgr.clone());
+    let (server, db, v) = (env.server, env.db_oid, env.version);
+    let run = |req: PlanRequest, password: Option<String>| {
+        let dm = &dm;
+        async move {
+            let hash = dm.preview(server, db, &req).await.unwrap().hash;
+            let o = ApplyOptions { confirmed: true, password: password.as_deref().map(secret), ..opts(&hash) };
+            dm.apply(server, db, &req, o).await
+        }
+    };
+    let table = format!("{FDW_NAME}_t");
+    env.sql(&format!("CREATE TABLE {table} (id int PRIMARY KEY, v text)")).await;
+    let p = PublicationDef {
+        name: format!("{FDW_NAME}_pub"),
+        owner: None,
+        all_tables: false,
+        tables: vec![PublicationTable {
+            schema: "public".into(),
+            name: table,
+            columns: None,
+            // PG 15+: süzgeç değeri SQL metnindedir (günlüğe girmemeli).
+            row_filter: (v >= 150000).then(|| format!("v <> '{FDW_VALUE}'")),
+        }],
+        schemas: vec![],
+        publish: PublishOps { insert: true, update: true, delete: true, truncate: v >= 110000 },
+        via_partition_root: false,
+        publish_generated_columns: None,
+        comment: Some(FDW_VALUE.into()),
+        editable: true,
+        unsupported: vec![],
+    };
+    let r = run(create(ObjectDef::Publication(p.clone())), None).await;
+    assert!(matches!(r, Ok(ApplyOutcome::Applied { .. })), "yayın uygulanmalıydı");
+    // Yinelenen yayın (42710; PG iletisi adı içerir).
+    let r = run(create(ObjectDef::Publication(p.clone())), None).await;
+    let Ok(ApplyOutcome::Failed { sqlstate, .. }) = r else { panic!("42710 bekleniyordu") };
+    assert_eq!(sqlstate.as_deref(), Some("42710"));
+
+    // Abonelik: bağlanmadan, slot adlı (ad işaretli), devre dışı; bağlantı dizgesi gizli değer.
+    let conn = format!("host=127.0.0.1 port=1 dbname={FDW_NAME} user={FDW_NAME} password={FDW_MARKER}");
+    let sub = SubscriptionDef {
+        name: format!("{FDW_NAME}_sub"),
+        owner: None,
+        connection: PasswordChange::Set,
+        connection_masked: None,
+        password_set: None,
+        publications: vec![p.name.clone()],
+        enabled: false,
+        slot_name: Some(format!("{FDW_NAME}_slot")),
+        no_slot: false,
+        create_slot: false,
+        copy_data: false,
+        connect: false,
+        synchronous_commit: SubSyncCommit::Off,
+        binary: false,
+        streaming: if v >= 180000 { SubStreaming::Parallel } else { SubStreaming::Off },
+        two_phase: false,
+        disable_on_error: false,
+        origin: SubOrigin::Any,
+        password_required: true,
+        run_as_owner: false,
+        failover: false,
+        comment: Some(FDW_VALUE.into()),
+        editable: true,
+        unsupported: vec![],
+        refresh_publication: None,
+    };
+    let r = run(create(ObjectDef::Subscription(sub.clone())), Some(conn.clone())).await;
+    assert!(matches!(r, Ok(ApplyOutcome::Applied { .. })), "abonelik uygulanmalıydı");
+    // Yinelenen abonelik (42710; gizli plan).
+    let r = run(create(ObjectDef::Subscription(sub.clone())), Some(conn.clone())).await;
+    let Ok(ApplyOutcome::Failed { sqlstate, .. }) = r else { panic!("42710 bekleniyordu") };
+    assert_eq!(sqlstate.as_deref(), Some("42710"));
+    // Yükle (maske tanımda) → CONNECTION değiştir → keepSlot ile sil.
+    let sql = "SELECT s.oid FROM pg_subscription s WHERE s.subname = $1::text \
+               AND s.subdbid = (SELECT d.oid FROM pg_database d WHERE d.datname = current_database())";
+    let oid: u32 = env.admin.query_one(sql, &[&sub.name]).await.unwrap().get(0);
+    let object = ObjectRef { kind: ObjectKind::Subscription, oid };
+    let l = dm.load(server, db, object).await.unwrap();
+    let ObjectDef::Subscription(x) = &l else { panic!("abonelik bekleniyordu") };
+    assert!(x.connection_masked.as_deref().is_some_and(|m| m.contains("host=127.0.0.1 port=")), "maske tanımda olmalı");
+    let new = ObjectDef::Subscription(SubscriptionDef { connection: PasswordChange::Set, ..x.clone() });
+    let r = run(PlanRequest::Alter { object, old: l.clone(), new }, Some(conn.clone())).await;
+    assert!(matches!(r, Ok(ApplyOutcome::Applied { .. })), "CONNECTION uygulanmalıydı");
+    let l = dm.load(server, db, object).await.unwrap();
+    let drop = PlanRequest::Drop { object, def: l, cascade: false, force: false, concurrently: false, keep_slot: true };
+    let r = run(drop, None).await;
+    assert!(matches!(r, Ok(ApplyOutcome::Applied { .. })), "silme uygulanmalıydı");
 }

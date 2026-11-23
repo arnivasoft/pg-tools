@@ -16,6 +16,10 @@
 //!
 //! **Gizlilik:** ayırt edici işaret `pgt_gizli_parola_7f3` ve matris kapsayıcısının gerçek parolası yüklenen tanımda,
 //! önizlemede, `Debug`/JSON çıktısında, hata yükünde ve yakalanan `tracing` çıktısında bulunmaz.
+//!
+//! **Task 7 (yönetici entegrasyonu):** varsayılanlar, `find_created` (iki tür, doğru oid), gizli bağlantı dizgesinin
+//! uçtan uca yolu (önizleme → kapı → somutlaştırma → uygulama; sunucu iletileri ve hata yükü sabit), kapılar (kilit,
+//! onay, üretim etiketi, bayat tanım, değişen bağlantı maskesi, salt okunur) ve ipuçları (gözlenen SQLSTATE'ler).
 
 mod common;
 
@@ -25,11 +29,17 @@ use std::time::{Duration, Instant};
 
 use common::{Env, cleanup_in, cleanup_replication, db_message, db_name_in, guarded, loopback_conninfo, servers, setup_in, wal_logical};
 use pgt_core::Error;
+use pgt_core::config::ServerConfig;
 use pgt_core::connection::{ConnectionManager, SessionProfile, Target};
 use pgt_core::registry::Registry;
 use pgt_core::testing::{TestServer, admin_client};
 use pgt_ddl::build;
+use pgt_ddl::error_codes::{PASSWORD_NOT_USED, SECRET_CONNECTION_MISSING, SECRET_FAILURE_MESSAGE, SECRET_MESSAGE_HIDDEN};
 use pgt_ddl::load::{SUBSCRIPTION_LOAD_IN_MSG, SUBSCRIPTION_PRIVILEGE_MSG};
+use pgt_ddl::manager::{
+    PUBLICATION_PARTITIONED_HINT, PUBLICATION_SUPERUSER_HINT, READ_ONLY_PREFIX, SUBSCRIPTION_DROP_CONNECT_HINT,
+    SUBSCRIPTION_SUPERUSER_HINT,
+};
 use pgt_ddl::*;
 use tokio_postgres::Client;
 use uuid::Uuid;
@@ -234,10 +244,18 @@ struct Fx {
 }
 
 fn fx(env: &Env, ts: &TestServer) -> Fx {
+    fx_with(env.mgr.clone(), ts.config.clone(), false, None)
+}
+
+/// Kayıttaki koruma bayraklarıyla (salt okunur kilit, üretim etiketi) yönetici; `mgr`/`config` başka rolle bağlı
+/// yönetici için de kullanılır.
+fn fx_with(mgr: Arc<ConnectionManager>, mut config: ServerConfig, locked: bool, label: Option<&str>) -> Fx {
     let dir = tempfile::tempdir().unwrap();
     let mut registry = Registry::load(dir.path().join("servers.json")).unwrap().registry;
-    registry.upsert(ts.config.clone()).unwrap();
-    Fx { dm: DdlManager::new(env.mgr.clone(), Arc::new(RwLock::new(registry))), _dir: dir }
+    config.read_only_lock = locked;
+    config.label = label.map(str::to_string);
+    registry.upsert(config).unwrap();
+    Fx { dm: DdlManager::new(mgr, Arc::new(RwLock::new(registry))), _dir: dir }
 }
 
 impl Fx {
@@ -267,6 +285,21 @@ impl Fx {
             ApplyOutcome::Applied { created, .. } => created,
             out => panic!("{label}: uygulanmalıydı: {out:?}"),
         }
+    }
+
+    /// Önizleme hash'iyle, onaysız ve değersiz uygulama denemesi; `edit` seçenekleri değiştirir. Kapı reddi `Err` döner.
+    async fn try_apply(&self, server: Uuid, db: u32, req: &PlanRequest, edit: impl FnOnce(&mut ApplyOptions)) -> pgt_core::Result<ApplyOutcome> {
+        let view = self.dm.preview(server, db, req).await.unwrap();
+        let mut opts = ApplyOptions {
+            apply_id: Uuid::new_v4(),
+            lock_timeout_ms: 5000,
+            expected_hash: view.hash.clone(),
+            confirmed: false,
+            confirmed_production: false,
+            password: None,
+        };
+        edit(&mut opts);
+        self.dm.apply(server, db, req, opts).await
     }
 
     /// Başarısız uygulama: (sqlstate, failed_index, committed).
@@ -560,8 +593,8 @@ async fn pair(ts: &TestServer, sub_tag: &str, pub_tag: &str) -> (Env, Env) {
 async fn create_sub(f: &Fx, env: &Env, ts: &TestServer, d: &SubscriptionDef, conninfo: &str, label: &str) -> (u32, ObjectDef) {
     let created = f.applied(env, ts, &create_req(ObjectDef::Subscription(d.clone())), Some(conninfo), label).await;
     let oid = sub_oid(env, &d.name).await;
-    // `find_created` Task 7'de bağlanır; bulunursa doğru oid olmalı.
-    assert!(created.is_none_or(|c| c == ObjectRef { kind: ObjectKind::Subscription, oid }), "{label}: created {created:?}");
+    // `find_created` (Task 7): bağlı veritabanındaki abonelik, doğru oid (testler süper kullanıcıyla: okuma izni var).
+    assert_eq!(created, Some(ObjectRef { kind: ObjectKind::Subscription, oid }), "{label}");
     let l = load_ok(env, ObjectKind::Subscription, oid).await;
     assert_def_clean(&l, ts, label);
     assert_eq!(norm(&l), norm(&ObjectDef::Subscription(loaded_sub(env, d, conninfo))), "{label}");
@@ -823,7 +856,7 @@ async fn column_exists(c: &Client, col: &str) -> bool {
 }
 
 async fn permission_body(ts: TestServer) {
-    cleanup_replication(&ts, PFX, &["perm"]).await;
+    cleanup_replication(&ts, PFX, &["perm", "perm2"]).await;
     let env = setup_in(&ts, PFX, "perm").await;
     let f = fx(&env, &ts);
     let v = env.version;
@@ -879,29 +912,64 @@ async fn permission_body(ts: TestServer) {
     );
     assert!(!readable(limited, "subconninfo").await, "subconninfo kısıtlı role kapalı olmalı");
 
-    let r = load(&mgr, config.id, env.db_oid, ObjectRef { kind: ObjectKind::Subscription, oid }).await;
-    if !required_ok {
+    // Varsayılan yetkilerle sürüm beklentisi (Task 6 gözlemi; `has_column_privilege`'den bağımsız sabit): PG 10–13'te
+    // `subsynccommit` herkese açık değildir → `Invalid`; PG 14+'ta modellenen tüm sütunlar (subconninfo hariç) açıktır
+    // → düzenlenebilir.
+    let object = ObjectRef { kind: ObjectKind::Subscription, oid };
+    let r = load(&mgr, config.id, env.db_oid, object).await;
+    if v < 140000 {
+        assert!(!required_ok, "PG {}: subsynccommit kısıtlı role kapalı olmalı", v / 10_000);
         let e = r.unwrap_err();
         assert!(matches!(&e, Error::Invalid(m) if m == SUBSCRIPTION_PRIVILEGE_MSG), "{e:?}");
-        return;
-    }
-    let r = r.unwrap_or_else(|e| panic!("kısıtlı yükleme: {e:?}"));
-    assert_def_clean(&r, &ts, "kısıtlı yükleme");
-    let x = sb(&r);
-    assert_eq!((x.connection_masked.as_deref(), x.password_set), (None, None), "subconninfo okunamıyor");
-    assert_eq!(x.name, "pgt_perm");
-    if options_ok {
-        assert!(x.editable && x.unsupported.is_empty(), "{x:?}");
-        // Okunamayan subconninfo düzenlemeyi engellemez: süper kullanıcı yüklemesiyle bağlantı dışı alanlar aynı.
-        let su = sb(&l);
-        assert_eq!(SubscriptionDef { connection_masked: None, password_set: None, ..su }, x);
-        assert_noop(&env, &r);
     } else {
-        assert_eq!((x.editable, x.unsupported.as_slice()), (false, &["abonelik seçenekleri okunamadı (yetki)".to_string()][..]));
+        assert!(required_ok && options_ok, "PG {}: modellenen sütunlar okunabilir olmalı", v / 10_000);
+        let r = r.unwrap_or_else(|e| panic!("kısıtlı yükleme: {e:?}"));
+        assert_limited_load(&env, &ts, &l, &r);
     }
+    // `find_created` okuma iznine uyar: PG 10–13'te kısıtlı rol `oid`'i okuyamaz (42501 → en iyi çaba `None`).
+    let find = "SELECT s.oid FROM pg_subscription s WHERE s.subname = $1::text                 AND s.subdbid = (SELECT d.oid FROM pg_database d WHERE d.datname = current_database())";
+    let found = limited.query_opt(find, &[&"pgt_perm"]).await;
+    eprintln!("PG {}: kısıtlı rolle FIND_SUBSCRIPTION_SQL → {}", v / 10_000, if found.is_ok() { "okunur" } else { "42501" });
+    assert_eq!(found.is_ok(), oid_readable, "oid okunabilirliği ile arama uyumlu");
+
+    // `SUB_BY_STATS` yedeği (Karar 16): `oid` okunamaz, zorunlu sütunlar okunur. Sütun yetkileri yalnız bu test
+    // veritabanının `pg_class` satırında değişir (paylaşılan katalogun ACL'si veritabanına özgüdür; veritabanı silinince
+    // gider). PG 10–13: rol `subsynccommit`'i okuyamaz → verilir; PG 12+ `oid` sıradan sütundur, açıksa geri alınır.
+    if v < 140000 {
+        env.sql(&format!("GRANT SELECT (subsynccommit) ON pg_catalog.pg_subscription TO {}", env.role)).await;
+    }
+    if oid_readable {
+        env.sql("REVOKE SELECT (oid) ON pg_catalog.pg_subscription FROM PUBLIC").await;
+    }
+    assert!(!readable(limited, "oid").await, "oid okunamamalı");
+    for c in required {
+        assert!(readable(limited, c).await, "{c} okunabilmeli");
+    }
+    let e = limited.query("SELECT s.oid FROM pg_catalog.pg_subscription s", &[]).await.unwrap_err();
+    assert_eq!(e.code().map(|c| c.code()), Some("42501"), "oid süzgeci 42501 vermeli (yedek yol)");
+    let r = load(&mgr, config.id, env.db_oid, object).await.unwrap_or_else(|e| panic!("yedek yükleme: {e:?}"));
+    assert_limited_load(&env, &ts, &l, &r);
+    // Ad başka veritabanında da varsa yedek eşleşmez → NotFound (yanlış nesne yüklenmez).
+    let other = setup_in(&ts, PFX, "perm2").await;
+    other.sql("CREATE SUBSCRIPTION pgt_perm CONNECTION 'host=127.0.0.1 port=1 dbname=x user=u' PUBLICATION p WITH (connect = false, slot_name = NONE)").await;
+    let e = load(&mgr, config.id, env.db_oid, object).await.unwrap_err();
+    assert!(matches!(&e, Error::NotFound(m) if m == "subscription"), "{e:?}");
+    // Süper kullanıcı oid süzgeciyle yine doğru aboneliği yükler.
+    assert_eq!(load_ok(&env, ObjectKind::Subscription, oid).await, l);
 }
 
-docker_test_sub!(subscription_read_permissions, permission_body, ["perm"]);
+/// Kısıtlı rolün yüklemesi: subconninfo okunamaz (maske/parola durumu `None`), tanım düzenlenebilir ve bağlantı dışı
+/// alanlar süper kullanıcı yüklemesine eşit; sabit nokta.
+fn assert_limited_load(env: &Env, ts: &TestServer, su: &ObjectDef, r: &ObjectDef) {
+    assert_def_clean(r, ts, "kısıtlı yükleme");
+    let x = sb(r);
+    assert_eq!((x.connection_masked.as_deref(), x.password_set), (None, None), "subconninfo okunamıyor");
+    assert!(x.editable && x.unsupported.is_empty(), "{x:?}");
+    assert_eq!(SubscriptionDef { connection_masked: None, password_set: None, ..sb(su) }, x);
+    assert_noop(env, r);
+}
+
+docker_test_sub!(subscription_read_permissions, permission_body, ["perm", "perm2"]);
 
 // ================================================================================================================
 // SQLSTATE sabitleme (Task 7 ipuçları)
@@ -958,9 +1026,12 @@ async fn sqlstate_body(ts: TestServer) {
     // Gözlenen: PG 10–13 kodsuz (XX000), PG 14+ 08006.
     let expected = if v < 140000 { "XX000" } else { "08006" };
     assert_eq!(c, expected, "{m}");
+    // Yönetici yolu (Task 7): kod hatadan okunur; gizli plan değil → PG iletisi korunur; Türkçe ipucu PG'ninkinin yerine.
     let out = f.apply(&env, &ts, &drop_req(ObjectKind::Subscription, oid, &l, false), None).await;
-    let ApplyOutcome::Failed { sqlstate: code, .. } = &out else { panic!("Failed bekleniyordu: {out:?}") };
-    assert_eq!(code.as_deref(), Some(expected));
+    let ApplyOutcome::Failed { sqlstate: code, error, committed, .. } = &out else { panic!("Failed bekleniyordu: {out:?}") };
+    assert_eq!((code.as_deref(), *committed), (Some(expected), 0));
+    assert!(error.message != SECRET_FAILURE_MESSAGE && !error.message.is_empty(), "PG iletisi korunmalı");
+    assert_eq!(error.hint.as_deref(), Some(SUBSCRIPTION_DROP_CONNECT_HINT));
     f.applied(&env, &ts, &drop_req(ObjectKind::Subscription, oid, &l, true), None, "ghost keepSlot").await;
     assert!(try_load(&env, ObjectKind::Subscription, oid).await.is_err());
 
@@ -970,10 +1041,313 @@ async fn sqlstate_body(ts: TestServer) {
         let e = env.try_sql("ALTER PUBLICATION pgt_pp ADD TABLE ONLY public.pt").await.unwrap_err();
         eprintln!("PG {major}: bölümlenmiş ADD TABLE ONLY → {}", sqlstate(&e));
         assert_eq!(sqlstate(&e), "0A000", "{e}");
+        // Yönetici yolu: PG'nin İngilizce ipucunun yerine Türkçe ipucu (`override_hint_for`).
+        let pp = pub_oid(&env, "pgt_pp").await;
+        let l = load_ok(&env, ObjectKind::Publication, pp).await;
+        let new = ObjectDef::Publication(PublicationDef { tables: vec![ptable("pt")], ..pb(&l) });
+        let out = f.apply(&env, &ts, &alter_req(ObjectKind::Publication, pp, &l, new), None).await;
+        let ApplyOutcome::Failed { sqlstate: code, error, .. } = &out else { panic!("Failed bekleniyordu: {out:?}") };
+        assert_eq!(code.as_deref(), Some("0A000"));
+        assert_eq!(error.hint.as_deref(), Some(PUBLICATION_PARTITIONED_HINT));
     }
 }
 
 docker_test_sub!(pub_sub_sqlstates_are_pinned, sqlstate_body, ["st"]);
+
+// ================================================================================================================
+// Yönetici entegrasyonu (Task 7): varsayılanlar, find_created, gizli bağlantı uçtan uca, ipuçları
+// ================================================================================================================
+
+/// Kapı reddinin (kod, ileti) çifti.
+fn code_of(r: &pgt_core::Result<ApplyOutcome>) -> (String, String) {
+    match r {
+        Err(e) => {
+            let p = ddl_payload(e);
+            (p.code, p.message)
+        }
+        Ok(o) => panic!("kapı reddi bekleniyordu: {o:?}"),
+    }
+}
+
+/// Test rolüne giriş izni ve rastgele parola verip (değer yazdırılmaz) ayrı `ConnectionManager` ile bağlanan yönetici;
+/// rol süper kullanıcı değildir. Dönen kimlik bu yöneticinin sunucu kimliğidir.
+async fn limited_fx(env: &Env, ts: &TestServer) -> (Fx, Uuid) {
+    let pw = format!("Pw{}", Uuid::new_v4().simple());
+    env.sql(&format!("ALTER ROLE {} LOGIN PASSWORD {}", env.role, quote_literal(&pw))).await;
+    let mut config = ts.config.clone();
+    config.id = Uuid::new_v4();
+    config.username = env.role.clone();
+    let mgr = Arc::new(ConnectionManager::new());
+    mgr.connect(config.clone(), Some(pw)).await.expect("test rolüyle bağlanılamadı");
+    let id = config.id;
+    (fx_with(mgr, config, false, None), id)
+}
+
+async fn exists(env: &Env, catalog: &str, column: &str, name: &str) -> bool {
+    let sql = format!("SELECT 1 FROM pg_catalog.{catalog} WHERE {column}::text = $1::text");
+    !env.admin.query(&sql, &[&name]).await.unwrap().is_empty()
+}
+
+async fn manager_body(ts: TestServer) {
+    cleanup_replication(&ts, PFX, &["mg"]).await;
+    let env = setup_in(&ts, PFX, "mg").await;
+    let f = fx(&env, &ts);
+    let v = env.version;
+    let (server, db) = (env.server, env.db_oid);
+
+    // Varsayılanlar (sürüm bağlamlı: PG 11+ truncate, PG 18 gencols ve `streaming = parallel`); bağlam yasak.
+    let d = f.dm.defaults(server, db, ObjectKind::Publication, CreateContext::default(), None).await.unwrap();
+    let gencols = (v >= 180000).then_some(PublishGeneratedColumns::Excluded);
+    assert_eq!(d, ObjectDef::Publication(PublicationDef { publish_generated_columns: gencols, ..publication(v, "") }));
+    assert_eq!(pb(&d).publish.truncate, v >= 110000);
+    let d = f.dm.defaults(server, db, ObjectKind::Subscription, CreateContext::default(), None).await.unwrap();
+    assert_eq!(d, ObjectDef::Subscription(subscription(v, "", &[])));
+    assert_eq!(sb(&d).streaming == SubStreaming::Parallel, v >= 180000);
+    assert_eq!(sb(&d).connection, PasswordChange::Set);
+    let public = env.schema_oid("public").await;
+    for kind in [ObjectKind::Publication, ObjectKind::Subscription] {
+        let c = CreateContext { schema_oid: Some(public), table_oid: None, parent_oid: None };
+        let e = f.dm.defaults(server, db, kind, c, None).await.unwrap_err();
+        assert!(matches!(&e, Error::Invalid(_)), "{e:?}");
+        assert_eq!(ddl_payload(&e).code, "invalid", "kodsuz");
+    }
+
+    // Publication create → `created` doğru oid; yeniden adlandırma → aynı oid; kimlik değişmeyen alter → `None`.
+    env.sql("CREATE TABLE t (id int PRIMARY KEY)").await;
+    let req = create_req(ObjectDef::Publication(PublicationDef { tables: vec![ptable("t")], ..publication(v, "pgt_mg_p") }));
+    let created = f.applied(&env, &ts, &req, None, "publication create").await;
+    let p_oid = pub_oid(&env, "pgt_mg_p").await;
+    assert_eq!(created, Some(ObjectRef { kind: ObjectKind::Publication, oid: p_oid }));
+    let l = load_ok(&env, ObjectKind::Publication, p_oid).await;
+    let new = ObjectDef::Publication(PublicationDef { name: "pgt_mg_p2".into(), ..pb(&l) });
+    let created = f.applied(&env, &ts, &alter_req(ObjectKind::Publication, p_oid, &l, new), None, "publication rename").await;
+    assert_eq!(created, Some(ObjectRef { kind: ObjectKind::Publication, oid: p_oid }));
+    let l = load_ok(&env, ObjectKind::Publication, p_oid).await;
+    let new = ObjectDef::Publication(PublicationDef { comment: s("yorum"), ..pb(&l) });
+    assert_eq!(f.applied(&env, &ts, &alter_req(ObjectKind::Publication, p_oid, &l, new), None, "publication yorum").await, None);
+    // Gizli ifadesiz planda değer → PASSWORD_NOT_USED.
+    let plain = create_req(ObjectDef::Publication(publication(v, "pgt_mg_x")));
+    let r = f.try_apply(server, db, &plain, |o| o.password = Some(to_secret(MARKER))).await;
+    assert!(matches!(&r, Err(Error::Invalid(m)) if m == PASSWORD_NOT_USED), "{r:?}");
+
+    // Subscription create uçtan uca: bağlantı dizgesinin tamamı `ApplyOptions.password` ile gelir, yalnız çalıştırma
+    // listesinde somutlaşır → Applied, `created` doğru oid, yüklenen maske verilen dizgenin maskesi. PG'nin
+    // `connect = false` WARNING'i (gizli plan) sabit metne iner.
+    let conn = format!("host=127.0.0.1 port=1 dbname=x user=u password={MARKER}");
+    let out = f.apply(&env, &ts, &create_req(ObjectDef::Subscription(offline(v, "pgt_mg_s", &["p"]))), Some(&conn)).await;
+    let ApplyOutcome::Applied { created, messages, .. } = &out else { panic!("uygulanmalıydı: {out:?}") };
+    let s_oid = sub_oid(&env, "pgt_mg_s").await;
+    assert_eq!(*created, Some(ObjectRef { kind: ObjectKind::Subscription, oid: s_oid }));
+    assert!(messages.iter().any(|m| m.code.as_deref() == Some("01000")), "connect = false WARNING'i toplanmalı");
+    for m in messages {
+        assert_eq!((m.message.as_str(), m.detail.as_deref(), m.hint.as_deref()), (SECRET_MESSAGE_HIDDEN, None, None));
+    }
+    let l = load_ok(&env, ObjectKind::Subscription, s_oid).await;
+    assert_def_clean(&l, &ts, "yüklenen abonelik");
+    assert_eq!(sb(&l).connection_masked, Some(pgt_catalog::mask::conninfo_mask_state(&conn).0));
+    // Değer verilmezse: `role_password_missing` kodu, SECRET_CONNECTION_MISSING iletisi.
+    let again = create_req(ObjectDef::Subscription(offline(v, "pgt_mg_x", &["p"])));
+    let (code, message) = code_of(&f.try_apply(server, db, &again, |_| {}).await);
+    assert_eq!((code.as_str(), message.as_str()), ("role_password_missing", SECRET_CONNECTION_MISSING));
+    // Bağlantısı değişmeyen alter planında değer → PASSWORD_NOT_USED.
+    let comment = alter_req(ObjectKind::Subscription, s_oid, &l, ObjectDef::Subscription(SubscriptionDef { comment: s("c"), ..sb(&l) }));
+    let r = f.try_apply(server, db, &comment, |o| (o.confirmed, o.password) = (true, Some(to_secret(&conn)))).await;
+    assert!(matches!(&r, Err(Error::Invalid(m)) if m == PASSWORD_NOT_USED), "{r:?}");
+    assert!(!exists(&env, "pg_subscription", "subname", "pgt_mg_x").await && !exists(&env, "pg_publication", "pubname", "pgt_mg_x").await);
+    assert_eq!(load_ok(&env, ObjectKind::Subscription, s_oid).await, l, "reddedilen planlar hiçbir şey yazmamalı");
+    // Yeniden adlandırma → aynı oid.
+    let new = ObjectDef::Subscription(SubscriptionDef { name: "pgt_mg_s2".into(), ..sb(&l) });
+    let created = f.applied(&env, &ts, &alter_req(ObjectKind::Subscription, s_oid, &l, new), None, "subscription rename").await;
+    assert_eq!(created, Some(ObjectRef { kind: ObjectKind::Subscription, oid: s_oid }));
+
+    // Event trigger ifade metnini (`current_query()`, bağlantı dizgesi dahil) NOTICE olarak yankılar: gizli planda
+    // (create ve CONNECTION alter) iletiler sabit metne iner; gizli olmayan planda olduğu gibi kalır.
+    env.sql(
+        "CREATE FUNCTION public.pgt_echo() RETURNS event_trigger LANGUAGE plpgsql AS \
+         $$BEGIN RAISE NOTICE 'q: %', current_query(); END$$; \
+         CREATE EVENT TRIGGER pgt_echo ON ddl_command_end EXECUTE PROCEDURE public.pgt_echo()",
+    )
+    .await;
+    let out = f.apply(&env, &ts, &create_req(ObjectDef::Subscription(offline(v, "pgt_mg_e", &["p"]))), Some(&conn)).await;
+    let ApplyOutcome::Applied { messages, .. } = &out else { panic!("uygulanmalıydı: {out:?}") };
+    assert!(messages.iter().any(|m| m.code.as_deref() == Some("00000")), "event trigger iletisi toplanmalıydı");
+    assert!(messages.iter().all(|m| m.message == SECRET_MESSAGE_HIDDEN && m.detail.is_none() && m.hint.is_none()));
+    let l = load_ok(&env, ObjectKind::Subscription, s_oid).await;
+    let req = alter_req(ObjectKind::Subscription, s_oid, &l, ObjectDef::Subscription(SubscriptionDef { connection: PasswordChange::Set, ..sb(&l) }));
+    let out = f.apply(&env, &ts, &req, Some(&conn)).await;
+    let ApplyOutcome::Applied { messages, .. } = &out else { panic!("uygulanmalıydı: {out:?}") };
+    assert!(!messages.is_empty() && messages.iter().all(|m| m.message == SECRET_MESSAGE_HIDDEN), "CONNECTION iletileri sabit");
+    let l = load_ok(&env, ObjectKind::Subscription, s_oid).await;
+    let req = alter_req(ObjectKind::Subscription, s_oid, &l, ObjectDef::Subscription(SubscriptionDef { comment: s("yorum"), ..sb(&l) }));
+    let out = f.apply(&env, &ts, &req, None).await;
+    let ApplyOutcome::Applied { messages, .. } = &out else { panic!("uygulanmalıydı: {out:?}") };
+    assert!(messages.iter().any(|m| m.message.starts_with("q: ")), "gizli olmayan planda ileti korunur");
+    env.sql("DROP EVENT TRIGGER pgt_echo").await;
+
+    // Süper kullanıcı olmayan rol (veritabanında CREATE yetkili): CREATE SUBSCRIPTION 42501 → ileti sabit, konum yok,
+    // kural ipucu; sonuçta işaret yok. FOR ALL TABLES yayını 42501 → yayın ipucu (gizli plan değil: PG iletisi korunur).
+    let dbname = db_name_in(&ts, PFX, "mg").await;
+    env.sql(&format!("GRANT CREATE ON DATABASE {dbname} TO {}", env.role)).await;
+    let (lim, lid) = limited_fx(&env, &ts).await;
+    let req = create_req(ObjectDef::Subscription(offline(v, "pgt_mg_np", &["p"])));
+    let out = lim
+        .try_apply(lid, db, &req, |o| o.password = Some(to_secret(&conn)))
+        .await
+        .unwrap_or_else(|e| panic!("kapı reddi: {e:?}"));
+    for text in [format!("{out:?}"), serde_json::to_string(&out).unwrap()] {
+        assert_clean(&text, &ts, "kısıtlı create sonucu");
+        assert!(!text.contains("host=127.0.0.1"), "bağlantı parçası sızdı");
+    }
+    let ApplyOutcome::Failed { sqlstate, position, committed, error, created, .. } = &out else { panic!("başarısız olmalıydı: {out:?}") };
+    assert_eq!((sqlstate.as_deref(), *position, *committed, created), (Some("42501"), None, 0, &None));
+    assert_eq!(
+        (error.message.as_str(), error.detail.as_deref(), error.hint.as_deref()),
+        (SECRET_FAILURE_MESSAGE, None, Some(SUBSCRIPTION_SUPERUSER_HINT))
+    );
+    assert!(!exists(&env, "pg_subscription", "subname", "pgt_mg_np").await);
+    let req = create_req(ObjectDef::Publication(PublicationDef { all_tables: true, ..publication(v, "pgt_mg_all") }));
+    let out = lim.try_apply(lid, db, &req, |_| {}).await.unwrap_or_else(|e| panic!("kapı reddi: {e:?}"));
+    let ApplyOutcome::Failed { sqlstate, error, .. } = &out else { panic!("başarısız olmalıydı: {out:?}") };
+    assert_eq!(sqlstate.as_deref(), Some("42501"));
+    assert!(error.message != SECRET_FAILURE_MESSAGE, "gizli plan değil: PG iletisi korunur");
+    assert_eq!(error.hint.as_deref(), Some(PUBLICATION_SUPERUSER_HINT));
+}
+
+docker_test_sub!(manager_defaults_created_and_secret_end_to_end, manager_body, ["mg"]);
+
+// ================================================================================================================
+// Kapılar (Task 7): kilit, onay, üretim etiketi, bayat tanım, değişen bağlantı maskesi, salt okunur
+// ================================================================================================================
+
+fn with_comment(d: &ObjectDef, c: &str) -> ObjectDef {
+    match d.clone() {
+        ObjectDef::Publication(x) => ObjectDef::Publication(PublicationDef { comment: s(c), ..x }),
+        ObjectDef::Subscription(x) => ObjectDef::Subscription(SubscriptionDef { comment: s(c), ..x }),
+        other => panic!("beklenmeyen tür: {other:?}"),
+    }
+}
+
+fn gate_opts() -> ApplyOptions {
+    ApplyOptions {
+        apply_id: Uuid::new_v4(),
+        lock_timeout_ms: 5000,
+        expected_hash: String::new(),
+        confirmed: true,
+        confirmed_production: true,
+        password: None,
+    }
+}
+
+async fn gates_body(ts: TestServer) {
+    cleanup_replication(&ts, PFX, &["gt"]).await;
+    let env = setup_in(&ts, PFX, "gt").await;
+    let f = fx(&env, &ts);
+    let v = env.version;
+    let (server, db) = (env.server, env.db_oid);
+    let conn = format!("host=127.0.0.1 port=1 dbname=x user=u password={MARKER}");
+    env.sql("CREATE TABLE t (id int PRIMARY KEY); CREATE TABLE u (id int PRIMARY KEY)").await;
+    env.sql("CREATE PUBLICATION pgt_gp FOR TABLE t").await;
+    env.sql("CREATE PUBLICATION pgt_gd").await;
+    // Etkin abonelik (DISABLE planı için): bağlanmadan, slot adıyla kurulur ve etkinleştirilir (işçi bağlanamaz; katalogda
+    // `subenabled = true`). Slot yayıncıda yoktur; ad temizlik önekindedir.
+    let gslot = slot(&env, "gt");
+    let create = format!("CREATE SUBSCRIPTION pgt_gs CONNECTION {} PUBLICATION p WITH (connect = false, slot_name = '{gslot}')", quote_literal(&conn));
+    env.sql(&create).await;
+    env.sql("ALTER SUBSCRIPTION pgt_gs ENABLE").await;
+    let (p_oid, d_oid, s_oid) = (pub_oid(&env, "pgt_gp").await, pub_oid(&env, "pgt_gd").await, sub_oid(&env, "pgt_gs").await);
+    let pl = load_ok(&env, ObjectKind::Publication, p_oid).await;
+    let pd = load_ok(&env, ObjectKind::Publication, d_oid).await;
+    let sl = load_ok(&env, ObjectKind::Subscription, s_oid).await;
+    assert!(sb(&sl).enabled);
+
+    // Kilitli sunucu: iki tür `locked` (değer ve onaylar verilse bile).
+    let locked = fx_with(env.mgr.clone(), ts.config.clone(), true, None);
+    let creates = [
+        (ObjectDef::Publication(publication(v, "pgt_g_lk")), None),
+        (ObjectDef::Subscription(offline(v, "pgt_g_lk", &["p"])), Some(conn.as_str())),
+    ];
+    for (def, secret) in creates {
+        let kind = def.kind();
+        let r = locked
+            .try_apply(server, db, &create_req(def), |o| {
+                (o.confirmed, o.confirmed_production) = (true, true);
+                o.password = secret.map(to_secret);
+            })
+            .await;
+        assert_eq!(code_of(&r).0, "locked", "{kind:?}");
+    }
+    assert!(!exists(&env, "pg_publication", "pubname", "pgt_g_lk").await && !exists(&env, "pg_subscription", "subname", "pgt_g_lk").await);
+
+    // Destructive: DROP PUBLICATION, DISABLE, `SET (publish)` ile işlem kapatma → `confirmation_required` (nesne kalır).
+    let mut ops = pb(&pl).publish;
+    ops.delete = false;
+    let destructive = [
+        drop_req(ObjectKind::Publication, p_oid, &pl, false),
+        alter_req(ObjectKind::Subscription, s_oid, &sl, ObjectDef::Subscription(SubscriptionDef { enabled: false, ..sb(&sl) })),
+        alter_req(ObjectKind::Publication, p_oid, &pl, ObjectDef::Publication(PublicationDef { publish: ops, ..pb(&pl) })),
+    ];
+    for req in &destructive {
+        let view = f.dm.preview(server, db, req).await.unwrap();
+        assert_eq!(view.risk, Risk::Destructive, "{:?}", view.statements);
+        assert_eq!(code_of(&f.try_apply(server, db, req, |_| {}).await).0, "confirmation_required");
+    }
+    assert_eq!(load_ok(&env, ObjectKind::Publication, p_oid).await, pl, "yayın değişmemeli");
+    assert_eq!(load_ok(&env, ObjectKind::Subscription, s_oid).await, sl, "abonelik değişmemeli");
+
+    // Üretim etiketli sunucu: DataLoss yok → Destructive yalnız genel onayla geçer (`production_confirmation_required`
+    // istenmez).
+    let prod = fx_with(env.mgr.clone(), ts.config.clone(), false, Some("Üretim"));
+    let req = drop_req(ObjectKind::Publication, d_oid, &pd, false);
+    assert_eq!(code_of(&prod.try_apply(server, db, &req, |_| {}).await).0, "confirmation_required");
+    let out = prod.try_apply(server, db, &req, |o| o.confirmed = true).await.unwrap_or_else(|e| panic!("onaylı silme: {e:?}"));
+    assert!(matches!(out, ApplyOutcome::Applied { .. }), "{out:?}");
+    assert!(try_load(&env, ObjectKind::Publication, d_oid).await.is_err(), "yayın silinmeliydi");
+
+    // Bayat `old`: başka oturumda tablo eklendi / synchronous_commit değişti → `plan_changed`.
+    env.sql("ALTER PUBLICATION pgt_gp ADD TABLE u").await;
+    env.sql("ALTER SUBSCRIPTION pgt_gs SET (synchronous_commit = 'local')").await;
+    let stale = [
+        alter_req(ObjectKind::Publication, p_oid, &pl, with_comment(&pl, "c")),
+        alter_req(ObjectKind::Subscription, s_oid, &sl, with_comment(&sl, "c")),
+    ];
+    for req in &stale {
+        assert_eq!(code_of(&f.try_apply(server, db, req, |o| o.confirmed = true).await).0, "plan_changed", "{req:?}");
+    }
+    // Bağlantı maskesi değişti (başka oturumda CONNECTION) → `plan_changed`; değerli CONNECTION planı da somutlaşmadan
+    // reddedilir.
+    let sl = load_ok(&env, ObjectKind::Subscription, s_oid).await;
+    let other = format!("host=127.0.0.1 port=2 dbname=x user=u password={MARKER}");
+    env.sql(&format!("ALTER SUBSCRIPTION pgt_gs CONNECTION {}", quote_literal(&other))).await;
+    let now = load_ok(&env, ObjectKind::Subscription, s_oid).await;
+    assert_ne!(sb(&now).connection_masked, sb(&sl).connection_masked, "maske değişmeli");
+    let comment = alter_req(ObjectKind::Subscription, s_oid, &sl, with_comment(&sl, "c"));
+    assert_eq!(code_of(&f.try_apply(server, db, &comment, |o| o.confirmed = true).await).0, "plan_changed");
+    let set = alter_req(ObjectKind::Subscription, s_oid, &sl, ObjectDef::Subscription(SubscriptionDef { connection: PasswordChange::Set, ..sb(&sl) }));
+    let r = f.try_apply(server, db, &set, |o| (o.confirmed, o.password) = (true, Some(to_secret(&conn)))).await;
+    assert_eq!(code_of(&r).0, "plan_changed");
+    assert_eq!(load_ok(&env, ObjectKind::Subscription, s_oid).await, now, "bağlantı değişmemeli");
+
+    // Salt okunur (eklentiye ait yayın taklidi; okunamayan abonelik seçenekleri taklidi): istemci tanımı
+    // `editable = false` → bağlantı ve nesne denetimi olmadan kodsuz `invalid`, sabit gerekçe.
+    let pl = load_ok(&env, ObjectKind::Publication, p_oid).await;
+    let ro_pub = ObjectDef::Publication(PublicationDef { editable: false, unsupported: vec!["EXTENSION zz_ext (eklentiye ait)".into()], ..pb(&pl) });
+    let ro_sub = ObjectDef::Subscription(SubscriptionDef { editable: false, unsupported: vec!["abonelik seçenekleri okunamadı (yetki)".into()], ..sb(&now) });
+    let cases = [
+        (ObjectKind::Publication, p_oid, ro_pub, "eklentiye ait"),
+        (ObjectKind::Subscription, s_oid, ro_sub, "abonelik seçenekleri okunamadı (yetki)"),
+    ];
+    for (kind, oid, def, reason) in cases {
+        for req in [alter_req(kind, oid, &def, with_comment(&def, "x")), drop_req(kind, oid, &def, kind == ObjectKind::Subscription)] {
+            let r = f.dm.apply(server, db, &req, gate_opts()).await;
+            let want = format!("{READ_ONLY_PREFIX}{reason}");
+            assert!(matches!(&r, Err(Error::Invalid(m)) if *m == want), "{kind:?}: {r:?}");
+            assert_eq!(code_of(&r).0, "invalid", "kodsuz");
+        }
+    }
+    assert!(try_load(&env, ObjectKind::Publication, p_oid).await.is_ok() && try_load(&env, ObjectKind::Subscription, s_oid).await.is_ok());
+}
+
+docker_test_sub!(pub_sub_gates, gates_body, ["gt"]);
 
 #[test]
 fn offline_definition_is_valid_for_every_version() {
