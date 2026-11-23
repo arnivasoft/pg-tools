@@ -94,6 +94,77 @@ pub async fn cleanup_in(ts: &TestServer, prefix: &str, tag: &str) {
     admin.batch_execute(&format!("DROP ROLE IF EXISTS {}", role_name_in(prefix, tag))).await.unwrap();
 }
 
+// ---- mantıksal çoğaltma (Plan 39b): abonelik, slot, yayıncı/abone veritabanları ----
+
+/// Sunucunun `wal_level`'ı `logical` mı (slot varyantları için; matris betiği açar). Değilse not düşülür.
+pub async fn wal_logical(ts: &TestServer) -> bool {
+    let admin = admin_client(ts, &ts.config.maintenance_db).await;
+    let level: String = admin.query_one("SHOW wal_level", &[]).await.unwrap().get(0);
+    let logical = level == "logical";
+    if !logical {
+        eprintln!("wal_level logical değil, slot varyantı atlanıyor");
+    }
+    logical
+}
+
+/// Çoğaltma testlerinin temizliği (sıra önemli): (1) her etiket veritabanındaki (varsa) abonelikler `DISABLE` →
+/// `SET (slot_name = NONE)` → `DROP` (ilk ikisinin hatası yutulur, DROP zorunlu; uzak slot silinmez); (2) bakım
+/// veritabanında `<önek>_<ana sürüm>_` önekli slotlar `active = false` olana dek (≤ 10 s) beklenip silinir; (3)
+/// veritabanları; (4) etiketlerin test rolleri (`<önek>_role_<etiket>` ve `…_<son ek>` türevleri).
+pub async fn cleanup_replication(ts: &TestServer, prefix: &str, tags: &[&str]) {
+    let admin = admin_client(ts, &ts.config.maintenance_db).await;
+    for tag in tags {
+        let db = db_name_in(ts, prefix, tag).await;
+        if admin.query("SELECT 1 FROM pg_database WHERE datname = $1::text", &[&db]).await.unwrap().is_empty() {
+            continue;
+        }
+        let c = admin_client(ts, &db).await;
+        let sql = "SELECT s.subname::text FROM pg_subscription s \
+                   WHERE s.subdbid = (SELECT d.oid FROM pg_database d WHERE d.datname = current_database())";
+        let subs: Vec<String> = c.query(sql, &[]).await.unwrap().iter().map(|r| r.get(0)).collect();
+        for s in subs {
+            let q = pgt_ddl::quote_ident(&s);
+            let _ = c.batch_execute(&format!("ALTER SUBSCRIPTION {q} DISABLE")).await;
+            let _ = c.batch_execute(&format!("ALTER SUBSCRIPTION {q} SET (slot_name = NONE)")).await;
+            if let Err(e) = c.batch_execute(&format!("DROP SUBSCRIPTION {q}")).await {
+                panic!("{s} aboneliği silinemedi: {}", db_message(&e));
+            }
+        }
+    }
+    let slot_prefix = format!("{prefix}_{}_", version_num(ts).await / 10_000);
+    let sql = "SELECT slot_name::text, active FROM pg_replication_slots WHERE left(slot_name::text, length($1::text)) = $1::text";
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        let slots: Vec<(String, bool)> = admin.query(sql, &[&slot_prefix]).await.unwrap().iter().map(|r| (r.get(0), r.get(1))).collect();
+        if slots.is_empty() {
+            break;
+        }
+        let timed_out = std::time::Instant::now() >= deadline;
+        for (name, active) in &slots {
+            if (!active || timed_out)
+                && let Err(e) = admin.execute("SELECT pg_drop_replication_slot($1::text)", &[name]).await
+                && timed_out
+            {
+                panic!("{name} slotu silinemedi: {}", db_message(&e));
+            }
+        }
+        if timed_out {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    }
+    for tag in tags {
+        drop_test_database(&admin, &db_name_in(ts, prefix, tag).await).await;
+    }
+    for tag in tags {
+        let role = role_name_in(prefix, tag);
+        let sql = format!("SELECT rolname::text FROM pg_roles WHERE {}", BY_PREFIX.replace("$1", "rolname::text").replace("$2", "$1::text"));
+        for r in admin.query(&sql, &[&role]).await.unwrap() {
+            drop_test_role(&admin, r.get(0)).await;
+        }
+    }
+}
+
 /// Tablespace Docker testlerinin kök dizini (`PGT_TEST_TS_ROOT`; sunucu kapsayıcısı içindeki, `postgres` kullanıcısına
 /// ait boş alt dizinleri `ts1`…`ts8` barındırır — `scripts/test-matrix.ps1` hazırlar). Tanımlı değilse `None`: tablespace
 /// testleri atlanır (başarısız sayılmaz). Her test kendi alt dizinini kullanır; aynı dizin iki testte paylaşılmaz.

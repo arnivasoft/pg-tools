@@ -37,7 +37,9 @@ async fn fixture(ts: &TestServer, tag: &str) -> Env {
          CREATE FOREIGN DATA WRAPPER w OPTIONS (x '1');
          CREATE SERVER sv TYPE 't' VERSION '1' FOREIGN DATA WRAPPER w OPTIONS (a '1', password 'p');
          CREATE USER MAPPING FOR PUBLIC SERVER sv OPTIONS (user 'u', password 'p');
-         CREATE FOREIGN TABLE s.ft (id int OPTIONS (c '1') NOT NULL DEFAULT 1, t text COLLATE \"C\") SERVER sv OPTIONS (t 'x');",
+         CREATE FOREIGN TABLE s.ft (id int OPTIONS (c '1') NOT NULL DEFAULT 1, t text COLLATE \"C\") SERVER sv OPTIONS (t 'x');
+         CREATE PUBLICATION pb FOR TABLE s.c, s.p WITH (publish = 'insert');
+         COMMENT ON PUBLICATION pb IS 'yayın';",
     )
     .await;
     if env.version >= 110000 {
@@ -77,6 +79,7 @@ async fn objects(env: &Env) -> Vec<ObjectRef> {
         r(ObjectKind::ForeignServer, one_oid(env, "SELECT oid FROM pg_foreign_server WHERE srvname = 'sv'").await),
         r(ObjectKind::UserMapping, one_oid(env, "SELECT umid FROM pg_user_mappings WHERE srvname = 'sv' AND umuser = 0").await),
         r(ObjectKind::ForeignTable, env.class_oid("s", "ft").await),
+        r(ObjectKind::Publication, one_oid(env, "SELECT oid FROM pg_publication WHERE pubname = 'pb'").await),
     ];
     if env.version >= 110000 {
         v.push(r(ObjectKind::Procedure, env.proc_oid("s", "pr", "").await));
@@ -110,12 +113,15 @@ async fn equivalence(ts: TestServer) {
     let b = load_in(&dedicated.client, env.version, missing).await.unwrap_err();
     assert!(matches!((&a, &b), (Error::NotFound(x), Error::NotFound(y)) if x == y), "{a:?} / {b:?}");
     // FDW ailesinde de yok olan nesne iki yolda aynı `NotFound`.
-    for kind in [ObjectKind::ForeignDataWrapper, ObjectKind::ForeignServer, ObjectKind::UserMapping, ObjectKind::ForeignTable] {
+    for kind in [ObjectKind::ForeignDataWrapper, ObjectKind::ForeignServer, ObjectKind::UserMapping, ObjectKind::ForeignTable, ObjectKind::Publication] {
         let missing = ObjectRef { kind, oid: 1 };
         let a = load(&env.mgr, env.server, env.db_oid, missing).await.unwrap_err();
         let b = load_in(&dedicated.client, env.version, missing).await.unwrap_err();
         assert!(matches!((&a, &b), (Error::NotFound(x), Error::NotFound(y)) if x == y), "{kind:?}: {a:?} / {b:?}");
     }
+    // Subscription istemci alan yolda yüklenmez (Plan 39b Karar 16: 42501 yedeği ayrı sorgu ister).
+    let err = load_in(&dedicated.client, env.version, ObjectRef { kind: ObjectKind::Subscription, oid: 1 }).await.unwrap_err();
+    assert!(matches!(&err, Error::Invalid(m) if m == load::SUBSCRIPTION_LOAD_IN_MSG), "{err:?}");
     // Sunucu kapsamlı türler istemci alan yolda reddedilir.
     for kind in [ObjectKind::Database, ObjectKind::Role] {
         let err = load_in(&dedicated.client, env.version, ObjectRef { kind, oid: 1 }).await.unwrap_err();

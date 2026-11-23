@@ -69,7 +69,6 @@ pub const REFRESH_TWO_PHASE_MSG: &str =
     "two_phase açıkken copy_data ile yenileme yapılamaz; veri kopyalamayı kapatın.";
 pub const DISABLE_FIRST_MSG: &str = "Bu değişiklik için aboneliği devre dışı bırakın.";
 
-const PG11: u32 = 110000;
 const PG14: u32 = 140000;
 const PG15: u32 = 150000;
 const PG16: u32 = 160000;
@@ -498,9 +497,9 @@ pub fn alter(ctx: &BuildCtx, old: &SubscriptionDef, new: &SubscriptionDef) -> Re
         statements.push(stmt(alter("DISABLE"), Risk::Destructive, Some(DISABLE_NOTE)));
     }
     if pubs_changed {
-        // PG 10'da `WITH (refresh = false)` yoktur; `SKIP REFRESH` transaction içinde çalışır.
-        let refresh_off = if v < PG11 { "SKIP REFRESH" } else { "WITH (refresh = false)" };
-        let sql = alter(&format!("SET PUBLICATION {} {refresh_off}", publication_list(new)));
+        // Task 6 Docker bulgusu: yayımlanan PG 10 `SKIP REFRESH` sözdizimini tanımaz (42601; beta sözdizimi);
+        // `WITH (refresh = false)` PG 10–18'de kabul edilir ve transaction içinde çalışır.
+        let sql = alter(&format!("SET PUBLICATION {} WITH (refresh = false)", publication_list(new)));
         statements.push(stmt(sql, Risk::Destructive, Some(SET_PUBLICATION_NOTE)));
     }
     let set = set_items(old, new);
@@ -964,7 +963,7 @@ mod tests {
             ("yalnız ad", 170000, l.clone(), SubscriptionDef { name: "s2".into(), ..l.clone() }),
             ("ad + bağlantı", 170000, l.clone(), SubscriptionDef { name: "Yeni Ad".into(), connection: PasswordChange::Set, ..l.clone() }),
             ("devre dışı bırak", 170000, l.clone(), SubscriptionDef { enabled: false, ..l.clone() }),
-            ("yayın kümesi, SKIP REFRESH", 100000, l.clone(), SubscriptionDef { publications: pubs13(), ..l.clone() }),
+            ("yayın kümesi, refresh = false (PG 10)", 100000, l.clone(), SubscriptionDef { publications: pubs13(), ..l.clone() }),
             ("yayın kümesi, refresh = false", 110000, l.clone(), SubscriptionDef { publications: pubs13(), ..l.clone() }),
             ("SET seçenekleri", 170000, l.clone(), options),
             ("devre dışı bırak + slot değişimi", 170000, l.clone(), SubscriptionDef { enabled: false, slot_name: s("yeni_slot"), ..l.clone() }),
@@ -1000,7 +999,7 @@ mod tests {
         assert_eq!(sqls(&p), ["ALTER SUBSCRIPTION s DISABLE"]);
         assert_eq!((p.statements[0].risk, p.statements[0].note.as_deref()), (Risk::Destructive, Some(DISABLE_NOTE)));
         let p = run(3);
-        assert_eq!(sqls(&p), ["ALTER SUBSCRIPTION s SET PUBLICATION p1, p3 SKIP REFRESH"]);
+        assert_eq!(sqls(&p), ["ALTER SUBSCRIPTION s SET PUBLICATION p1, p3 WITH (refresh = false)"]);
         assert_eq!((p.statements[0].risk, p.statements[0].note.as_deref()), (Risk::Destructive, Some(SET_PUBLICATION_NOTE)));
         assert!(p.statements[0].transactional);
         assert_eq!(p.warnings, [SUBSCRIPTION_REFRESH_WARNING]);

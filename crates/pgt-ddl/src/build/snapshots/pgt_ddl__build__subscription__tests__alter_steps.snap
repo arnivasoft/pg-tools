@@ -13,8 +13,8 @@ WARN: Değer sunucuya düz metin olarak gider; sunucu günlüğüne (log_stateme
 # devre dışı bırak (PG 170000)
 [Destructive] ALTER SUBSCRIPTION s DISABLE  -- Çoğaltma durur.
 
-# yayın kümesi, SKIP REFRESH (PG 100000)
-[Destructive] ALTER SUBSCRIPTION s SET PUBLICATION p1, p3 SKIP REFRESH  -- Yayın listesi değişir; çıkarılan yayınların tabloları artık çoğaltılmaz.
+# yayın kümesi, refresh = false (PG 10) (PG 100000)
+[Destructive] ALTER SUBSCRIPTION s SET PUBLICATION p1, p3 WITH (refresh = false)  -- Yayın listesi değişir; çıkarılan yayınların tabloları artık çoğaltılmaz.
 WARN: Yeni yayınların tabloları REFRESH PUBLICATION ile eşitlenene dek çoğaltılmaz.
 
 # yayın kümesi, refresh = false (PG 110000)
