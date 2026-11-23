@@ -25,6 +25,9 @@ pub const ROLE_PASSWORD_MISSING: &str = "Bu plan rol parolası ayarlıyor; parol
 /// Rol dışı türde (Server / User Mapping) plan gizli değer ifadesi içeriyor ama `ApplyOptions.password` gelmedi. Kodu
 /// yine `role_password_missing`'dir (arayüz eşlemesi değişmez; Plan 39a Karar 7).
 pub const SECRET_MISSING: &str = "Bu plan gizli bir değer (parola) ayarlıyor; değer girilmedi.";
+/// Subscription planı gizli bağlantı dizgesi ifadesi içeriyor ama `ApplyOptions.password` gelmedi. Kodu yine
+/// `role_password_missing`'dir (Plan 39b Karar 4; `DDL_ERROR_CODES` ve arayüz eşlemesi değişmez).
+pub const SECRET_CONNECTION_MISSING: &str = "Bu plan bir bağlantı dizgesi ayarlıyor; değer girilmedi.";
 /// Rol dışı türde gizli değer içeren ifade başarısız oldu: sunucu iletisi seçenek/bağlantı parçalarını yankılayabilir,
 /// bu yüzden ileti her zaman bu sabittir (`detail`/`hint` silinir; Plan 39a Karar 7). Kodlu değildir (hata yükü).
 pub const SECRET_FAILURE_MESSAGE: &str = "Gizli değer içeren ifade uygulanamadı; ayrıntılar gizlendi.";
@@ -101,6 +104,7 @@ impl DdlErrorCode {
             m if m == INVALID_DEF => (Self::InvalidDef, INVALID_DEF),
             m if m == ROLE_PASSWORD_MISSING => (Self::RolePasswordMissing, ROLE_PASSWORD_MISSING),
             m if m == SECRET_MISSING => (Self::RolePasswordMissing, SECRET_MISSING),
+            m if m == SECRET_CONNECTION_MISSING => (Self::RolePasswordMissing, SECRET_CONNECTION_MISSING),
             m if m == ROW_CONFLICT_MESSAGE => (Self::RowConflict, ROW_CONFLICT_MESSAGE),
             _ => return None,
         })
@@ -166,6 +170,18 @@ mod tests {
         // Hata yükü iletisi kod değildir; düz `invalid` olarak da eşleşmez (yalnız yük metnidir).
         assert_eq!(ddl_payload(&Error::Invalid(SECRET_FAILURE_MESSAGE.into())).code, "invalid");
         assert_eq!(DDL_ERROR_CODES.len(), 7);
+    }
+
+    #[test]
+    fn secret_connection_missing_shares_the_role_password_code() {
+        assert_eq!(
+            DdlErrorCode::from_marker(SECRET_CONNECTION_MISSING),
+            Some((DdlErrorCode::RolePasswordMissing, SECRET_CONNECTION_MISSING))
+        );
+        let p = ddl_payload(&Error::Invalid(SECRET_CONNECTION_MISSING.into()));
+        assert_eq!((p.code.as_str(), p.message.as_str()), ("role_password_missing", SECRET_CONNECTION_MISSING));
+        assert_eq!((p.detail, p.hint), (None, None));
+        assert_eq!(SECRET_CONNECTION_MISSING, "Bu plan bir bağlantı dizgesi ayarlıyor; değer girilmedi.");
     }
 
     #[test]

@@ -46,7 +46,7 @@ use crate::model::{
     PolicyDef, PublicationDef, SubscriptionDef, TableDef, TablespaceDef, TriggerDef, UserMappingDef, ViewDef,
 };
 use crate::plan::{Plan, Risk, Statement};
-use crate::secret::SecretSql;
+use crate::secret::{CONNINFO_RULE, PASSWORD_RULE, SecretRule, SecretSql};
 
 /// Rol dışı gizli değer ifadesinin notu (Plan 39a Karar 5).
 pub(crate) const SECRET_NOTE: &str = "Gizli değer; uygulamada girilen değer kullanılır.";
@@ -60,12 +60,23 @@ pub(crate) const SECRET_PLAINTEXT_WARNING: &str =
 /// aynı sırada olmalıdır. Rol bu yolu kullanmaz (SCRAM yolu; `manager::materialize_for`).
 ///
 /// Server ve User Mapping: `[ADD, SET]` biçimleri (`foreign_server::password_forms`, `user_mapping::password_forms`;
-/// mapping kimliği server + rol). Subscription Plan 39b'de eklenir. Diğer türlerde boş liste = bu türde gizli ifade somutlaşamaz (`INVALID_DEF`).
-pub(crate) fn secret_forms(def: &ObjectDef, v: SecretSql<'_>) -> Vec<String> {
+/// mapping kimliği server + rol); bu kollar `ctx`'i yok sayar. Subscription (Plan 39b Karar 3) create metni sürüme
+/// bağlıdır (`WITH` listesi), bu yüzden `ctx` alır; kolu Task 5'te bağlanır (o zamana dek boş liste). Diğer türlerde
+/// boş liste = bu türde gizli ifade somutlaşamaz (`INVALID_DEF`).
+pub(crate) fn secret_forms(def: &ObjectDef, _ctx: &BuildCtx, v: SecretSql<'_>) -> Vec<String> {
     match def {
         ObjectDef::ForeignServer(d) => foreign_server::password_forms(&d.name, v).into(),
         ObjectDef::UserMapping(d) => user_mapping::password_forms(&d.server, d.role.as_deref(), v).into(),
         _ => Vec::new(),
+    }
+}
+
+/// Türün gizli değer kabul kuralı (Plan 39b Karar 4): Subscription bağlantı dizgesi → `CONNINFO_RULE` (8192 bayt),
+/// diğerleri (Server / User Mapping parolası) → `PASSWORD_RULE` (1024 bayt).
+pub(crate) fn secret_rule(def: &ObjectDef) -> &'static SecretRule {
+    match def {
+        ObjectDef::Subscription(_) => &CONNINFO_RULE,
+        _ => &PASSWORD_RULE,
     }
 }
 
@@ -1083,6 +1094,48 @@ mod tests {
             unsupported: vec![],
             refresh_publication: None,
         })
+    }
+
+    /// Plan 39b Task 3: tür başına gizli değer kuralı; Subscription biçim listesi Task 5'e dek boş (materializer
+    /// `INVALID_DEF` verir).
+    #[test]
+    fn secret_rule_per_kind_and_subscription_forms_pending() {
+        use crate::secret::{CONNINFO_RULE, PASSWORD_RULE};
+        let server = ObjectDef::ForeignServer(ForeignServerDef {
+            name: "s".into(),
+            fdw: "w".into(),
+            server_type: None,
+            version: None,
+            owner: None,
+            options: vec![],
+            password: PasswordChange::Set,
+            password_set: false,
+            comment: None,
+            editable: true,
+            unsupported: vec![],
+        });
+        let mapping = ObjectDef::UserMapping(UserMappingDef {
+            server: "s".into(),
+            role: None,
+            options: vec![],
+            password: PasswordChange::Set,
+            password_set: false,
+            editable: true,
+            unsupported: vec![],
+        });
+        for d in [&server, &mapping] {
+            assert_eq!(secret_rule(d), &PASSWORD_RULE);
+            assert_eq!(secret_rule(d).max_bytes, 1024);
+            // Server / User Mapping biçimleri ctx'ten bağımsız.
+            let v10 = BuildCtx { version_num: 100000, ..Default::default() };
+            assert_eq!(secret_forms(d, &ctx(), SecretSql::Redacted), secret_forms(d, &v10, SecretSql::Redacted));
+            assert_eq!(secret_forms(d, &ctx(), SecretSql::Redacted).len(), 2);
+        }
+        let sub = subscription();
+        assert_eq!(secret_rule(&sub), &CONNINFO_RULE);
+        assert_eq!(secret_rule(&sub).max_bytes, 8192);
+        assert!(secret_forms(&sub, &ctx(), SecretSql::Redacted).is_empty());
+        assert_eq!(secret_rule(&ObjectDef::Schema(SchemaDef { name: "a".into(), owner: None, comment: None })), &PASSWORD_RULE);
     }
 
     #[test]

@@ -284,7 +284,7 @@ mod tests {
         assert!(p.statements.iter().all(|x| x.transactional));
         let dump = format!("{p:?} {p:#?} {}", render(p));
         assert!(!dump.contains(MARKER), "{dump}");
-        let forms = secret_forms(&o(def), SecretSql::Redacted);
+        let forms = secret_forms(&o(def), &ctx(), SecretSql::Redacted);
         let redacted: Vec<_> = p.statements.iter().filter(|x| x.redacted).collect();
         assert!(redacted.len() <= 1);
         for r in &redacted {
@@ -527,7 +527,7 @@ mod tests {
     #[test]
     fn secret_forms_match_plan_and_quote_value() {
         let d = ForeignServerDef { name: "Yeni \"Ad\"".into(), password: PasswordChange::Set, ..sv() };
-        let red = secret_forms(&o(&d), SecretSql::Redacted);
+        let red = secret_forms(&o(&d), &ctx(), SecretSql::Redacted);
         assert_eq!(
             red,
             [
@@ -543,7 +543,7 @@ mod tests {
         assert_eq!(sqls(&p), [red[1].as_str()]);
         // `Value` biçiminde değer tırnaklı literal (E'' kaçışı dahil); sıra `Redacted` ile aynı.
         let secret = Secret::new(&format!("{MARKER}'\\"));
-        let val = secret_forms(&o(&d), SecretSql::Value(&secret));
+        let val = secret_forms(&o(&d), &ctx(), SecretSql::Value(&secret));
         assert_eq!(val.len(), red.len());
         assert_eq!(val[0], format!("ALTER SERVER \"Yeni \"\"Ad\"\"\" OPTIONS (ADD password E'{MARKER}''\\\\')"));
         assert!(val[1].starts_with("ALTER SERVER \"Yeni \"\"Ad\"\"\" OPTIONS (SET password E'") && val[1].contains(MARKER));

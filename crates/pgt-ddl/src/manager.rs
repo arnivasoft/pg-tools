@@ -45,14 +45,14 @@ use crate::error_codes::{
     CONFIRMATION_REQUIRED, INVALID_DEF, LOCKED_MESSAGE, MAINTENANCE_DATABASE, MAINTENANCE_TEMPLATE, NO_CHANGES,
     PASSWORD_NOT_USED,
     PLAN_CHANGED, PRODUCTION_CONFIRMATION_REQUIRED, ROLE_PASSWORD_MISSING, SECRET_FAILURE_MESSAGE, SECRET_MESSAGE_HIDDEN,
-    SECRET_MISSING,
+    SECRET_CONNECTION_MISSING, SECRET_MISSING,
 };
 use crate::load::{self, ObjectRef};
 use crate::lookup::{self, LookupItem, LookupRequest};
 use crate::maintenance::{MaintenanceOp, MaintenanceProgress, MaintenanceTarget};
 use crate::model::*;
 use crate::plan::{PlanView, Risk, Statement};
-use crate::secret::{MAX_SECRET_BYTES, Secret, SecretSql, SecretStatement, check_secret_value, zero};
+use crate::secret::{Secret, SecretRule, SecretSql, SecretStatement, check_secret_value_with, zero};
 use crate::target::CreatePreset;
 use pgt_core::pgtext::lossy;
 
@@ -716,10 +716,10 @@ fn database_to_release(req: &PlanRequest) -> Option<u32> {
 }
 
 /// (9) Parola kapısı: gizlenmiş ifade ↔ `ApplyOptions.password` birlikte olmalı. Eksik değer iletisi isteğin türüne
-/// göre: rol (ya da tanımsız) → `ROLE_PASSWORD_MISSING`, rol dışı → `SECRET_MISSING` (ikisinin kodu da
-/// `role_password_missing`; Plan 39a Karar 7).
+/// göre: rol (ya da tanımsız) → `ROLE_PASSWORD_MISSING`, Subscription → `SECRET_CONNECTION_MISSING`, diğer rol dışı →
+/// `SECRET_MISSING` (hepsinin kodu `role_password_missing`; Plan 39a Karar 7, Plan 39b Karar 4).
 fn password_gate(statements: &[Statement], password: Option<&Secret>, req_def: Option<&ObjectDef>) -> Result<()> {
-    let missing = if secret_def(req_def).is_some() { SECRET_MISSING } else { ROLE_PASSWORD_MISSING };
+    let missing = secret_def(req_def).map_or(ROLE_PASSWORD_MISSING, secret_missing);
     match (statements.iter().any(|s| s.redacted), password) {
         (true, None) => Err(Error::Invalid(missing.into())),
         (false, Some(_)) => Err(Error::Invalid(PASSWORD_NOT_USED.into())),
@@ -740,6 +740,15 @@ fn secret_def(req_def: Option<&ObjectDef>) -> Option<&ObjectDef> {
     req_def.filter(|d| d.kind() != ObjectKind::Role)
 }
 
+/// Rol dışı türde eksik gizli değer iletisi: Subscription bağlantı dizgesi → `SECRET_CONNECTION_MISSING`, diğerleri
+/// (Server / User Mapping parolası) → `SECRET_MISSING`.
+fn secret_missing(def: &ObjectDef) -> &'static str {
+    match def {
+        ObjectDef::Subscription(_) => SECRET_CONNECTION_MISSING,
+        _ => SECRET_MISSING,
+    }
+}
+
 /// İstekteki (yeni) rol adı: gizlenmiş parola ifadesinin ait olabileceği tek rol.
 fn password_role(req: &PlanRequest) -> Option<&str> {
     match req {
@@ -751,21 +760,30 @@ fn password_role(req: &PlanRequest) -> Option<&str> {
 /// (10) Çalıştırma listesi: gizlenmiş ifade, istekteki rol adı ve parolayla somutlaşır (`role::materialize_password`:
 /// kabul kuralı + istemci tarafı SCRAM-SHA-256); diğerleri plandaki metni ödünç alır. Plan (`PlanView`) değişmez.
 /// Rol dışı türlerde gizli ifade `build::secret_forms` biçimlerinden biriyle birebir eşleşmeli (Karar 6;
-/// `materialize_secret`).
-pub(crate) fn materialize<'a>(statements: &'a [Statement], req: &PlanRequest, secret: Option<&Secret>) -> Result<Vec<ExecStatement<'a>>> {
-    materialize_for(statements, request_def(req), password_role(req), secret)
+/// `materialize_secret`). `ctx`: planı üreten aynı sürüm bağlamı (Subscription create biçimi sürüme bağlıdır).
+pub(crate) fn materialize<'a>(
+    statements: &'a [Statement],
+    req: &PlanRequest,
+    secret: Option<&Secret>,
+    ctx: &BuildCtx,
+) -> Result<Vec<ExecStatement<'a>>> {
+    materialize_for(statements, request_def(req), password_role(req), secret, ctx)
 }
 
-/// `req_def`: isteğin (yeni) tanımı. Rol ya da `None` → Plan 15 rol yolu (`role` + SCRAM; davranış değişmez); diğer
-/// türler → genel gizli değer yolu.
+/// `req_def`: isteğin (yeni) tanımı. Rol ya da `None` → Plan 15 rol yolu (`role` + SCRAM; davranış değişmez, `ctx`
+/// kullanılmaz); diğer türler → genel gizli değer yolu (türün kuralı `build::secret_rule`, biçimler
+/// `build::secret_forms(def, ctx, …)`).
 pub(crate) fn materialize_for<'a>(
     statements: &'a [Statement],
     req_def: Option<&ObjectDef>,
     role: Option<&str>,
     secret: Option<&Secret>,
+    ctx: &BuildCtx,
 ) -> Result<Vec<ExecStatement<'a>>> {
     if let Some(def) = secret_def(req_def) {
-        return materialize_secret(statements, secret, |v| build::secret_forms(def, v));
+        return materialize_secret(statements, secret, build::secret_rule(def), secret_missing(def), |v| {
+            build::secret_forms(def, ctx, v)
+        });
     }
     statements
         .iter()
@@ -786,13 +804,17 @@ pub(crate) fn materialize_for<'a>(
 
 /// Rol dışı gizli değer yolu (Plan 39a Karar 6). `forms`: türün tüm olası gizli ifade biçimleri (`build::secret_forms`).
 /// Kurallar: plandaki gizlenmiş ifade sayısı ≤ 1 (aksi `INVALID_DEF`); gizli ifade yoksa değer de gelmemeli
-/// (`PASSWORD_NOT_USED`); varsa değer gelmeli (`SECRET_MISSING`); ifade metni `forms(Redacted)` içinden birine
-/// **birebir** eşit olmalı (aksi `INVALID_DEF`: planda başka gizli metin somutlaşmaz), değer kabul kuralından geçmeli
-/// (`check_secret_value`, sabit iletiler); çalıştırma metni aynı sıradaki `forms(Value)` biçimidir (`SecretStatement`).
-/// Seçilmeyen biçimler sıfırlanır. Hiçbir ileti değeri, uzunluğunu ya da metni taşımaz.
+/// (`PASSWORD_NOT_USED`); varsa değer gelmeli (`missing`: `SECRET_MISSING` / `SECRET_CONNECTION_MISSING`); ifade metni
+/// `forms(Redacted)` içinden birine **birebir** eşit olmalı (aksi `INVALID_DEF`: planda başka gizli metin
+/// somutlaşmaz), değer türün kabul kuralından geçmeli (`check_secret_value_with(rule)`, sabit iletiler; `Value`
+/// biçimleri ancak bundan sonra kurulur, NUL `quote_literal`'e ulaşmaz); çalıştırma metni aynı sıradaki
+/// `forms(Value)` biçimidir (`SecretStatement`). Seçilmeyen biçimler sıfırlanır. Hiçbir ileti değeri, uzunluğunu ya da
+/// metni taşımaz.
 fn materialize_secret<'a>(
     statements: &'a [Statement],
     secret: Option<&Secret>,
+    rule: &SecretRule,
+    missing: &'static str,
     forms: impl Fn(SecretSql<'_>) -> Vec<String>,
 ) -> Result<Vec<ExecStatement<'a>>> {
     let invalid = || Error::Invalid(INVALID_DEF.into());
@@ -807,10 +829,10 @@ fn materialize_secret<'a>(
         }
         return Ok(statements.iter().map(ExecStatement::plain).collect());
     };
-    let Some(secret) = secret else { return Err(Error::Invalid(SECRET_MISSING.into())) };
+    let Some(secret) = secret else { return Err(Error::Invalid(missing.into())) };
     let shapes = forms(SecretSql::Redacted);
     let Some(i) = shapes.iter().position(|f| *f == target.sql) else { return Err(invalid()) };
-    check_secret_value(secret, MAX_SECRET_BYTES).map_err(|m| Error::Invalid(m.into()))?;
+    check_secret_value_with(secret, rule).map_err(|m| Error::Invalid(m.into()))?;
     let mut values = forms(SecretSql::Value(secret));
     if values.len() != shapes.len() {
         values.into_iter().for_each(zero);
@@ -1181,8 +1203,10 @@ impl DdlManager {
         }
         // (2a)
         let target = apply_target(req, database_oid)?;
-        // (3) — sürüm oturumun önbelleğinden okunur (bağlantı açılmaz).
-        let view = plan_view(req, load::server_version(&self.mgr, server).await?);
+        // (3) — sürüm oturumun önbelleğinden okunur (bağlantı açılmaz); bir kez okunur, plan ve materializer aynı sürümü
+        // kullanır (Plan 39b Karar 3: gizli create biçimi sürüme bağlıdır).
+        let version_num = load::server_version(&self.mgr, server).await?;
+        let view = plan_view(req, version_num);
         if !view.errors.is_empty() {
             return Err(Error::Invalid(INVALID_DEF.into()));
         }
@@ -1241,7 +1265,7 @@ impl DdlManager {
         check_lock_timeout(opts.lock_timeout_ms)?;
         // (9) + (10)
         password_gate(&view.statements, opts.password.as_ref(), request_def(req))?;
-        let exec = materialize(&view.statements, req, opts.password.as_ref())?;
+        let exec = materialize(&view.statements, req, opts.password.as_ref(), &BuildCtx { version_num, concurrently: false })?;
         let created = match req {
             PlanRequest::Create { def, .. } => Some(def.clone()),
             PlanRequest::Alter { old, new, .. } if identity_changed(old, new) => Some(new.clone()),
@@ -1414,7 +1438,7 @@ impl DdlManager {
         lock_timeout_ms: u32,
         password: Option<(&str, &Secret)>,
     ) -> Result<ApplyOutcome> {
-        let exec = materialize_for(statements, None, password.map(|p| p.0), password.map(|p| p.1))?;
+        let exec = materialize_for(statements, None, password.map(|p| p.0), password.map(|p| p.1), &BuildCtx::default())?;
         let job = Job {
             op,
             // Parola verilen test planı rol yoludur (`materialize_for(None, …)`); hata yükü de rol kuralını izler.
@@ -2190,6 +2214,7 @@ pub(crate) fn check_lock_timeout(ms: u32) -> Result<()> {
 mod tests {
     use super::*;
     use crate::error_codes::NEEDS_DATABASE;
+    use crate::secret::PASSWORD_RULE;
     use serde_json::json;
 
     fn schema(name: &str) -> ObjectDef {
@@ -2687,7 +2712,7 @@ mod tests {
         assert!(view.statements.iter().any(|s| s.redacted), "{view:?}");
         let before = view.clone();
         let secret = Secret::new("gizli-parola-M1");
-        let exec = materialize(&view.statements, &req, Some(&secret)).unwrap();
+        let exec = materialize(&view.statements, &req, Some(&secret), &BuildCtx { version_num: 160000, concurrently: false }).unwrap();
         assert_eq!(exec.len(), view.statements.len());
         for (e, s) in exec.iter().zip(&view.statements) {
             assert_eq!((e.transactional, e.redacted), (s.transactional, s.redacted));
@@ -2716,7 +2741,7 @@ mod tests {
         renamed.password = PasswordChange::Set;
         let req = PlanRequest::Alter { object: ObjectRef { kind: ObjectKind::Role, oid: 1 }, old: ObjectDef::Role(old), new: ObjectDef::Role(renamed) };
         let view = plan_view(&req, 160000);
-        let exec = materialize(&view.statements, &req, Some(&secret)).unwrap();
+        let exec = materialize(&view.statements, &req, Some(&secret), &BuildCtx { version_num: 160000, concurrently: false }).unwrap();
         assert!(exec.iter().any(|e| matches!(&e.sql, ExecSql::Password(p) if p.sql().starts_with("ALTER ROLE app2 PASSWORD 'SCRAM"))));
     }
 
@@ -2724,22 +2749,22 @@ mod tests {
     fn materialize_refuses_mismatched_or_unusable_secrets() {
         let st = [stmt("CREATE ROLE app", false), role::password_redacted("app")];
         let ok = Secret::new("p");
-        assert!(materialize_for(&st, None, Some("app"), Some(&ok)).is_ok());
+        assert!(materialize_for(&st, None, Some("app"), Some(&ok), &BuildCtx::default()).is_ok());
         // Gizlenmiş ifade başka bir role ait: somutlaştırılmaz.
-        assert!(matches!(materialize_for(&st, None, Some("other"), Some(&ok)), Err(Error::Invalid(m)) if m == INVALID_DEF));
+        assert!(matches!(materialize_for(&st, None, Some("other"), Some(&ok), &BuildCtx::default()), Err(Error::Invalid(m)) if m == INVALID_DEF));
         // Plan dışı gizlenmiş metin somutlaşmaz.
         let forged = [stmt("DROP ROLE app", true)];
-        assert!(matches!(materialize_for(&forged, None, Some("app"), Some(&ok)), Err(Error::Invalid(m)) if m == INVALID_DEF));
-        assert!(matches!(materialize_for(&st, None, Some("app"), None), Err(Error::Invalid(m)) if m == ROLE_PASSWORD_MISSING));
-        assert!(matches!(materialize_for(&st, None, None, Some(&ok)), Err(Error::Invalid(m)) if m == ROLE_PASSWORD_MISSING));
+        assert!(matches!(materialize_for(&forged, None, Some("app"), Some(&ok), &BuildCtx::default()), Err(Error::Invalid(m)) if m == INVALID_DEF));
+        assert!(matches!(materialize_for(&st, None, Some("app"), None, &BuildCtx::default()), Err(Error::Invalid(m)) if m == ROLE_PASSWORD_MISSING));
+        assert!(matches!(materialize_for(&st, None, None, Some(&ok), &BuildCtx::default()), Err(Error::Invalid(m)) if m == ROLE_PASSWORD_MISSING));
         let empty = Secret::new("");
-        assert!(matches!(materialize_for(&st, None, Some("app"), Some(&empty)), Err(Error::Invalid(m)) if m == role::SECRET_EMPTY_MSG));
+        assert!(matches!(materialize_for(&st, None, Some("app"), Some(&empty), &BuildCtx::default()), Err(Error::Invalid(m)) if m == role::SECRET_EMPTY_MSG));
         let nul = Secret::new(&format!("a{}b", char::from(0)));
-        let e = materialize_for(&st, None, Some("app"), Some(&nul)).unwrap_err();
+        let e = materialize_for(&st, None, Some("app"), Some(&nul), &BuildCtx::default()).unwrap_err();
         assert!(matches!(&e, Error::Invalid(m) if m == role::SECRET_NUL_MSG));
         // Gizlenmiş ifade yoksa parola metinleri hiç işlenmez.
         let plain = [stmt("CREATE ROLE app", false)];
-        assert_eq!(materialize_for(&plain, None, None, None).unwrap().len(), 1);
+        assert_eq!(materialize_for(&plain, None, None, None, &BuildCtx::default()).unwrap().len(), 1);
     }
 
     #[test]
@@ -2779,7 +2804,7 @@ mod tests {
         for (i, op) in ["ADD", "SET"].iter().enumerate() {
             let redacted = secret_stmt(&format!("ALTER USER MAPPING FOR app SERVER s OPTIONS ({op} password ********)"));
             let st = [stmt("CREATE USER MAPPING FOR app SERVER s", false), redacted];
-            let exec = materialize_secret(&st, Some(&secret), um_forms).unwrap();
+            let exec = materialize_secret(&st, Some(&secret), &PASSWORD_RULE, SECRET_MISSING, um_forms).unwrap();
             assert_eq!(exec.len(), 2);
             assert!(matches!(&exec[0].sql, ExecSql::Plan(t) if *t == st[0].sql));
             match &exec[1].sql {
@@ -2810,30 +2835,30 @@ mod tests {
             "ALTER USER MAPPING FOR app SERVER s OPTIONS (ADD password  ********)",
             "ALTER USER MAPPING FOR app SERVER s OPTIONS (ADD password ********); DROP ROLE app",
         ] {
-            assert!(invalid(materialize_secret(&[secret_stmt(forged)], Some(&ok), um_forms)), "{forged}");
+            assert!(invalid(materialize_secret(&[secret_stmt(forged)], Some(&ok), &PASSWORD_RULE, SECRET_MISSING, um_forms)), "{forged}");
         }
         // İki gizli ifade.
-        assert!(invalid(materialize_secret(&[secret_stmt(add), secret_stmt(add)], Some(&ok), um_forms)));
+        assert!(invalid(materialize_secret(&[secret_stmt(add), secret_stmt(add)], Some(&ok), &PASSWORD_RULE, SECRET_MISSING, um_forms)));
         // Biçim listesi boş (bu görevde tüm türler) ya da iki hâl uyuşmuyor.
-        assert!(invalid(materialize_secret(&[secret_stmt(add)], Some(&ok), |_| vec![])));
+        assert!(invalid(materialize_secret(&[secret_stmt(add)], Some(&ok), &PASSWORD_RULE, SECRET_MISSING, |_| vec![])));
         let lopsided = |v: SecretSql<'_>| match v {
             SecretSql::Redacted => um_forms(v),
             SecretSql::Value(_) => vec![],
         };
-        assert!(invalid(materialize_secret(&[secret_stmt(add)], Some(&ok), lopsided)));
+        assert!(invalid(materialize_secret(&[secret_stmt(add)], Some(&ok), &PASSWORD_RULE, SECRET_MISSING, lopsided)));
         // Değer yok → SECRET_MISSING (kod role_password_missing).
-        let e = materialize_secret(&[secret_stmt(add)], None, um_forms).unwrap_err();
+        let e = materialize_secret(&[secret_stmt(add)], None, &PASSWORD_RULE, SECRET_MISSING, um_forms).unwrap_err();
         assert!(matches!(&e, Error::Invalid(m) if m == SECRET_MISSING));
         assert_eq!(crate::ddl_payload(&e).code, "role_password_missing");
         // Değer var ama gizli ifade yok → PASSWORD_NOT_USED; ikisi de yoksa düz liste.
         let plain = [stmt("CREATE SERVER s FOREIGN DATA WRAPPER w", false)];
-        assert!(matches!(materialize_secret(&plain, Some(&ok), um_forms), Err(Error::Invalid(m)) if m == PASSWORD_NOT_USED));
-        assert_eq!(materialize_secret(&plain, None, um_forms).unwrap().len(), 1);
+        assert!(matches!(materialize_secret(&plain, Some(&ok), &PASSWORD_RULE, SECRET_MISSING, um_forms), Err(Error::Invalid(m)) if m == PASSWORD_NOT_USED));
+        assert_eq!(materialize_secret(&plain, None, &PASSWORD_RULE, SECRET_MISSING, um_forms).unwrap().len(), 1);
         // Değer kabul kuralı: sabit iletiler, değer yankılanmaz.
         let nul = Secret::new(&format!("{MARKER}{}", char::from(0)));
         let over = Secret::new(&"p".repeat(crate::secret::MAX_SECRET_BYTES + 1));
         for (bad, want) in [(Secret::new(""), role::SECRET_EMPTY_MSG), (nul, role::SECRET_NUL_MSG), (over, role::SECRET_TOO_LONG_MSG)] {
-            let e = materialize_secret(&[secret_stmt(add)], Some(&bad), um_forms).unwrap_err();
+            let e = materialize_secret(&[secret_stmt(add)], Some(&bad), &PASSWORD_RULE, SECRET_MISSING, um_forms).unwrap_err();
             assert!(matches!(&e, Error::Invalid(m) if m == want && !m.contains(MARKER)), "{e:?}");
         }
     }
@@ -2844,16 +2869,16 @@ mod tests {
         let def = schema_def();
         let add = [secret_stmt("ALTER USER MAPPING FOR app SERVER s OPTIONS (ADD password ********)")];
         // `build::secret_forms` gizli değeri olmayan türlerde (ör. şema) boş: o türde hiçbir gizli ifade somutlaşmaz.
-        assert!(build::secret_forms(&def, SecretSql::Redacted).is_empty());
-        assert!(matches!(materialize_for(&add, Some(&def), None, Some(&ok)), Err(Error::Invalid(m)) if m == INVALID_DEF));
-        assert!(matches!(materialize_for(&add, Some(&def), None, None), Err(Error::Invalid(m)) if m == SECRET_MISSING));
+        assert!(build::secret_forms(&def, &BuildCtx::default(), SecretSql::Redacted).is_empty());
+        assert!(matches!(materialize_for(&add, Some(&def), None, Some(&ok), &BuildCtx::default()), Err(Error::Invalid(m)) if m == INVALID_DEF));
+        assert!(matches!(materialize_for(&add, Some(&def), None, None, &BuildCtx::default()), Err(Error::Invalid(m)) if m == SECRET_MISSING));
         // Rol parolası yer tutucusu rol dışı türde de somutlaşmaz (rol yolu yalnız rol türünde).
         let role_ph = [role::password_redacted("app")];
-        assert!(matches!(materialize_for(&role_ph, Some(&def), Some("app"), Some(&ok)), Err(Error::Invalid(m)) if m == INVALID_DEF));
+        assert!(matches!(materialize_for(&role_ph, Some(&def), Some("app"), Some(&ok), &BuildCtx::default()), Err(Error::Invalid(m)) if m == INVALID_DEF));
         // Rol türü mevcut yolu izler.
         let mut r = role("app");
         r.password = PasswordChange::Set;
-        let exec = materialize_for(&role_ph, Some(&ObjectDef::Role(r)), Some("app"), Some(&ok)).unwrap();
+        let exec = materialize_for(&role_ph, Some(&ObjectDef::Role(r)), Some("app"), Some(&ok), &BuildCtx::default()).unwrap();
         assert!(matches!(&exec[0].sql, ExecSql::Password(p) if p.sql().starts_with("ALTER ROLE app PASSWORD 'SCRAM")));
         // Kapı: rol dışı türde eksik değer SECRET_MISSING, aynı kod.
         let e = password_gate(&add, None, Some(&def)).unwrap_err();
@@ -2862,6 +2887,137 @@ mod tests {
         assert!(matches!(password_gate(&add, None, Some(&ObjectDef::Role(role("app")))), Err(Error::Invalid(m)) if m == ROLE_PASSWORD_MISSING));
         assert!(matches!(password_gate(&[], Some(&ok), Some(&def)), Err(Error::Invalid(m)) if m == PASSWORD_NOT_USED));
         assert!(password_gate(&add, Some(&ok), Some(&def)).is_ok());
+    }
+
+    /// Plan 39b Task 3: biçim listesi henüz boş Subscription tanımı (Task 5 bağlar).
+    fn subscription_def() -> ObjectDef {
+        ObjectDef::Subscription(SubscriptionDef {
+            name: "sb".into(),
+            owner: None,
+            connection: PasswordChange::Set,
+            connection_masked: None,
+            password_set: None,
+            publications: vec!["p".into()],
+            enabled: true,
+            slot_name: None,
+            no_slot: false,
+            create_slot: true,
+            copy_data: true,
+            connect: true,
+            synchronous_commit: SubSyncCommit::Off,
+            binary: false,
+            streaming: SubStreaming::Off,
+            two_phase: false,
+            disable_on_error: false,
+            origin: SubOrigin::Any,
+            password_required: true,
+            run_as_owner: false,
+            failover: false,
+            comment: None,
+            editable: true,
+            unsupported: vec![],
+            refresh_publication: None,
+        })
+    }
+
+    #[test]
+    fn password_gate_missing_message_per_kind() {
+        let red = [secret_stmt("CREATE SUBSCRIPTION sb CONNECTION '********' PUBLICATION p")];
+        let server = ObjectDef::ForeignServer(ForeignServerDef {
+            name: "s".into(),
+            fdw: "w".into(),
+            server_type: None,
+            version: None,
+            owner: None,
+            options: vec![],
+            password: PasswordChange::Set,
+            password_set: false,
+            comment: None,
+            editable: true,
+            unsupported: vec![],
+        });
+        let sub = subscription_def();
+        let cases: [(Option<&ObjectDef>, &str); 5] = [
+            (Some(&sub), SECRET_CONNECTION_MISSING),
+            (Some(&server), SECRET_MISSING),
+            (Some(&schema_def()), SECRET_MISSING),
+            (Some(&ObjectDef::Role(role("app"))), ROLE_PASSWORD_MISSING),
+            (None, ROLE_PASSWORD_MISSING),
+        ];
+        for (def, want) in cases {
+            let e = password_gate(&red, None, def).unwrap_err();
+            assert!(matches!(&e, Error::Invalid(m) if m == want), "{e:?}");
+            let p = crate::ddl_payload(&e);
+            assert_eq!((p.code.as_str(), p.message.as_str()), ("role_password_missing", want));
+        }
+        // Değer + gizli ifade birlikte → kapı geçer; değer var, ifade yok → PASSWORD_NOT_USED.
+        let ok = Secret::new(MARKER);
+        assert!(password_gate(&red, Some(&ok), Some(&sub)).is_ok());
+        assert!(matches!(password_gate(&[], Some(&ok), Some(&sub)), Err(Error::Invalid(m)) if m == PASSWORD_NOT_USED));
+    }
+
+    #[test]
+    fn materialize_for_subscription_uses_conninfo_rule_and_pending_forms() {
+        let sub = subscription_def();
+        let ctx = BuildCtx { version_num: 180000, concurrently: false };
+        let red = [secret_stmt("CREATE SUBSCRIPTION sb CONNECTION '********' PUBLICATION p")];
+        // Biçim listesi bu görevde boş: hiçbir gizli metin somutlaşmaz.
+        assert!(build::secret_forms(&sub, &ctx, SecretSql::Redacted).is_empty());
+        let ok = Secret::new(&format!("host=h password={MARKER}"));
+        let e = materialize_for(&red, Some(&sub), None, Some(&ok), &ctx).unwrap_err();
+        assert!(matches!(&e, Error::Invalid(m) if m == INVALID_DEF));
+        let e = materialize_for(&red, Some(&sub), None, None, &ctx).unwrap_err();
+        assert!(matches!(&e, Error::Invalid(m) if m == SECRET_CONNECTION_MISSING));
+        assert_eq!(crate::ddl_payload(&e).code, "role_password_missing");
+        // Gizli ifade yoksa düz liste (değer yok) ya da PASSWORD_NOT_USED.
+        let plain = [stmt("ALTER SUBSCRIPTION sb DISABLE", false)];
+        assert_eq!(materialize_for(&plain, Some(&sub), None, None, &ctx).unwrap().len(), 1);
+        assert!(matches!(materialize_for(&plain, Some(&sub), None, Some(&ok), &ctx), Err(Error::Invalid(m)) if m == PASSWORD_NOT_USED));
+    }
+
+    /// Bağlantı dizgesi kuralı materializer'da: 8192 bayt kabul, 8193 ve boş/NUL sabit iletiyle red (değer ve uzunluk
+    /// yankılanmaz). Biçimler `embed_literal` ile (tırnaklı yer tutucu).
+    #[test]
+    fn materialize_secret_with_conninfo_rule() {
+        use crate::secret::{CONNINFO_EMPTY_MSG, CONNINFO_NUL_MSG, CONNINFO_RULE, CONNINFO_TOO_LONG_MSG, MAX_CONNINFO_BYTES};
+        let forms = |v: SecretSql<'_>| vec![v.embed_literal("ALTER SUBSCRIPTION sb CONNECTION ", "")];
+        let red = [secret_stmt("ALTER SUBSCRIPTION sb CONNECTION '********'")];
+        let run = |s: &Secret| materialize_secret(&red, Some(s), &CONNINFO_RULE, SECRET_CONNECTION_MISSING, forms);
+        let at = Secret::new(&format!("{MARKER} {}", "p".repeat(MAX_CONNINFO_BYTES - MARKER.len() - 1)));
+        let exec = run(&at).unwrap();
+        match &exec[0].sql {
+            ExecSql::Secret(p) => {
+                assert!(p.sql().starts_with("ALTER SUBSCRIPTION sb CONNECTION '") && p.sql().contains(MARKER));
+                assert!(build::scan_semicolons(p.sql()).is_clean());
+            }
+            _ => panic!("gizli ifade somutlaşmadı"),
+        }
+        let dbg = format!("{exec:?}");
+        assert!(!dbg.contains(MARKER) && !dbg.contains("ALTER SUBSCRIPTION"), "{dbg}");
+        // Ters bölü → E'…' (quote_literal).
+        let esc = Secret::new(&format!("host=h password='{MARKER}\\'x'"));
+        match &run(&esc).unwrap()[0].sql {
+            ExecSql::Secret(p) => assert_eq!(p.sql(), format!("ALTER SUBSCRIPTION sb CONNECTION E'host=h password=''{MARKER}\\\\''x'''")),
+            _ => panic!("gizli ifade somutlaşmadı"),
+        }
+        let over = Secret::new(&format!("{MARKER}{}", "p".repeat(MAX_CONNINFO_BYTES + 1 - MARKER.len())));
+        let nul = Secret::new(&format!("{MARKER}{}", char::from(0)));
+        for (bad, want) in [(Secret::new(""), CONNINFO_EMPTY_MSG), (nul, CONNINFO_NUL_MSG), (over, CONNINFO_TOO_LONG_MSG)] {
+            let e = run(&bad).unwrap_err();
+            assert!(matches!(&e, Error::Invalid(m) if m == want), "{e:?}");
+            let p = crate::ddl_payload(&e);
+            assert!(!p.message.contains(MARKER) && !p.message.contains("8193") && !p.message.contains("ppp"), "{}", p.message);
+        }
+        // Parola kuralı aynı 8192 baytı reddeder (tür başına kural).
+        assert!(matches!(
+            materialize_secret(&red, Some(&at), &PASSWORD_RULE, SECRET_MISSING, forms),
+            Err(Error::Invalid(m)) if m == role::SECRET_TOO_LONG_MSG
+        ));
+        // Değer yok → türün eksik iletisi.
+        assert!(matches!(
+            materialize_secret(&red, None, &CONNINFO_RULE, SECRET_CONNECTION_MISSING, forms),
+            Err(Error::Invalid(m)) if m == SECRET_CONNECTION_MISSING
+        ));
     }
 
     #[test]
@@ -3711,7 +3867,7 @@ mod tests {
             assert!(view.errors.is_empty(), "{:?}", view.errors);
             assert!(!format!("{view:?}").contains(MARKER) && !serde_json::to_string(&view).unwrap().contains(MARKER));
             password_gate(&view.statements, Some(&secret), request_def(req)).unwrap();
-            let exec = materialize(&view.statements, req, Some(&secret)).unwrap();
+            let exec = materialize(&view.statements, req, Some(&secret), &BuildCtx { version_num: 160000, concurrently: false }).unwrap();
             assert_eq!(exec.iter().filter(|e| matches!(e.sql, ExecSql::Secret(_))).count(), 1, "{req:?}");
             assert!(!format!("{exec:?}").contains(MARKER), "çalıştırma listesi Debug'ında değer var");
             // Değer eksik → SECRET_MISSING (kod role_password_missing).
