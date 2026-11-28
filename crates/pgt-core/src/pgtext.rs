@@ -107,10 +107,15 @@ pub fn is_invalid_utf8_error(e: &tokio_postgres::Error) -> bool {
 
 /// Satırın tüm metin ve metin dizisi sütunları geçerli UTF-8 mi (diğer sütunlara bakılmaz).
 pub fn is_utf8(row: &Row) -> bool {
-    row.columns()
-        .iter()
-        .enumerate()
-        .all(|(i, c)| !Utf8Ok::accepts(c.type_()) || row.try_get::<_, Utf8Ok>(i).is_ok_and(|u| u.0))
+    is_utf8_except(row, &[])
+}
+
+/// [`is_utf8`]; adı `skip`'te olan sütunlara bakılmaz (ör. yalnız kayıplı okunup maskelenen gizli değer: geçersiz
+/// baytları nesneyi salt okunur yapmamalı). Sınama baytları kopyalamaz.
+pub fn is_utf8_except(row: &Row, skip: &[&str]) -> bool {
+    row.columns().iter().enumerate().all(|(i, c)| {
+        skip.contains(&c.name()) || !Utf8Ok::accepts(c.type_()) || row.try_get::<_, Utf8Ok>(i).is_ok_and(|u| u.0)
+    })
 }
 
 /// DDL betiği üretimi için: tüm satırların metin sütunları geçerli UTF-8 değilse `Error::Invalid`.

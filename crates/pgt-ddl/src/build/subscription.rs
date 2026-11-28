@@ -643,7 +643,7 @@ mod tests {
     }
     /// Her plan: tek ifadeler, işaret dizgesi hiçbir dökümde yok, en çok bir gizli ifade ve o ifade `secret_forms(yeni,
     /// ctx, Redacted)` biçimlerinden biriyle birebir aynı (Safe + `SECRET_NOTE`); uyarı ancak gizli ifade varken;
-    /// transaction dışı yalnız Karar 14'teki üç ifade.
+    /// transaction dışı yalnız Karar 14'teki dört ifade (üç + PG 17 failover).
     fn check_plan(p: &Plan, new: &SubscriptionDef, v: u32) {
         assert_single_statements(p);
         let dump = format!("{p:?} {p:#?} {}", render(p));

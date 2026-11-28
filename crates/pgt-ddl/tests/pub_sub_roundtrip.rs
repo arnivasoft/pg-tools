@@ -37,7 +37,7 @@ use pgt_ddl::build;
 use pgt_ddl::error_codes::{PASSWORD_NOT_USED, SECRET_CONNECTION_MISSING, SECRET_FAILURE_MESSAGE, SECRET_MESSAGE_HIDDEN};
 use pgt_ddl::load::{SUBSCRIPTION_LOAD_IN_MSG, SUBSCRIPTION_PRIVILEGE_MSG};
 use pgt_ddl::manager::{
-    PUBLICATION_PARTITIONED_HINT, PUBLICATION_SUPERUSER_HINT, READ_ONLY_PREFIX, SUBSCRIPTION_DROP_CONNECT_HINT,
+    FIND_SUBSCRIPTION_SQL, PUBLICATION_PARTITIONED_HINT, PUBLICATION_SUPERUSER_HINT, READ_ONLY_PREFIX, SUBSCRIPTION_DROP_CONNECT_HINT,
     SUBSCRIPTION_SUPERUSER_HINT,
 };
 use pgt_ddl::*;
@@ -927,8 +927,7 @@ async fn permission_body(ts: TestServer) {
         assert_limited_load(&env, &ts, &l, &r);
     }
     // `find_created` okuma iznine uyar: PG 10–13'te kısıtlı rol `oid`'i okuyamaz (42501 → en iyi çaba `None`).
-    let find = "SELECT s.oid FROM pg_subscription s WHERE s.subname = $1::text                 AND s.subdbid = (SELECT d.oid FROM pg_database d WHERE d.datname = current_database())";
-    let found = limited.query_opt(find, &[&"pgt_perm"]).await;
+    let found = limited.query_opt(FIND_SUBSCRIPTION_SQL, &[&"pgt_perm"]).await;
     eprintln!("PG {}: kısıtlı rolle FIND_SUBSCRIPTION_SQL → {}", v / 10_000, if found.is_ok() { "okunur" } else { "42501" });
     assert_eq!(found.is_ok(), oid_readable, "oid okunabilirliği ile arama uyumlu");
 
@@ -956,6 +955,29 @@ async fn permission_body(ts: TestServer) {
     assert!(matches!(&e, Error::NotFound(m) if m == "subscription"), "{e:?}");
     // Süper kullanıcı oid süzgeciyle yine doğru aboneliği yükler.
     assert_eq!(load_ok(&env, ObjectKind::Subscription, oid).await, l);
+
+    // Son inceleme M3: `subconninfo`'daki geçersiz UTF-8 aboneliği salt okunur yapmaz (maske kayıplı dizgeden). UTF8
+    // veritabanı metin girişini doğrular; geçersiz bayt dizisi yalnız PG 14+'ın kestiği multirange adından
+    // (`name → text` doğrulamasız) kurulabilir.
+    if v >= 140000 {
+        let range = pgt_core::testing::invalid_utf8_range_name();
+        env.sql(&format!(
+            "CREATE TYPE public.\"{range}\" AS RANGE (SUBTYPE = int4);
+             UPDATE pg_catalog.pg_subscription SET subconninfo = subconninfo || ' application_name=' || (
+               SELECT t.typname::text FROM pg_catalog.pg_range r JOIN pg_catalog.pg_type t ON t.oid = r.rngmultitypid
+               JOIN pg_catalog.pg_type rt ON rt.oid = r.rngtypid WHERE rt.typname = '{range}')
+             WHERE oid = {oid}"
+        ))
+        .await;
+        let x = sb(&load_ok(&env, ObjectKind::Subscription, oid).await);
+        assert!(x.editable && x.unsupported.is_empty(), "geçersiz UTF-8 conninfo salt okunur yapmamalı: {:?}", x.unsupported);
+        let masked = x.connection_masked.as_deref().unwrap_or_default();
+        assert!(masked.contains('\u{FFFD}'), "conninfo geçersiz bayt taşımalı (test kurgusu)");
+        assert!(!masked.contains(MARKER) && x.password_set == Some(true));
+        assert_eq!(SubscriptionDef { connection_masked: None, ..x }, SubscriptionDef { connection_masked: None, ..sb(&l) });
+    } else {
+        eprintln!("PG {}: geçersiz UTF-8 conninfo adımı PG 14+ gerektirir, atlanıyor", v / 10_000);
+    }
 }
 
 /// Kısıtlı rolün yüklemesi: subconninfo okunamaz (maske/parola durumu `None`), tanım düzenlenebilir ve bağlantı dışı

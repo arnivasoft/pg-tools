@@ -493,7 +493,7 @@ Aşağıdaki maddeler **gönderilen** davranışı anlatır (kod ve Docker PG 10
 - **`connectionMasked` / `passwordSet`** (`conninfo_mask_state` → `(maske, Option<bool>)`): `passwordSet` yalnız anahtarı **birebir `password`** olan öğe (büyük/küçük harf duyarsız) ya da URI kullanıcı-parolası için `true` olur; `sslpassword` vb. yalnız maskelenir, sayılmaz. **Boş parola `Some(false)`** (`password=`, `password=''`, `postgresql://u:@h`, URI `?password=`); **anahtar yinelenirse son değer geçerlidir** (libpq; URI'de sorgu parametresi kullanıcı-parolasından sonra gelir). **Belirsiz dizge** (maske tümüyle `********`) → `None`. `subconninfo` okunamıyorsa (PG 14+ kısıtlı rol) ikisi de `None` olur ve abonelik **düzenlenebilir kalır**.
 - **`refreshPublication`** `{ copyData }` bir **eylem niyetidir**: yükleyici döndürmez (`null`, TS'de isteğe bağlı), alter'da gönderilir; create'te alan hatasıdır (`refreshPublication`: "Yalnız düzenlemede kullanılır.").
 - **`PlanRequest::Drop.keepSlot`** (TS'de isteğe bağlı, varsayılan `false`): yalnız Subscription; başka türde `keepSlot` alan hatasıdır.
-- **`unsupported` biçimleri ve R5:** eklentiye ait yayın (`EXTENSION <e> (eklentiye ait)`), geçersiz UTF-8, `abonelik seçenekleri okunamadı (yetki)` (modellenen bir seçenek sütunu okunamıyor; bilinmeyen değerle `SET` farkı hesaplanamaz), `desteklenmeyen synchronous_commit değeri`, `desteklenmeyen streaming değeri`; tanınmayan `publish_generated_columns` / `two_phase` / `origin` değeri genel gerekçeye düşer. Gerekçe metinleri sabittir ve ad/değer içermez (`read_only_reason` `PREFIXES` 51 → 54). Okunamayan `subconninfo` salt okunur **yapmaz**.
+- **`unsupported` biçimleri ve R5:** eklentiye ait yayın (`EXTENSION <e> (eklentiye ait)`), geçersiz UTF-8, `abonelik seçenekleri okunamadı (yetki)` (modellenen bir seçenek sütunu okunamıyor; bilinmeyen değerle `SET` farkı hesaplanamaz), `desteklenmeyen synchronous_commit değeri`, `desteklenmeyen streaming değeri`; tanınmayan `publish_generated_columns` / `two_phase` / `origin` değeri genel gerekçeye düşer. Gerekçe metinleri sabittir ve ad/değer içermez (`read_only_reason` `PREFIXES` 51 → 54). Okunamayan `subconninfo` salt okunur **yapmaz**; **`subconninfo`'daki geçersiz UTF-8 de yapmaz** (son düzeltme turu): UTF-8 sınaması `conninfo` dışındaki sütunlara uygulanır (`pgtext::is_utf8_except`), maske kayıplı dizgeden üretilir (geçersiz bayt → U+FFFD), ham baytlar yine sıfırlanır. Ad, sahip, yayın ve slot adındaki geçersiz UTF-8 `INVALID_UTF8_REASON` verir (Docker PG 14+: `subscription_read_permissions`).
 
 ### 15.2 Alan yolları (`FieldError.path`) ve iletiler
 
@@ -572,9 +572,9 @@ Aşağıdaki maddeler **gönderilen** davranışı anlatır (kod ve Docker PG 10
 | SQLSTATE | Durum | İpucu |
 |---|---|---|
 | `42501` | `CREATE SUBSCRIPTION` | `SUBSCRIPTION_SUPERUSER_HINT` |
-| `42501` | `CREATE/ALTER PUBLICATION` + `FOR ALL TABLES` / `TABLES IN SCHEMA` | `PUBLICATION_SUPERUSER_HINT` (`FOR TABLE` genel `PRIVILEGE_HINT`) |
+| `42501` | `CREATE PUBLICATION <ad> FOR ALL TABLES` / `FOR TABLES IN SCHEMA` (ifade başı, ad atlanarak), şemalı create isteği, `ALTER PUBLICATION <ad> ADD TABLES IN SCHEMA` | `PUBLICATION_SUPERUSER_HINT` (`FOR TABLE` ve `DROP TABLES IN SCHEMA` genel `PRIVILEGE_HINT`; tırnaklı ad ya da süzgeç metnindeki alt dize eşleşmez) |
 | `42601` (PG 10–13) / `55000` (PG 14+) | **devre dışı** abonelikte `REFRESH PUBLICATION` | `SUBSCRIPTION_REFRESH_DISABLED_HINT` |
-| `XX000` (PG 10–13) / `08006` (PG 14+) | bağlanamayan **slotlu** `DROP SUBSCRIPTION` | `SUBSCRIPTION_DROP_CONNECT_HINT`: **`override_hint_for`** (spec §4.2: PG yeni sürümlerde kendi İngilizce ipucunu verir; XX000 genel kod olduğundan tür + ifade öneki birlikte aranır; çok satırlı libpq iletisinden kod ayrıştırılamaz) |
+| `XX000` (PG 10–13) / `08006` (PG 14+) | bağlanamayan ya da uzak slotu silemeyen **slotlu** `DROP SUBSCRIPTION` | `SUBSCRIPTION_DROP_CONNECT_HINT` ("Yayıncıya bağlanılamadı ya da uzak slot silinemedi; …"): **`override_hint_for`** (spec §4.2: PG yeni sürümlerde kendi İngilizce ipucunu verir; XX000 genel kod olduğundan tür + ifade öneki birlikte aranır; çok satırlı libpq iletisinden kod ayrıştırılamaz) |
 | `0A000` (PG 10–12) | bölümlenmiş tabloyu `ADD TABLE ONLY` | `PUBLICATION_PARTITIONED_HINT`: **`override_hint_for`** (PG kendi İngilizce ipucunu verir; plan Karar 19 bunu `hint_for`'a koymuştu) |
 | `42710` | yinelenen yayın/abonelik, tablo zaten yayında | özel ipucu yok |
 
@@ -586,9 +586,9 @@ Aşağıdaki maddeler **gönderilen** davranışı anlatır (kod ve Docker PG 10
 - **Ölçüm:** tam matris (PG 10–18, 9 sürüm, `-SkipPerf`, port tabanı 55600 kopyası) Task 7'de **`a335f7d` üzerinde 2075 geçti / 0 başarısız**; Task 8 yalnız belge değiştirdiğinden matris yeniden koşulmadı.
 - **Matris betiği:** `scripts/test-matrix.ps1`'e **`wal_level=logical`** (`max_replication_slots=20`, `max_wal_senders=20`) eklendi. **`-PortBase` hâlâ ayrı `fix/test-matrix-port-base` dalındadır**; matris bu makinede port tabanı 55600 olan bir kopyayla koşulur.
 - **Ana paket bütçesi:** ana paket **126,132 B**, başlangıç **153,805 B** (değişmedi). Plan 40'ın `ddl-kinds.ts`/menü kancası **adı konmuş telafi** ister.
-- **Son düzeltme turunda ele alınacak (bilinen sınırlar):**
-  - `PARTIAL_APPLY_HINT` yalnız **başarısız ifade** transaction dışıysa eklenir; create'te transaction dışı CREATE başarılı, ardından transaction içi COMMENT/OWNER başarısız olursa (`committed = 1`, `created` dolu) ipucu eklenmez. Kural `committed > 0` ve öncesinde transaction dışı ifade olacak biçimde gevşetilecek.
-  - `2F003` (PG 16+ parolasız dizge) için kural ipucu yok.
-  - `XX000` ipucu metni "Yayıncıya bağlanılamadı" der; XX000 slot bırakılamaması gibi başka nedenleri de kapsar ("bağlanılamadı ya da slot bırakılamadı" olacak).
-  - `42501` + `FOR ALL TABLES` eşleşmesi metin aramasıdır ve fazla geniştir; daraltılacak.
+- **Son düzeltme turunda ele alındı** (önceki bilinen sınırlar; hepsi giderildi):
+  - ~~`PARTIAL_APPLY_HINT` yalnız başarısız ifade transaction dışıysa eklenir~~ → **yapıldı**: `committed > 0` ve başarısız ifade ya da öncesinde transaction dışı ifade (§15.3).
+  - ~~`2F003` için kural ipucu yok~~ → **yapıldı**: `SUBSCRIPTION_PASSWORD_REQUIRED_HINT` (§15.7).
+  - ~~`XX000` ipucu metni yalnız bağlantıyı söyler~~ → **yapıldı**: "Yayıncıya bağlanılamadı ya da uzak slot silinemedi; …" (eylem önerisi aynı).
+  - ~~`42501` + `FOR ALL TABLES` eşleşmesi metin aramasıdır~~ → **yapıldı**: ifade başı eşleşmesi (§15.7).
 - **Diğer bilinen sınırlar:** `find_created` PG 10–13'te kısıtlı rol için `None` döner (en iyi çaba); REFRESH-devre-dışı ipucu Docker'da **ulaşılamaz** (üretici alan hatası ve nesne denetimi yönetici yolunu önce kapatır; yalnız birim düzeyinde sabit); tablo eşitleme (tablesync) slotları yayıncıda kalabilir; aynı kümede `createSlot = true` askıda kalır (uyarı vardır); bağlantı dizgesi kısmi düzenlenemez; `two_phase` yalnız create'te; `ALTER SUBSCRIPTION … SKIP` ve `ADD/DROP PUBLICATION` yoktur; yetkiler (`GRANT`) Plan 20 matrisinde yoktur; çoğaltma izleme backlog'dadır.

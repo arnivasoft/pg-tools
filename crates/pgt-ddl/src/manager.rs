@@ -281,8 +281,9 @@ const FIND_FOREIGN_TABLE_SQL: &str = "SELECT c.oid FROM pg_class c JOIN pg_names
 /// Plan 39b Karar 20: yayın adla (veritabanı kapsamlı).
 const FIND_PUBLICATION_SQL: &str = "SELECT oid FROM pg_publication WHERE pubname = $1";
 /// Abonelik adla, yalnız bağlı veritabanında (`pg_subscription` küme geneli paylaşılan katalogdur). PG 10–13'te
-/// kısıtlı rol `oid`'i okuyamaz (42501) → en iyi çaba `None`.
-const FIND_SUBSCRIPTION_SQL: &str = "SELECT s.oid FROM pg_subscription s WHERE s.subname = $1 \
+/// kısıtlı rol `oid`'i okuyamaz (42501) → en iyi çaba `None`. Docker okuma izni testi aynı sabiti kullanır (kopya yok).
+#[doc(hidden)]
+pub const FIND_SUBSCRIPTION_SQL: &str = "SELECT s.oid FROM pg_subscription s WHERE s.subname = $1 \
      AND s.subdbid = (SELECT d.oid FROM pg_database d WHERE d.datname = current_database())";
 
 /// `find_created` sorgu parametresi.
@@ -442,9 +443,16 @@ pub const SUBSCRIPTION_SUPERUSER_HINT: &str =
 pub const PUBLICATION_SUPERUSER_HINT: &str = "FOR ALL TABLES ve TABLES IN SCHEMA yayınları süper kullanıcı ister.";
 /// Plan 39b Karar 19: slotlu `DROP SUBSCRIPTION` yayıncıya bağlanamadı (PG 10–13 XX000, PG 14+ 08006; Task 6'da
 /// gözlendi). Yeni PG sürümleri İngilizce `SET (slot_name = NONE)` ipucu verir; `override_hint_for`'da onun yerine
-/// arayüzdeki eylemi söyler.
-pub const SUBSCRIPTION_DROP_CONNECT_HINT: &str =
-    "Yayıncıya bağlanılamadı; 'Slotu bırakarak sil' seçeneğini kullanın (uzak slotu elle silmeniz gerekir).";
+/// arayüzdeki eylemi söyler. XX000 genel koddur (ör. uzak slot silinemedi) → metin iki nedeni de kapsar.
+pub const SUBSCRIPTION_DROP_CONNECT_HINT: &str = "Yayıncıya bağlanılamadı ya da uzak slot silinemedi; 'Slotu bırakarak \
+     sil' seçeneğini kullanın (uzak slotu elle silmeniz gerekir).";
+/// PG 16+ `password_required`: parolasız bağlantı dizgesi (2F003) — `CREATE SUBSCRIPTION` / `CONNECTION`. Bu ifadeler
+/// gizlidir (PG iletisi ve ipucu silinir); tek bilgi kanalı bu ipucudur.
+pub const SUBSCRIPTION_PASSWORD_REQUIRED_HINT: &str =
+    "Bağlantı dizgesine parola ekleyin ya da password_required'ı kapatın (süper kullanıcı gerekir).";
+/// PG 10–15: abonelik sahibi süper kullanıcı olmalı (`ALTER SUBSCRIPTION … OWNER TO`, 42501). Gizli create planında
+/// PG iletisi sabitlendiğinden nedeni bu ipucu söyler.
+pub const SUBSCRIPTION_OWNER_HINT: &str = "PG 16 öncesinde abonelik sahibi süper kullanıcı olmalı.";
 /// Plan 39b Karar 19: devre dışı abonelikte REFRESH (PG 10–13 42601, PG 14+ 55000). Üretici alan hatasıyla önler;
 /// ipucu yarış/dış değişiklik içindir.
 pub const SUBSCRIPTION_REFRESH_DISABLED_HINT: &str = "REFRESH PUBLICATION etkin abonelik ister.";
@@ -666,9 +674,11 @@ fn read_only_reason(entry: Option<&str>) -> &'static str {
 }
 
 /// Başarısızlıkta `created` için yeniden aranacak tanım: yalnızca en az bir ifade kalıcılaşmışsa (`committed ≥ 1`;
-/// transaction dışı planlarda önceki ifadeler geri alınmaz — ör. `CREATE TABLESPACE` başarılı, `COMMENT` başarısız).
-fn created_after_failure(created: &Option<ObjectDef>, committed: u32) -> Option<&ObjectDef> {
-    created.as_ref().filter(|_| committed >= 1)
+/// transaction dışı planlarda önceki ifadeler geri alınmaz — ör. `CREATE TABLESPACE` başarılı, `COMMENT` başarısız)
+/// ya da sonuç belirsizse (`outcome_unknown`: COMMIT ya da transaction dışı ifade sırasında bağlantı koptu; başarısız
+/// ifade kalıcılaşmış olabilir → en iyi çaba, bulunamazsa `None`).
+fn created_after_failure(created: &Option<ObjectDef>, committed: u32, outcome_unknown: bool) -> Option<&ObjectDef> {
+    created.as_ref().filter(|_| committed >= 1 || outcome_unknown)
 }
 
 /// İpucu kararının istekten gelen bağlamı (başarısız ifadenin metni dışında).
@@ -676,6 +686,8 @@ fn created_after_failure(created: &Option<ObjectDef>, committed: u32) -> Option<
 pub(crate) struct HintCtx {
     /// İstenen fonksiyon tanımı `LEAKPROOF` (create ya da alter'ın yeni tarafı).
     pub(crate) leakproof: bool,
+    /// Oluşturulan yayın `TABLES IN SCHEMA` içeriyor (create ifadesinde şema listesi süzgeçlerden sonra gelebilir).
+    pub(crate) publication_schemas: bool,
 }
 
 impl HintCtx {
@@ -684,7 +696,8 @@ impl HintCtx {
             PlanRequest::Create { def: ObjectDef::Function(d), .. } | PlanRequest::Alter { new: ObjectDef::Function(d), .. } => d.leakproof,
             _ => false,
         };
-        HintCtx { leakproof }
+        let publication_schemas = matches!(req, PlanRequest::Create { def: ObjectDef::Publication(d), .. } if !d.schemas.is_empty());
+        HintCtx { leakproof, publication_schemas }
     }
 }
 
@@ -882,6 +895,23 @@ fn materialize_secret<'a>(
         .collect())
 }
 
+/// `prefix` ile başlayan ifadede nesne adından (tırnaklı — `""` kaçışlı — ya da tırnaksız tek tanımlayıcı) sonraki
+/// kısım; ifade `prefix` ile başlamıyorsa ya da tırnak kapanmıyorsa `None`. İpucu eşleşmesi ifade başına bağlanır
+/// (adın ya da süzgeç metninin içindeki alt dize eşleşmez).
+fn after_name<'a>(sql: &'a str, prefix: &str) -> Option<&'a str> {
+    let rest = sql.strip_prefix(prefix)?;
+    let Some(quoted) = rest.strip_prefix('"') else { return Some(&rest[rest.find(' ').unwrap_or(rest.len())..]) };
+    let mut i = 0;
+    while let Some(p) = quoted[i..].find('"') {
+        let end = i + p + 1;
+        if !quoted[end..].starts_with('"') {
+            return Some(&quoted[end..]);
+        }
+        i = end + 1;
+    }
+    None
+}
+
 /// İfadeye ve SQLSTATE'e göre ipucu (Karar 1/8/9, inceleme m-2: kod tek başına yetmez, başarısız ifade de eşleşmeli).
 fn hint_for(kind: ObjectKind, op: &str, ctx: HintCtx, sql: &str, code: &str) -> Option<&'static str> {
     let routine = matches!(kind, ObjectKind::Function | ObjectKind::Procedure);
@@ -947,10 +977,29 @@ fn hint_for(kind: ObjectKind, op: &str, ctx: HintCtx, sql: &str, code: &str) -> 
         // Plan 39b Karar 19 (SQLSTATE'ler Task 6'da Docker'da sabitlendi): tür + başarısız ifade birlikte eşleşmeli.
         // 42710 (yinelenen yayın/abonelik, tablo zaten yayında) özel ipucu almaz.
         ("42501", ObjectKind::Subscription) if sql.starts_with("CREATE SUBSCRIPTION ") => SUBSCRIPTION_SUPERUSER_HINT,
-        // Yalnız FOR ALL TABLES / TABLES IN SCHEMA; tablo listeli yayındaki 42501 (sahip değil) genel ipucunu alır.
+        // PG 10–15'te sahip süper kullanıcı olmalı; gizli create planında PG iletisi sabit olduğundan tek bilgi bu.
+        ("42501", ObjectKind::Subscription)
+            if after_name(sql, "ALTER SUBSCRIPTION ").is_some_and(|r| r.starts_with(" OWNER TO ")) =>
+        {
+            SUBSCRIPTION_OWNER_HINT
+        }
+        // PG 16+ `password_required`: yalnız gizli bağlantı ifadeleri (create ve CONNECTION); PG ipucu orada silinir.
+        ("2F003", ObjectKind::Subscription)
+            if sql.starts_with("CREATE SUBSCRIPTION ")
+                || after_name(sql, "ALTER SUBSCRIPTION ").is_some_and(|r| r.starts_with(" CONNECTION ")) =>
+        {
+            SUBSCRIPTION_PASSWORD_REQUIRED_HINT
+        }
+        // Yalnız FOR ALL TABLES / TABLES IN SCHEMA ekleme; tablo listeli yayındaki 42501 (sahip değil) ve şema çıkarma
+        // (`DROP TABLES IN SCHEMA`, yalnız sahiplik ister) genel ipucunu alır. Eşleşme ifade başındadır (ad atlanarak):
+        // tırnaklı ad ya da süzgeç metnindeki alt dize eşleşmez. Create'te şema listesi süzgeçlerden sonra gelebilir →
+        // istekten (`HintCtx.publication_schemas`).
         ("42501", ObjectKind::Publication)
-            if (sql.starts_with("CREATE PUBLICATION ") || sql.starts_with("ALTER PUBLICATION "))
-                && (sql.contains(" FOR ALL TABLES") || sql.contains("TABLES IN SCHEMA ")) =>
+            if after_name(sql, "CREATE PUBLICATION ").is_some_and(|r| {
+                r.starts_with(" FOR ALL TABLES") || r.starts_with(" FOR TABLES IN SCHEMA ") || ctx.publication_schemas
+            })
+                || after_name(sql, "ALTER PUBLICATION ")
+                    .is_some_and(|r| r.starts_with(" ADD TABLES IN SCHEMA ") || r.starts_with(" SET TABLES IN SCHEMA ")) =>
         {
             PUBLICATION_SUPERUSER_HINT
         }
@@ -1026,7 +1075,9 @@ fn scrub_secret_payload(kind: ObjectKind, secret: bool, failed: Option<&Statemen
     kind != ObjectKind::Role && (secret || failed.is_some_and(|s| s.redacted))
 }
 
-/// `failure_payload_for` + istek bağlamı (`HintCtx`) ve planın gizli değer planı olup olmadığı (`secret`).
+/// `failure_payload_for` + istek bağlamı (`HintCtx`) ve planın gizli değer planı olup olmadığı (`secret`). Test
+/// yardımcısı: plan yalnız başarısız ifadeden ibaretmiş gibi (`failure_payload_in`, `failed_index = 0`).
+#[cfg(test)]
 pub(crate) fn failure_payload_with(
     kind: ObjectKind,
     op: &str,
@@ -1036,6 +1087,30 @@ pub(crate) fn failure_payload_with(
     committed: u32,
     e: &Error,
 ) -> ErrorPayload {
+    failure_payload_in(kind, op, ctx, secret, failed.map_or(&[][..], std::slice::from_ref), 0, committed, e)
+}
+
+/// Kısmi uygulama: en az bir ifade kalıcılaştı (`committed > 0`) ve başarısız ifade ya da öncekilerden biri
+/// transaction dışı. Örnek: transaction dışı `CREATE SUBSCRIPTION` başarılı, ardından transaction içi COMMENT/OWNER
+/// başarısız (`committed = 1`) — kural yalnız başarısız ifadeye baksaydı ipucu eklenmezdi.
+fn partial_apply(statements: &[Statement], failed_index: usize, committed: u32) -> bool {
+    committed > 0 && statements.iter().take(failed_index.saturating_add(1)).any(|s| !s.transactional)
+}
+
+/// Başarısız ifadenin arayüz yükü (üretim yolu): `statements[failed_index]` başarısız ifadedir.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn failure_payload_in(
+    kind: ObjectKind,
+    op: &str,
+    ctx: HintCtx,
+    secret: bool,
+    statements: &[Statement],
+    failed_index: u32,
+    committed: u32,
+    e: &Error,
+) -> ErrorPayload {
+    let failed_index = failed_index as usize;
+    let failed = statements.get(failed_index);
     let mut p = apply::failure_payload(e);
     if scrub_secret_payload(kind, secret, failed) {
         // Plan 39a Karar 7: rol dışı gizli ifade düz metin değer taşır; sunucu iletisi/ayrıntısı/ipucu onu (ya da
@@ -1059,7 +1134,7 @@ pub(crate) fn failure_payload_with(
             p.hint = hint_for(kind, op, ctx, &s.sql, code).map(str::to_string);
         }
     }
-    if p.hint.is_none() && committed > 0 && failed.is_some_and(|s| !s.transactional) {
+    if p.hint.is_none() && partial_apply(statements, failed_index, committed) {
         p.hint = Some(PARTIAL_APPLY_HINT.into());
     }
     p
@@ -1457,10 +1532,11 @@ impl DdlManager {
                 let error = if outcome_unknown {
                     unknown_payload_for(kind, secret, failed, &error)
                 } else {
-                    failure_payload_with(kind, op, hint, secret, failed, committed, &error)
+                    failure_payload_in(kind, op, hint, secret, statements, failed_index, committed, &error)
                 };
                 // Kısmi uygulama: oluşturulan/yeniden adlandırılan nesne yine de bulunur (ör. CREATE DATABASE kalıcı).
-                let created = match created_after_failure(&created, committed) {
+                // Sonuç belirsizse (bağlantı koptu) en iyi çaba aranır: başarısız ifade de kalıcılaşmış olabilir.
+                let created = match created_after_failure(&created, committed, outcome_unknown) {
                     Some(def) => self.find_created(server, target, def).await,
                     None => None,
                 };
@@ -3687,9 +3763,12 @@ mod tests {
         assert!(view.statements[0].sql.starts_with("CREATE TABLESPACE ") && view.statements[1].sql.starts_with("COMMENT ON TABLESPACE "));
         // COMMENT (indeks 1) başarısız → bir ifade kalıcı → `created` aranır; CREATE başarısızsa aranmaz.
         let created = Some(ObjectDef::Tablespace(tablespace("pgt_ts")));
-        assert!(created_after_failure(&created, 1).is_some());
-        assert!(created_after_failure(&created, 0).is_none());
-        assert!(created_after_failure(&None, 1).is_none());
+        assert!(created_after_failure(&created, 1, false).is_some());
+        assert!(created_after_failure(&created, 0, false).is_none());
+        assert!(created_after_failure(&None, 1, false).is_none());
+        // Sonuç belirsiz (bağlantı transaction dışı CREATE sırasında koptu): hiçbir ifade sayılmasa da aranır.
+        assert!(created_after_failure(&created, 0, true).is_some());
+        assert!(created_after_failure(&None, 0, true).is_none());
         // Kısmi uygulama ipucu: ipucu yoksa kısmi uygulama söylenir.
         let p = failure_payload_for(ObjectKind::Tablespace, "create", view.statements.get(1), 1, &q("XX000", None));
         assert_eq!(p.hint.as_deref(), Some(PARTIAL_APPLY_HINT));
@@ -4242,15 +4321,34 @@ mod tests {
         let (p, s) = (ObjectKind::Publication, ObjectKind::Subscription);
         let create_sub = "CREATE SUBSCRIPTION s CONNECTION '********' PUBLICATION p";
         type Case<'a> = (ObjectKind, &'a str, &'a str, &'a str, Option<&'a str>);
-        let cases: [Case; 21] = [
+        let cases: [Case; 35] = [
             (s, "create", create_sub, "42501", Some(SUBSCRIPTION_SUPERUSER_HINT)),
-            // COMMENT/OWNER gibi diğer abonelik ifadeleri genel yetki ipucunu alır.
-            (s, "create", "ALTER SUBSCRIPTION s OWNER TO r", "42501", Some(PRIVILEGE_HINT)),
+            // OWNER TO: PG 10–15 sahip süper kullanıcı olmalı (gizli create planında tek bilgi kanalı).
+            (s, "create", "ALTER SUBSCRIPTION s OWNER TO r", "42501", Some(SUBSCRIPTION_OWNER_HINT)),
+            (s, "alter", "ALTER SUBSCRIPTION \"a \"\" b\" OWNER TO r", "42501", Some(SUBSCRIPTION_OWNER_HINT)),
+            // Tırnaklı addaki alt dize eşleşmez; COMMENT gibi diğer abonelik ifadeleri genel yetki ipucunu alır.
+            (s, "alter", "ALTER SUBSCRIPTION \"x OWNER TO y\" DISABLE", "42501", Some(PRIVILEGE_HINT)),
             (s, "alter", "COMMENT ON SUBSCRIPTION s IS 'x'", "42501", Some(PRIVILEGE_HINT)),
+            // PG 16+ password_required (2F003): yalnız create ve CONNECTION.
+            (s, "create", create_sub, "2F003", Some(SUBSCRIPTION_PASSWORD_REQUIRED_HINT)),
+            (s, "alter", "ALTER SUBSCRIPTION s CONNECTION '********'", "2F003", Some(SUBSCRIPTION_PASSWORD_REQUIRED_HINT)),
+            (s, "alter", "ALTER SUBSCRIPTION \"s\" CONNECTION '********'", "2F003", Some(SUBSCRIPTION_PASSWORD_REQUIRED_HINT)),
+            (s, "alter", "ALTER SUBSCRIPTION \"x CONNECTION y\" ENABLE", "2F003", None),
+            (s, "alter", "ALTER SUBSCRIPTION s REFRESH PUBLICATION", "2F003", None),
+            (p, "create", "CREATE PUBLICATION p", "2F003", None),
             (p, "create", "CREATE PUBLICATION p FOR ALL TABLES", "42501", Some(PUBLICATION_SUPERUSER_HINT)),
+            (p, "create", "CREATE PUBLICATION \"p q\" FOR ALL TABLES WITH (publish = 'insert')", "42501", Some(PUBLICATION_SUPERUSER_HINT)),
             (p, "create", "CREATE PUBLICATION p FOR TABLES IN SCHEMA s", "42501", Some(PUBLICATION_SUPERUSER_HINT)),
-            (p, "create", "CREATE PUBLICATION p FOR TABLE ONLY public.t, TABLES IN SCHEMA s", "42501", Some(PUBLICATION_SUPERUSER_HINT)),
+            // Süzgeçten sonra gelen şema listesi istekten okunur (`HintCtx.publication_schemas`; aşağıda); bağlamsız
+            // metin araması yapılmaz.
+            (p, "create", "CREATE PUBLICATION p FOR TABLE ONLY public.t, TABLES IN SCHEMA s", "42501", Some(PRIVILEGE_HINT)),
             (p, "alter", "ALTER PUBLICATION p ADD TABLES IN SCHEMA s", "42501", Some(PUBLICATION_SUPERUSER_HINT)),
+            (p, "alter", "ALTER PUBLICATION \"p\"\"\" ADD TABLES IN SCHEMA s", "42501", Some(PUBLICATION_SUPERUSER_HINT)),
+            // Şema çıkarma yalnız sahiplik ister; tırnaklı ad ya da süzgeç metnindeki alt dize eşleşmez.
+            (p, "alter", "ALTER PUBLICATION p DROP TABLES IN SCHEMA s", "42501", Some(PRIVILEGE_HINT)),
+            (p, "create", "CREATE PUBLICATION \"x FOR ALL TABLES\" FOR TABLE ONLY public.t", "42501", Some(PRIVILEGE_HINT)),
+            (p, "create", "CREATE PUBLICATION p FOR TABLE ONLY public.t WHERE (v <> ' FOR ALL TABLES, TABLES IN SCHEMA x')", "42501", Some(PRIVILEGE_HINT)),
+            (p, "alter", "ALTER PUBLICATION \"y ADD TABLES IN SCHEMA \" ADD TABLE ONLY public.t", "42501", Some(PRIVILEGE_HINT)),
             // FOR TABLE (ALL/SCHEMA değil): genel yetki ipucu.
             (p, "create", "CREATE PUBLICATION p FOR TABLE ONLY public.t", "42501", Some(PRIVILEGE_HINT)),
             (p, "alter", "ALTER PUBLICATION p ADD TABLE ONLY public.t", "42501", Some(PRIVILEGE_HINT)),
@@ -4327,18 +4425,81 @@ mod tests {
                 (SECRET_FAILURE_MESSAGE, None, Some(SUBSCRIPTION_SUPERUSER_HINT))
             );
         }
-        // Gizli plandaki (create sonrası) OWNER ifadesi: ileti sabit, genel yetki ipucu.
+        // Gizli plandaki (create sonrası) OWNER ifadesi: ileti sabit, PG 10–15 sahip ipucu (PG iletisi silindiği için).
         let r = failure_payload_with(s, "create", none, true, Some(&stmt("ALTER SUBSCRIPTION s OWNER TO r", false)), 1, &e);
-        assert_eq!((r.message.as_str(), r.hint.as_deref()), (SECRET_FAILURE_MESSAGE, Some(PRIVILEGE_HINT)));
+        assert_eq!((r.message.as_str(), r.hint.as_deref()), (SECRET_FAILURE_MESSAGE, Some(SUBSCRIPTION_OWNER_HINT)));
+        // Gizli create/CONNECTION'da 2F003: PG ipucu silinir, kural ipucu tek bilgi kanalıdır.
+        let pw = Error::Query { sqlstate: Some("2F003".into()), message: MARKER.into(), detail: Some(MARKER.into()), hint: Some(MARKER.into()) };
+        for sql in [create_sub, "ALTER SUBSCRIPTION s CONNECTION '********'"] {
+            let r = failure_payload_with(s, "alter", none, true, Some(&secret_stmt(sql)), 0, &pw);
+            assert_eq!(
+                (r.message.as_str(), r.detail.as_deref(), r.hint.as_deref()),
+                (SECRET_FAILURE_MESSAGE, None, Some(SUBSCRIPTION_PASSWORD_REQUIRED_HINT)),
+                "{sql}"
+            );
+        }
+        // Create'te şema listesi süzgeçlerden sonra gelebilir: istekten gelen bağlam (yalnız create + şemalı yayın).
+        let with_schemas = HintCtx { publication_schemas: true, ..HintCtx::default() };
+        let mixed = "CREATE PUBLICATION p FOR TABLE ONLY public.t WHERE (id > 1), TABLES IN SCHEMA s";
+        assert_eq!(hint_for(p, "create", with_schemas, mixed, "42501"), Some(PUBLICATION_SUPERUSER_HINT));
+        assert_eq!(hint_for(p, "create", none, mixed, "42501"), Some(PRIVILEGE_HINT));
+        assert_eq!(hint_for(p, "alter", with_schemas, "COMMENT ON PUBLICATION p IS 'x'", "42501"), Some(PRIVILEGE_HINT));
+        let mut pd = pub_def("p");
+        assert!(!HintCtx::of(&PlanRequest::Create { def: ObjectDef::Publication(pd.clone()), concurrently: false }).publication_schemas);
+        pd.schemas = vec!["s".into()];
+        assert!(HintCtx::of(&PlanRequest::Create { def: ObjectDef::Publication(pd.clone()), concurrently: false }).publication_schemas);
+        let alter = PlanRequest::Alter {
+            object: ObjectRef { kind: p, oid: 1 },
+            old: ObjectDef::Publication(pub_def("p")),
+            new: ObjectDef::Publication(pd),
+        };
+        assert!(!HintCtx::of(&alter).publication_schemas, "alter ifadeleri baştan eşleşir");
         for t in [
             SUBSCRIPTION_SUPERUSER_HINT,
             PUBLICATION_SUPERUSER_HINT,
             SUBSCRIPTION_DROP_CONNECT_HINT,
             SUBSCRIPTION_REFRESH_DISABLED_HINT,
             PUBLICATION_PARTITIONED_HINT,
+            SUBSCRIPTION_PASSWORD_REQUIRED_HINT,
+            SUBSCRIPTION_OWNER_HINT,
         ] {
             assert!(!t.contains(MARKER) && !t.is_empty());
         }
+    }
+
+    /// Son inceleme: kısmi uygulama ipucu başarısız ifadeden önceki transaction dışı ifadeleri de sayar (create'te
+    /// transaction dışı CREATE başarılı, transaction içi COMMENT/OWNER başarısız → `committed = 1`).
+    #[test]
+    fn partial_apply_hint_counts_earlier_non_transactional_statements() {
+        let nt = |sql: &str| Statement { sql: sql.into(), risk: Risk::Safe, transactional: false, note: None, redacted: false };
+        let none = HintCtx::default();
+        let s = ObjectKind::Subscription;
+        let plan = [
+            Statement { note: Some(build::SECRET_NOTE.into()), redacted: true, ..nt("CREATE SUBSCRIPTION s CONNECTION '********' PUBLICATION p") },
+            stmt("COMMENT ON SUBSCRIPTION s IS 'x'", false),
+            stmt("ALTER SUBSCRIPTION s OWNER TO r", false),
+        ];
+        // COMMENT başarısız (kural ipucu yok): gizli planda ileti sabit, kısmi uygulama söylenir.
+        let p = failure_payload_in(s, "create", none, true, &plan, 1, 1, &q("42704", Some("pg")));
+        assert_eq!((p.message.as_str(), p.hint.as_deref()), (SECRET_FAILURE_MESSAGE, Some(PARTIAL_APPLY_HINT)));
+        // Kural ipucu önce gelir (OWNER 42501).
+        let p = failure_payload_in(s, "create", none, true, &plan, 2, 1, &q("42501", None));
+        assert_eq!(p.hint.as_deref(), Some(SUBSCRIPTION_OWNER_HINT));
+        // Hiçbir ifade kalıcı değilse (CREATE başarısız) ipucu yok.
+        assert_eq!(failure_payload_in(s, "create", none, true, &plan, 0, 0, &q("42704", None)).hint, None);
+        // Diğer türler: CREATE INDEX CONCURRENTLY (dışı) + COMMENT (içi) başarısız → ipucu; eski kural (başarısız ifade
+        // transaction dışı, önceki blok kalıcı) korunur; tümü transaction içi önek → ipucu yok.
+        let idx_plan = [nt("CREATE INDEX CONCURRENTLY i ON t (a)"), stmt("COMMENT ON INDEX i IS 'x'", false)];
+        let p = failure_payload_in(ObjectKind::Index, "create", none, false, &idx_plan, 1, 1, &q("42704", None));
+        assert_eq!(p.hint.as_deref(), Some(PARTIAL_APPLY_HINT));
+        let tx_then_nt = [stmt("ALTER SUBSCRIPTION s DISABLE", false), nt("ALTER SUBSCRIPTION s REFRESH PUBLICATION")];
+        let p = failure_payload_in(s, "alter", none, false, &tx_then_nt, 1, 1, &q("XX000", None));
+        assert_eq!(p.hint.as_deref(), Some(PARTIAL_APPLY_HINT));
+        let all_tx = [stmt("COMMENT ON TABLE t IS 'a'", false), stmt("COMMENT ON TABLE t IS 'b'", false)];
+        assert_eq!(failure_payload_in(ObjectKind::Table, "alter", none, false, &all_tx, 1, 1, &q("42704", None)).hint, None);
+        // Planda olmayan indeks paniklemez.
+        assert!(partial_apply(&plan, usize::MAX, 1));
+        assert_eq!(failure_payload_in(s, "create", none, false, &plan, 9, 1, &q("42704", None)).hint.as_deref(), Some(PARTIAL_APPLY_HINT));
     }
 
     /// Plan 39b: bağlantı dizgesi `ApplyOptions.password` ile gelir; çalıştırma listesinde yalnız gizli ifadede somutlaşır
@@ -4492,8 +4653,8 @@ mod tests {
 
     #[test]
     fn routine_type_domain_hints() {
-        let none = HintCtx { leakproof: false };
-        let lp = HintCtx { leakproof: true };
+        let none = HintCtx::default();
+        let lp = HintCtx { leakproof: true, ..HintCtx::default() };
         type Case<'a> = (ObjectKind, &'a str, &'a str, &'a str, HintCtx, Option<&'a str>);
         let cases: [Case; 22] = [
             // Silme: bağımlılar (CASCADE önerilir).

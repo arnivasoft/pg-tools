@@ -191,7 +191,14 @@ async fn run_oid(mgr: &ConnectionManager, server: Uuid, db: u32, sql: &'static V
 /// Satır kümelerinden birinde geçersiz UTF-8 metin varsa `INVALID_UTF8_REASON` (bir kez). Bu gerekçeyi taşıyan
 /// yükleyiciler adı/tip metnini taşıyabilen alanları kayıplı okur (`lossy*`; yalnızca gösterim).
 pub(crate) fn note_invalid_utf8(sets: &[&[Row]], unsupported: &mut Vec<String>) {
-    if sets.iter().any(|rows| !rows.iter().all(is_utf8)) && !unsupported.iter().any(|u| u == INVALID_UTF8_REASON) {
+    note_invalid_utf8_except(sets, &[], unsupported);
+}
+
+/// [`note_invalid_utf8`]; `skip` sütunlarına bakılmaz (Subscription `conninfo`: yalnız kayıplı okunup maskelenir,
+/// SQL'e geri yazılmaz; okunamayan bağlantı dizgesi düzenlemeyi engellemez — spec §15.1).
+fn note_invalid_utf8_except(sets: &[&[Row]], skip: &[&str], unsupported: &mut Vec<String>) {
+    let valid = |r: &Row| pgt_core::pgtext::is_utf8_except(r, skip);
+    if sets.iter().any(|rows| !rows.iter().all(valid)) && !unsupported.iter().any(|u| u == INVALID_UTF8_REASON) {
         unsupported.push(INVALID_UTF8_REASON.to_string());
     }
 }
@@ -2361,8 +2368,10 @@ fn parse_subscription(rows: SubscriptionRows) -> Result<ObjectDef> {
         }
     };
     let slot_name = lossy_opt(r, "slot_name");
+    // `conninfo` geçersiz UTF-8 olsa da salt okunur yapmaz: maske kayıplı dizgeden üretilir, ham baytlar sıfırlanır
+    // (`conninfo_state`); diğer metin sütunları (ad, sahip, yayınlar, slot) yine sınanır.
     let (connection_masked, password_set) = conninfo_state(r);
-    note_invalid_utf8(&[&rows], &mut unsupported);
+    note_invalid_utf8_except(&[&rows], &["conninfo"], &mut unsupported);
     Ok(ObjectDef::Subscription(SubscriptionDef {
         name: lossy(r, "name"),
         owner: lossy_opt(r, "owner"),
