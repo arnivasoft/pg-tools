@@ -1,11 +1,13 @@
 // Explorer sağ tık menüsünün içeriği (tembel parça): Kobalte DropdownMenu, ana paketteki çapaya sanal olarak bağlanır.
-// Ana paket (ExplorerMenu) ağacı saran div'i, olayları ve çapayı tutar; metinler, gerekçeler ve eylemler prop olarak gelir.
+// Ana paket (ExplorerMenu) ağacı saran div'i, olayları ve çapayı tutar; gerekçeler ve eylemler prop olarak gelir.
+// Etiketler ve kısayol metni `menu-labels.ts`'ten (yalnız bu parça içe aktarır; Plan 40b telafi B).
 // Bu parça ana paket modüllerini (strings, actions …) içe aktarmaz: aktarırsa Rolldown onları ana paketten ayrı, açılışta
 // önyüklenen parçalara böler (Task 4–5 ölçümü).
 import { DropdownMenu } from "@kobalte/core/dropdown-menu";
 import { For, Show } from "solid-js";
 import type { ActionId } from "./actions";
 import type { MenuAnchor } from "./menu-anchor-model";
+import { MENU_LABELS, MENU_SHORTCUTS } from "./menu-labels";
 
 const itemClass =
   "flex h-7 cursor-default items-center px-3 text-[13px] outline-none data-[highlighted]:bg-hover data-[disabled]:opacity-50";
@@ -15,11 +17,8 @@ export type ExplorerMenuPopupProps = {
   /** Hedef düğüm hâlâ ağaçta mı (değilse içerik çizilmez). */
   visible: boolean;
   actions: ActionId[];
-  label: (a: ActionId) => string;
   /** Kapalı öğenin gerekçesi (`title`); null ise etkin. Tepkisel okunur. */
   reason: (a: ActionId) => string | null;
-  /** Öğenin sağındaki kısayol metni. */
-  shortcut: (a: ActionId) => string | null;
   separatorBefore: (i: number) => boolean;
   onSelect: (a: ActionId) => void;
   /** Kobalte menüyü kapattı (Esc, dışarı tık, öğe seçimi). */
@@ -68,8 +67,8 @@ export default function ExplorerMenuPopup(props: ExplorerMenuPopupProps) {
                   title={off() ?? undefined}
                   onSelect={() => props.onSelect(action)}
                 >
-                  {props.label(action)}
-                  <Show when={props.shortcut(action)}>
+                  {MENU_LABELS[action]}
+                  <Show when={MENU_SHORTCUTS[action]}>
                     {(s) => <span class="ml-auto pl-6 text-xs text-muted">{s()}</span>}
                   </Show>
                 </DropdownMenu.Item>

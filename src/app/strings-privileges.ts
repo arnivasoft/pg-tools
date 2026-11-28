@@ -1,5 +1,5 @@
 // Yetki formlarının metinleri (Plan 22). Yalnızca tembel yetki formları (PrivilegesForm / DefaultPrivilegesForm) içe
-// aktarır; ana pakette durmaz. Menü metinleri ana `t.menu`'dedir. Bileşen etiket tipleri yalnız tip olarak alınır.
+// aktarır; ana pakette durmaz. Menü etiketleri tembel `menu-labels.ts`'tedir. Bileşen etiket tipleri yalnız tip olarak alınır.
 import type { AclAddGranteeLabels } from "../features/designer/AclAddGrantee";
 import type { AclGridLabels } from "../features/designer/AclGrid";
 import type { AclReadOnlyLabels } from "../features/designer/AclReadOnlyLists";

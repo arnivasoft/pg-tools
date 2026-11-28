@@ -1,5 +1,5 @@
 // Nesne diyaloğu (designer) metinleri. Yalnızca tembel designer parçası içe aktarır: ana pakette durmasın diye ayrı
-// modüldedir (ana paketin designer metinleri `t.menu.*`). PostgreSQL terimleri İngilizce kalır.
+// modüldedir (designer menü etiketleri tembel `menu-labels.ts`'te). PostgreSQL terimleri İngilizce kalır.
 import type { PasswordChange } from "../ipc/bindings/PasswordChange";
 import type { Risk } from "../ipc/bindings/Risk";
 import type { SecretKind } from "../features/designer/secret-model";
