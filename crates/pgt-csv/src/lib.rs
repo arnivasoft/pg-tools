@@ -7,6 +7,7 @@
 //! `import.rs` ve `export.rs` yazar.
 
 use std::sync::{Arc, RwLock};
+use std::time::Instant;
 
 use pgt_core::connection::ConnectionManager;
 use pgt_core::registry::Registry;
@@ -58,6 +59,25 @@ impl CsvManager {
         CsvManager { mgr, registry, jobs: JobTable::default() }
     }
 
+    /// `csv_inspect`: dosyanın ilk 1 MiB'ından önizleme (Karar 7). Sunucu açmaz, kilitten bağımsızdır. Günlüğe yalnız
+    /// sayılar ve hata kodu yazılır (yol, başlık ve hücre yazılmaz).
+    pub async fn inspect(&self, path: &str, format: &CsvFormat) -> Result<CsvPreview, CsvError> {
+        let started = Instant::now();
+        let res = inspect::inspect(path, format).await;
+        let elapsed_ms = started.elapsed().as_millis() as u64;
+        match &res {
+            Ok(p) => tracing::debug!(
+                kind = "csv_inspect",
+                outcome = "ok",
+                bytes = p.file_size,
+                records = p.rows.len(),
+                elapsed_ms
+            ),
+            Err(e) => tracing::debug!(kind = "csv_inspect", outcome = "error", code = %e.code(), elapsed_ms),
+        }
+        res
+    }
+
     /// İşi iptal eder; iş bulunduysa `true`. Bilinmeyen kimlik yok sayılır (`csv_cancel`).
     pub fn cancel(&self, job_id: Uuid) -> bool {
         self.jobs.cancel(job_id)
@@ -66,6 +86,17 @@ impl CsvManager {
     /// Tüm işleri iptal eder (sayfa yenileme ve uygulama çıkışı); iptal edilen iş sayısını döner.
     pub fn cancel_all(&self) -> usize {
         self.jobs.cancel_all()
+    }
+}
+
+/// Docker tablo testi için (`tests/decode_tables.rs`): 0x80–0xFF'nin çözümü, `None` = tanımsız. `Latin1` özdeşliktir;
+/// `Utf8` tek baytlı olmadığından boştur.
+#[doc(hidden)]
+pub fn decode_table_for_test(enc: CsvEncoding) -> Vec<Option<char>> {
+    match (enc, decode::table(enc)) {
+        (CsvEncoding::Latin1, _) => (0x80u8..=0xFF).map(|b| Some(char::from(b))).collect(),
+        (_, Some(t)) => t.to_vec(),
+        (_, None) => Vec::new(),
     }
 }
 
@@ -83,5 +114,20 @@ mod tests {
         assert!(m.cancel(id));
         assert!(ctl.is_cancelled());
         assert_eq!(m.cancel_all(), 1);
+    }
+
+    #[test]
+    fn decode_table_for_test_shapes() {
+        assert!(decode_table_for_test(CsvEncoding::Utf8).is_empty());
+        let l1 = decode_table_for_test(CsvEncoding::Latin1);
+        assert_eq!((l1.len(), l1[0], l1[127]), (128, Some('\u{80}'), Some('ÿ')));
+        assert_eq!(decode_table_for_test(CsvEncoding::Win1252)[1], None);
+    }
+
+    #[tokio::test]
+    async fn manager_inspect_maps_errors() {
+        let m = CsvManager::new(Arc::new(ConnectionManager::new()), Arc::new(RwLock::new(Registry::unavailable("servers.json"))));
+        let e = m.inspect("goreli.csv", &CsvFormat::default()).await.unwrap_err();
+        assert_eq!(e.code(), "invalid_request");
     }
 }
