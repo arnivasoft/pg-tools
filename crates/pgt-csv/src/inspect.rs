@@ -16,6 +16,7 @@ use crate::model::{
     CsvEncoding, CsvFormat, CsvPreview, CsvPreviewCell, CsvPreviewRow, CsvShapeError, CsvSuggestion, FileStamp,
 };
 use crate::split::{Dialect, IN_SLICE, RecordEnd, RecordRules, RecordVerdict, Splitter, Visitor, strip_bom, unquote};
+use crate::validate::{PATH_NOT_ABSOLUTE_MSG, first_error, validate_format};
 
 /// Önizlemede okunan en çok bayt (dosyanın başı).
 pub(crate) const PREVIEW_BYTES: usize = 1024 * 1024;
@@ -27,25 +28,6 @@ pub(crate) const CELL_RAW_MAX: usize = 4096;
 pub(crate) const CELL_CHARS: usize = 200;
 /// Tutulan en çok alan sayısı uyuşmazlığı.
 pub(crate) const SHAPE_ERRORS_MAX: usize = 5;
-
-/// Göreli yol iletisi (Karar 9 `validate_import` metniyle aynı).
-pub(crate) const PATH_NOT_ABSOLUTE_MSG: &str = "Dosya yolu mutlak olmalı.";
-/// Geçici biçim denetiminin iletisi; Task 4'te `validate_format`'ın spec iletileriyle değişir.
-const SINGLE_BYTE_MSG: &str = "Tek baytlık bir ASCII karakter olmalı.";
-
-/// Geçici biçim denetimi (Task 4'te `validate_format` gelir): yalnız `Dialect` kurulabilirliği, yani ayırıcı ve tırnağın
-/// tek ASCII bayt, kaçışın boş ya da tek ASCII bayt olması.
-fn check_dialect(f: &CsvFormat) -> Result<Dialect, CsvError> {
-    let one = |s: &str, empty_ok: bool| (s.is_empty() && empty_ok) || (s.len() == 1 && s.is_ascii());
-    for (path, value, empty_ok) in
-        [("format.delimiter", &f.delimiter, false), ("format.quote", &f.quote, false), ("format.escape", &f.escape, true)]
-    {
-        if !one(value, empty_ok) {
-            return Err(CsvError::InvalidRequest { path: path.into(), message: SINGLE_BYTE_MSG.into() });
-        }
-    }
-    Ok(Dialect::from_format(f))
-}
 
 /// Dosyanın üst verisi; klasör ya da okunamayan yol `InvalidSource` olur (ileti ve yol aktarılmaz).
 async fn file_meta(path: &Path) -> Result<Metadata, CsvError> {
@@ -260,9 +242,11 @@ impl Visitor for PreviewCollector {
     }
 }
 
-/// `csv_inspect` gövdesi (Karar 7). Sıra: biçim → mutlak yol → `metadata` → ilk 1 MiB → BOM + bölücü + çözücü.
+/// `csv_inspect` gövdesi (Karar 7). Sıra: biçim (`validate_format`, ilk hata) → mutlak yol → `metadata` → ilk 1 MiB
+/// → BOM + bölücü + çözücü.
 pub(crate) async fn inspect(path: &str, format: &CsvFormat) -> Result<CsvPreview, CsvError> {
-    let dialect = check_dialect(format)?;
+    first_error(validate_format(format))?;
+    let dialect = Dialect::from_format(format);
     let path = Path::new(path);
     if !path.is_absolute() {
         return Err(CsvError::InvalidRequest { path: "path".into(), message: PATH_NOT_ABSOLUTE_MSG.into() });
@@ -469,6 +453,10 @@ mod tests {
         // Biçim denetimi yoldan önce gelir.
         let e = inspect("göreli", &fmt(";;", true)).await.unwrap_err();
         assert_eq!(ErrorPayload::from(&e).detail.as_deref(), Some("format.delimiter"));
+        // Ayırıcı ile tırnak aynı olamaz (geçici `check_dialect` bunu denetlemiyordu).
+        let same = CsvFormat { quote: ";".into(), ..fmt(";", true) };
+        let p = ErrorPayload::from(&inspect("göreli", &same).await.unwrap_err());
+        assert_eq!((p.detail.as_deref(), p.message.as_str()), (Some("format.quote"), "Ayırıcı ile tırnak aynı olamaz."));
         assert!(matches!(file_stamp(Path::new(&missing)).await, Err(CsvError::InvalidSource { .. })));
         assert!(matches!(read_head(Path::new(&folder), 10).await, Err(CsvError::InvalidSource { .. })));
     }

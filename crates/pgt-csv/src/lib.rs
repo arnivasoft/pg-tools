@@ -37,7 +37,12 @@ pub use model::{
     DEFAULT_LOCK_TIMEOUT_MS, FileStamp,
 };
 
+pub use mapping::{AutoMap, auto_map_by_name, map_by_order, target_columns};
+pub use target::{CSV_ONLY_TABLE_MSG, SYSTEM_TABLE_MSG};
+pub use validate::validate_format;
+
 use jobs::JobTable;
+use pgt_ddl::ObjectRef;
 
 /// Olay alıcısı. `send` `false` dönerse istemci gitmiştir: iş iptal edilir (yedekleme emsali).
 pub trait EventSink: Send {
@@ -46,10 +51,7 @@ pub trait EventSink: Send {
 
 /// CSV komutlarının yöneticisi (`AppState.csv`).
 pub struct CsvManager {
-    // Bağlantı ve kayıt, komut gövdeleri (Task 3–7) gelene dek okunmaz.
-    #[allow(dead_code)]
     mgr: Arc<ConnectionManager>,
-    #[allow(dead_code)]
     registry: Arc<RwLock<Registry>>,
     jobs: JobTable,
 }
@@ -74,6 +76,30 @@ impl CsvManager {
                 elapsed_ms
             ),
             Err(e) => tracing::debug!(kind = "csv_inspect", outcome = "error", code = %e.code(), elapsed_ms),
+        }
+        res
+    }
+
+    /// `csv_target`: hedef tablo kaynağı, `production` (registry etiketi), `rlsActive` ve `canTruncate` (Karar 11).
+    /// Kaynak ve ek bayraklar tek havuz bağlantısında okunur. Günlüğe yalnız sonuç, kod ve süre yazılır (tablo ve
+    /// kolon adı yazılmaz).
+    pub async fn target(&self, server: Uuid, db_oid: u32, object: ObjectRef) -> Result<CsvTarget, CsvError> {
+        let started = Instant::now();
+        let res: Result<CsvTarget, CsvError> = async {
+            let guard = self.guard(server)?;
+            let (source, extra) = self.load_target(server, db_oid, object).await?;
+            Ok(CsvTarget {
+                source,
+                production: guard.production,
+                rls_active: extra.rls_active,
+                can_truncate: extra.can_truncate,
+            })
+        }
+        .await;
+        let elapsed_ms = started.elapsed().as_millis() as u64;
+        match &res {
+            Ok(_) => tracing::debug!(kind = "csv_target", outcome = "ok", elapsed_ms),
+            Err(e) => tracing::debug!(kind = "csv_target", outcome = "error", code = %e.code(), elapsed_ms),
         }
         res
     }
@@ -129,5 +155,13 @@ mod tests {
         let m = CsvManager::new(Arc::new(ConnectionManager::new()), Arc::new(RwLock::new(Registry::unavailable("servers.json"))));
         let e = m.inspect("goreli.csv", &CsvFormat::default()).await.unwrap_err();
         assert_eq!(e.code(), "invalid_request");
+    }
+
+    #[tokio::test]
+    async fn manager_target_unknown_server() {
+        let m = CsvManager::new(Arc::new(ConnectionManager::new()), Arc::new(RwLock::new(Registry::unavailable("servers.json"))));
+        let object = ObjectRef { kind: pgt_ddl::ObjectKind::Table, oid: 1 };
+        let e = m.target(Uuid::new_v4(), 1, object).await.unwrap_err();
+        assert_eq!(e.code(), "unknown_server");
     }
 }

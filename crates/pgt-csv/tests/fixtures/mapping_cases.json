@@ -1,0 +1,148 @@
+[
+  {
+    "name": "birebir eşleşme",
+    "header": ["id", "ad", "sehir"],
+    "k": 3,
+    "columns": [
+      { "name": "id", "insertable": true, "generated": false },
+      { "name": "ad", "insertable": true, "generated": false },
+      { "name": "sehir", "insertable": true, "generated": false }
+    ],
+    "expected": ["id", "ad", "sehir"],
+    "ambiguous": []
+  },
+  {
+    "name": "başlık sırası tablodan farklı",
+    "header": ["sehir", "id"],
+    "k": 2,
+    "columns": [
+      { "name": "id", "insertable": true, "generated": false },
+      { "name": "ad", "insertable": true, "generated": false },
+      { "name": "sehir", "insertable": true, "generated": false }
+    ],
+    "expected": ["sehir", "id"],
+    "ambiguous": []
+  },
+  {
+    "name": "ASCII boşluk kırpılmış eşleşme",
+    "header": [" ad ", "\tid"],
+    "k": 2,
+    "columns": [
+      { "name": "id", "insertable": true, "generated": false },
+      { "name": "ad", "insertable": true, "generated": false }
+    ],
+    "expected": ["ad", "id"],
+    "ambiguous": []
+  },
+  {
+    "name": "harf duyarsız eşleşme",
+    "header": ["AD", "Id"],
+    "k": 2,
+    "columns": [
+      { "name": "id", "insertable": true, "generated": false },
+      { "name": "ad", "insertable": true, "generated": false }
+    ],
+    "expected": ["ad", "id"],
+    "ambiguous": []
+  },
+  {
+    "name": "kırpma ve harf duyarsızlık birlikte",
+    "header": ["  Şehir "],
+    "k": 1,
+    "columns": [
+      { "name": "şehir", "insertable": true, "generated": false }
+    ],
+    "expected": ["şehir"],
+    "ambiguous": []
+  },
+  {
+    "name": "İl/il eşleşmez (to_lowercase: İl → i̇l)",
+    "header": ["İl"],
+    "k": 1,
+    "columns": [
+      { "name": "il", "insertable": true, "generated": false }
+    ],
+    "expected": [null],
+    "ambiguous": []
+  },
+  {
+    "name": "belirsiz: iki başlık tek kolona düşer",
+    "header": ["Ad", "ad"],
+    "k": 2,
+    "columns": [
+      { "name": "ad", "insertable": true, "generated": false }
+    ],
+    "expected": [null, null],
+    "ambiguous": [0, 1]
+  },
+  {
+    "name": "belirsiz: tek başlık aynı kademede iki kolona düşer",
+    "header": ["AD", "ad"],
+    "k": 2,
+    "columns": [
+      { "name": "Ad", "insertable": true, "generated": false },
+      { "name": "ad", "insertable": true, "generated": false }
+    ],
+    "expected": [null, "ad"],
+    "ambiguous": [0]
+  },
+  {
+    "name": "eşleşmeyen başlık atlanır",
+    "header": ["id", "yok"],
+    "k": 2,
+    "columns": [
+      { "name": "id", "insertable": true, "generated": false },
+      { "name": "ad", "insertable": true, "generated": false }
+    ],
+    "expected": ["id", null],
+    "ambiguous": []
+  },
+  {
+    "name": "üretilmiş ve yetkisiz kolon adla eşlenmez",
+    "header": ["id", "toplam", "gizli"],
+    "k": 3,
+    "columns": [
+      { "name": "id", "insertable": true, "generated": false },
+      { "name": "toplam", "insertable": false, "generated": true },
+      { "name": "gizli", "insertable": false, "generated": false }
+    ],
+    "expected": ["id", null, null],
+    "ambiguous": []
+  },
+  {
+    "name": "sıraya göre: üretilmiş kolon atlanır",
+    "header": null,
+    "k": 3,
+    "columns": [
+      { "name": "id", "insertable": true, "generated": false },
+      { "name": "toplam", "insertable": false, "generated": true },
+      { "name": "ad", "insertable": true, "generated": false },
+      { "name": "sehir", "insertable": true, "generated": false }
+    ],
+    "expected": ["id", "ad", "sehir"],
+    "ambiguous": []
+  },
+  {
+    "name": "sıraya göre: fazla CSV kolonu atlanır",
+    "header": null,
+    "k": 4,
+    "columns": [
+      { "name": "id", "insertable": true, "generated": false },
+      { "name": "ad", "insertable": true, "generated": false }
+    ],
+    "expected": ["id", "ad", null, null],
+    "ambiguous": []
+  },
+  {
+    "name": "sıraya göre: eksik CSV kolonu, kalan tablo kolonları eşlenmez",
+    "header": null,
+    "k": 1,
+    "columns": [
+      { "name": "id", "insertable": true, "generated": false },
+      { "name": "ad", "insertable": true, "generated": false },
+      { "name": "sehir", "insertable": true, "generated": false }
+    ],
+    "expected": ["id"],
+    "ambiguous": []
+  }
+]
