@@ -316,7 +316,7 @@ async fn detach_body(ts: TestServer) {
     let d1a = pload(&env, "public", "d1a").await;
 
     // cascade / force reddi.
-    let e = build::drop_with(&pd(&d1a), DropOptions { cascade: true, force: false, concurrently: false }, &ctx).unwrap_err();
+    let e = build::drop_with(&pd(&d1a), DropOptions { cascade: true, force: false, concurrently: false, keep_slot: false }, &ctx).unwrap_err();
     assert_eq!(e[0].path, "cascade");
 
     // Normal ayırma: tablo durur, satırlar korunur, artık bölüm değil.
@@ -335,7 +335,7 @@ async fn detach_body(ts: TestServer) {
     let r = load(&env.mgr, env.server, env.db_oid, ObjectRef { kind: ObjectKind::Partition, oid: poid }).await;
     assert!(matches!(r, Err(pgt_core::Error::NotFound(_))), "{r:?}");
 
-    let conc = DropOptions { cascade: false, force: false, concurrently: true };
+    let conc = DropOptions { cascade: false, force: false, concurrently: true, keep_slot: false };
     if env.version < 140000 {
         env.sql("ALTER TABLE d1 ATTACH PARTITION d1a FOR VALUES FROM (0) TO (10)").await;
         let d = pload(&env, "public", "d1a").await;

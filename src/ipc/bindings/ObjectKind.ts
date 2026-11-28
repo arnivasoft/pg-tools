@@ -3,4 +3,4 @@
 /**
  * Desteklenen nesne türleri.
  */
-export type ObjectKind = "schema" | "sequence" | "extension" | "index" | "table" | "view" | "materialized_view" | "database" | "role" | "function" | "procedure" | "trigger" | "type" | "domain" | "policy" | "tablespace" | "partition" | "foreign_data_wrapper" | "foreign_server" | "user_mapping" | "foreign_table";
+export type ObjectKind = "schema" | "sequence" | "extension" | "index" | "table" | "view" | "materialized_view" | "database" | "role" | "function" | "procedure" | "trigger" | "type" | "domain" | "policy" | "tablespace" | "partition" | "foreign_data_wrapper" | "foreign_server" | "user_mapping" | "foreign_table" | "publication" | "subscription";

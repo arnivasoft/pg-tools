@@ -14,4 +14,8 @@ export type PlanRequest = { "op": "create", def: ObjectDef, concurrently: boolea
 /**
  * Yalnızca Partition: `DETACH PARTITION … CONCURRENTLY` (PG 14+). TS'de isteğe bağlı.
  */
-concurrently?: boolean, } | { "op": "privileges", object: ObjectRef, old: AclDef, new: AclDef, cascade: boolean, } | { "op": "default_privileges", scope: DefaultAclScope, old: DefaultAclDef, new: DefaultAclDef, } | { "op": "maintenance", object: ObjectRef, target: MaintenanceTarget, operation: MaintenanceOp, };
+concurrently?: boolean, 
+/**
+ * Yalnızca Subscription: "Slotu bırakarak sil" (uzak replikasyon slotu silinmez; Plan 39b). TS'de isteğe bağlı.
+ */
+keepSlot?: boolean, } | { "op": "privileges", object: ObjectRef, old: AclDef, new: AclDef, cascade: boolean, } | { "op": "default_privileges", scope: DefaultAclScope, old: DefaultAclDef, new: DefaultAclDef, } | { "op": "maintenance", object: ObjectRef, target: MaintenanceTarget, operation: MaintenanceOp, };

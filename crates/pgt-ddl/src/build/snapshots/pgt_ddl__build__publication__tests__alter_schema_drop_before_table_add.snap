@@ -1,0 +1,21 @@
+---
+source: crates/pgt-ddl/src/build/publication.rs
+expression: out
+---
+# şema çıkar + kolon listeli tablo ekle
+[Destructive] ALTER PUBLICATION p DROP TABLES IN SCHEMA s  -- Bu şemadaki tabloların değişiklikleri artık gönderilmez.
+[Safe] ALTER PUBLICATION p ADD TABLE ONLY public.t (a)
+
+# kolon listesi kaldır + şema ekle
+[Safe] ALTER PUBLICATION p DROP TABLE ONLY public.t  -- Kolon listesi/süzgeç değişimi: tablo aynı transaction'da çıkarılıp yeniden eklenir.
+[Safe] ALTER PUBLICATION p ADD TABLE ONLY public.t
+[Safe] ALTER PUBLICATION p ADD TABLES IN SCHEMA s
+
+# tam sıra
+[Destructive] ALTER PUBLICATION p DROP TABLE ONLY public.x  -- Abonelere bu tablonun değişiklikleri artık gönderilmez.
+[Safe] ALTER PUBLICATION p DROP TABLE ONLY public.r  -- Kolon listesi/süzgeç değişimi: tablo aynı transaction'da çıkarılıp yeniden eklenir.
+[Destructive] ALTER PUBLICATION p DROP TABLES IN SCHEMA s  -- Bu şemadaki tabloların değişiklikleri artık gönderilmez.
+[Safe] ALTER PUBLICATION p ADD TABLE ONLY public.r WHERE (a > 2
+)
+[Safe] ALTER PUBLICATION p ADD TABLE ONLY public.w
+[Safe] ALTER PUBLICATION p ADD TABLES IN SCHEMA s2

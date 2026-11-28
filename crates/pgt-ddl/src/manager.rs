@@ -2,7 +2,8 @@
 //!
 //! Kapı sırası (`apply`; yalnızca (4) havuzdaki katalog bağlantısında tek gidiş-dönüş yapar, hiçbiri uygulama
 //! bağlantısı açmaz): (1) kayıtsız sunucu, (2) `read_only_lock`, (2b) salt okunur nesne (`editable = false`
-//! Function/Procedure/Trigger/Type/Domain/Policy/Tablespace/Partition/FDW/Foreign Server/User Mapping/Foreign Table'da alter/drop → kodsuz `invalid`, genel gerekçeyle), (2a) hedef çözümü (`target_for`: Database/Role →
+//! Function/Procedure/Trigger/Type/Domain/Policy/Tablespace/Partition/FDW/Foreign Server/User Mapping/Foreign Table/
+//! Publication/Subscription'da alter/drop → kodsuz `invalid`, genel gerekçeyle), (2a) hedef çözümü (`target_for`: Database/Role →
 //! bakım veritabanı; veritabanı kapsamlı türde `database_oid` yok → `Invalid`), (3) plan üretimi (geçersiz tanım /
 //! boş plan), (4) nesne denetimi (yalnızca alter/drop: istemcinin `old`/`def`'i, `object`'in sunucudaki güncel
 //! tanımına eşit olmalı; fark → `plan_changed`; yükleme hataları — yok/sistem nesnesi/identity dizisi — olduğu gibi
@@ -45,14 +46,14 @@ use crate::error_codes::{
     CONFIRMATION_REQUIRED, INVALID_DEF, LOCKED_MESSAGE, MAINTENANCE_DATABASE, MAINTENANCE_TEMPLATE, NO_CHANGES,
     PASSWORD_NOT_USED,
     PLAN_CHANGED, PRODUCTION_CONFIRMATION_REQUIRED, ROLE_PASSWORD_MISSING, SECRET_FAILURE_MESSAGE, SECRET_MESSAGE_HIDDEN,
-    SECRET_MISSING,
+    SECRET_CONNECTION_MISSING, SECRET_MISSING,
 };
 use crate::load::{self, ObjectRef};
 use crate::lookup::{self, LookupItem, LookupRequest};
 use crate::maintenance::{MaintenanceOp, MaintenanceProgress, MaintenanceTarget};
 use crate::model::*;
 use crate::plan::{PlanView, Risk, Statement};
-use crate::secret::{MAX_SECRET_BYTES, Secret, SecretSql, SecretStatement, check_secret_value, zero};
+use crate::secret::{Secret, SecretRule, SecretSql, SecretStatement, check_secret_value_with, zero};
 use crate::target::CreatePreset;
 use pgt_core::pgtext::lossy;
 
@@ -79,6 +80,10 @@ pub enum PlanRequest {
         #[serde(default)]
         #[ts(as = "Option<bool>", optional)]
         concurrently: bool,
+        /// Yalnızca Subscription: "Slotu bırakarak sil" (uzak replikasyon slotu silinmez; Plan 39b). TS'de isteğe bağlı.
+        #[serde(default, rename = "keepSlot")]
+        #[ts(as = "Option<bool>", optional)]
+        keep_slot: bool,
     },
     /// Nesne yetkileri (GRANT/REVOKE; Plan 20). `old` yüklenen etkin ACL'ye eşit olmalı (bkz. `Alter`).
     Privileges { object: ObjectRef, old: AclDef, new: AclDef, cascade: bool },
@@ -133,8 +138,8 @@ pub struct ApplyOptions {
     pub confirmed: bool,
     /// Üretim sunucusunda veri kaybı olan plan için ek (ad yazarak) onay.
     pub confirmed_production: bool,
-    /// Rol parolası ya da gizli seçenek değeri (Server/User Mapping `password`; `PasswordChange::Set`); yalnızca
-    /// uygulamada gelir, `Debug`/`Serialize` değeri yazmaz.
+    /// Rol parolası, gizli seçenek değeri (Server/User Mapping `password`) ya da abonelik bağlantı dizgesinin tamamı
+    /// (Subscription `connection`; `PasswordChange::Set`); yalnızca uygulamada gelir, `Debug`/`Serialize` değeri yazmaz.
     #[serde(default)]
     #[ts(type = "string | null")]
     pub password: Option<Secret>,
@@ -273,6 +278,13 @@ const FIND_USER_MAPPING_SQL: &str = "SELECT u.umid FROM pg_user_mappings u JOIN 
      ELSE (SELECT r.oid FROM pg_roles r WHERE r.rolname = $2::text) END";
 const FIND_FOREIGN_TABLE_SQL: &str = "SELECT c.oid FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace \
      WHERE n.nspname = $1 AND c.relname = $2 AND c.relkind = 'f'";
+/// Plan 39b Karar 20: yayın adla (veritabanı kapsamlı).
+const FIND_PUBLICATION_SQL: &str = "SELECT oid FROM pg_publication WHERE pubname = $1";
+/// Abonelik adla, yalnız bağlı veritabanında (`pg_subscription` küme geneli paylaşılan katalogdur). PG 10–13'te
+/// kısıtlı rol `oid`'i okuyamaz (42501) → en iyi çaba `None`. Docker okuma izni testi aynı sabiti kullanır (kopya yok).
+#[doc(hidden)]
+pub const FIND_SUBSCRIPTION_SQL: &str = "SELECT s.oid FROM pg_subscription s WHERE s.subname = $1 \
+     AND s.subdbid = (SELECT d.oid FROM pg_database d WHERE d.datname = current_database())";
 
 /// `find_created` sorgu parametresi.
 #[derive(Clone)]
@@ -424,6 +436,29 @@ pub const FDW_DEPENDENTS_HINT: &str = "Bu nesneye bağlı server, user mapping y
      CASCADE kullanın (bağlı nesneler de silinir).";
 /// Plan 39a Karar 15: FDW doğrulayıcısının tanımadığı seçenek (HV00D; Task 6'da Docker'da sabitlendi).
 pub const FDW_OPTION_HINT: &str = "Seçenek bu FDW'nin doğrulayıcısı tarafından tanınmıyor.";
+/// Plan 39b Karar 19: `CREATE SUBSCRIPTION` yetkisizliği (42501). Gizli ifadedir: ileti sabitlenir, bu ipucu görünür.
+pub const SUBSCRIPTION_SUPERUSER_HINT: &str =
+    "Abonelik oluşturmak süper kullanıcı (PG 16+: pg_create_subscription üyeliği ve veritabanında CREATE yetkisi) ister.";
+/// Plan 39b Karar 19: `FOR ALL TABLES` / `TABLES IN SCHEMA` yayını yetkisizliği (42501).
+pub const PUBLICATION_SUPERUSER_HINT: &str = "FOR ALL TABLES ve TABLES IN SCHEMA yayınları süper kullanıcı ister.";
+/// Plan 39b Karar 19: slotlu `DROP SUBSCRIPTION` yayıncıya bağlanamadı (PG 10–13 XX000, PG 14+ 08006; Task 6'da
+/// gözlendi). Yeni PG sürümleri İngilizce `SET (slot_name = NONE)` ipucu verir; `override_hint_for`'da onun yerine
+/// arayüzdeki eylemi söyler. XX000 genel koddur (ör. uzak slot silinemedi) → metin iki nedeni de kapsar.
+pub const SUBSCRIPTION_DROP_CONNECT_HINT: &str = "Yayıncıya bağlanılamadı ya da uzak slot silinemedi; 'Slotu bırakarak \
+     sil' seçeneğini kullanın (uzak slotu elle silmeniz gerekir).";
+/// PG 16+ `password_required`: parolasız bağlantı dizgesi (2F003) — `CREATE SUBSCRIPTION` / `CONNECTION`. Bu ifadeler
+/// gizlidir (PG iletisi ve ipucu silinir); tek bilgi kanalı bu ipucudur.
+pub const SUBSCRIPTION_PASSWORD_REQUIRED_HINT: &str =
+    "Bağlantı dizgesine parola ekleyin ya da password_required'ı kapatın (süper kullanıcı gerekir).";
+/// PG 10–15: abonelik sahibi süper kullanıcı olmalı (`ALTER SUBSCRIPTION … OWNER TO`, 42501). Gizli create planında
+/// PG iletisi sabitlendiğinden nedeni bu ipucu söyler.
+pub const SUBSCRIPTION_OWNER_HINT: &str = "PG 16 öncesinde abonelik sahibi süper kullanıcı olmalı.";
+/// Plan 39b Karar 19: devre dışı abonelikte REFRESH (PG 10–13 42601, PG 14+ 55000). Üretici alan hatasıyla önler;
+/// ipucu yarış/dış değişiklik içindir.
+pub const SUBSCRIPTION_REFRESH_DISABLED_HINT: &str = "REFRESH PUBLICATION etkin abonelik ister.";
+/// Plan 39b Karar 19: PG 10–12'de bölümlenmiş tabloyu yayına ekleme (gözlenen 0A000). PG kendi (İngilizce) ipucunu
+/// verir; `override_hint_for`'da onun yerine geçer.
+pub const PUBLICATION_PARTITIONED_HINT: &str = "PG 13 öncesinde bölümlenmiş tablo yayınlanamaz; bölümleri tek tek ekleyin.";
 
 /// Çağıran gelecek düşerse sunucudaki ifadeyi iptal eder (`armed` yalnızca çalıştırıcı bitince kapanır).
 pub(crate) struct CancelOnDrop {
@@ -479,6 +514,9 @@ fn identity_changed(old: &ObjectDef, new: &ObjectDef) -> bool {
         (ObjectDef::ForeignServer(a), ObjectDef::ForeignServer(b)) => a.name != b.name,
         (ObjectDef::UserMapping(_), ObjectDef::UserMapping(_)) => false,
         (ObjectDef::ForeignTable(a), ObjectDef::ForeignTable(b)) => (&a.schema, &a.name) != (&b.schema, &b.name),
+        // Plan 39b Karar 20: yeniden adlandırma oid'i korur (yeni adla arama aynı oid'i bulur).
+        (ObjectDef::Publication(a), ObjectDef::Publication(b)) => a.name != b.name,
+        (ObjectDef::Subscription(a), ObjectDef::Subscription(b)) => a.name != b.name,
         _ => false,
     }
 }
@@ -538,6 +576,9 @@ fn read_only_refusal(req: &PlanRequest) -> Option<String> {
         ObjectDef::ForeignServer(d) => (d.editable, &d.unsupported),
         ObjectDef::UserMapping(d) => (d.editable, &d.unsupported),
         ObjectDef::ForeignTable(d) => (d.editable, &d.unsupported),
+        // Plan 39b (R5): eklentiye ait yayın, okunamayan/bilinmeyen abonelik seçenekleri, geçersiz UTF-8.
+        ObjectDef::Publication(d) => (d.editable, &d.unsupported),
+        ObjectDef::Subscription(d) => (d.editable, &d.unsupported),
         _ => return None,
     };
     refuse(editable, unsupported.first())
@@ -549,7 +590,7 @@ fn read_only_reason(entry: Option<&str>) -> &'static str {
     const GENERIC: &str = "desteklenmeyen özellik";
     let Some(e) = entry else { return GENERIC };
     // (önek, gerekçe): ilk eşleşen kazanır; sabit girdiler kendi metniyle.
-    const PREFIXES: [(&str, &str); 51] = [
+    const PREFIXES: [(&str, &str); 54] = [
         ("LANGUAGE ", "desteklenmeyen dil (C/internal)"),
         ("BEGIN ATOMIC", "BEGIN ATOMIC (SQL standart gövde)"),
         ("AGGREGATE", "aggregate fonksiyonu"),
@@ -605,6 +646,11 @@ fn read_only_reason(entry: Option<&str>) -> &'static str {
         ("INHERITS", "kalıtım"),
         ("PARTITION OF", "bölüm (PARTITION OF)"),
         ("üretilmiş kolon ", "üretilmiş kolon"),
+        // Plan 39b abonelik yükleyicisi (Karar 16): girdiler zaten sabit metindir (değer yazılmaz). Yayının
+        // `publish_generated_columns değeri` ve aboneliğin `two_phase`/`origin değeri` genel gerekçeye düşer.
+        ("abonelik seçenekleri okunamadı", "abonelik seçenekleri okunamadı (yetki)"),
+        ("synchronous_commit değeri", "desteklenmeyen synchronous_commit değeri"),
+        ("streaming değeri", "desteklenmeyen streaming değeri"),
         // Yükleyicinin `'<kod>' türü …` biçimleri (ilişki/tip/kısıt türü).
         ("'", ""),
     ];
@@ -628,9 +674,11 @@ fn read_only_reason(entry: Option<&str>) -> &'static str {
 }
 
 /// Başarısızlıkta `created` için yeniden aranacak tanım: yalnızca en az bir ifade kalıcılaşmışsa (`committed ≥ 1`;
-/// transaction dışı planlarda önceki ifadeler geri alınmaz — ör. `CREATE TABLESPACE` başarılı, `COMMENT` başarısız).
-fn created_after_failure(created: &Option<ObjectDef>, committed: u32) -> Option<&ObjectDef> {
-    created.as_ref().filter(|_| committed >= 1)
+/// transaction dışı planlarda önceki ifadeler geri alınmaz — ör. `CREATE TABLESPACE` başarılı, `COMMENT` başarısız)
+/// ya da sonuç belirsizse (`outcome_unknown`: COMMIT ya da transaction dışı ifade sırasında bağlantı koptu; başarısız
+/// ifade kalıcılaşmış olabilir → en iyi çaba, bulunamazsa `None`).
+fn created_after_failure(created: &Option<ObjectDef>, committed: u32, outcome_unknown: bool) -> Option<&ObjectDef> {
+    created.as_ref().filter(|_| committed >= 1 || outcome_unknown)
 }
 
 /// İpucu kararının istekten gelen bağlamı (başarısız ifadenin metni dışında).
@@ -638,6 +686,8 @@ fn created_after_failure(created: &Option<ObjectDef>, committed: u32) -> Option<
 pub(crate) struct HintCtx {
     /// İstenen fonksiyon tanımı `LEAKPROOF` (create ya da alter'ın yeni tarafı).
     pub(crate) leakproof: bool,
+    /// Oluşturulan yayın `TABLES IN SCHEMA` içeriyor (create ifadesinde şema listesi süzgeçlerden sonra gelebilir).
+    pub(crate) publication_schemas: bool,
 }
 
 impl HintCtx {
@@ -646,7 +696,8 @@ impl HintCtx {
             PlanRequest::Create { def: ObjectDef::Function(d), .. } | PlanRequest::Alter { new: ObjectDef::Function(d), .. } => d.leakproof,
             _ => false,
         };
-        HintCtx { leakproof }
+        let publication_schemas = matches!(req, PlanRequest::Create { def: ObjectDef::Publication(d), .. } if !d.schemas.is_empty());
+        HintCtx { leakproof, publication_schemas }
     }
 }
 
@@ -709,10 +760,10 @@ fn database_to_release(req: &PlanRequest) -> Option<u32> {
 }
 
 /// (9) Parola kapısı: gizlenmiş ifade ↔ `ApplyOptions.password` birlikte olmalı. Eksik değer iletisi isteğin türüne
-/// göre: rol (ya da tanımsız) → `ROLE_PASSWORD_MISSING`, rol dışı → `SECRET_MISSING` (ikisinin kodu da
-/// `role_password_missing`; Plan 39a Karar 7).
+/// göre: rol (ya da tanımsız) → `ROLE_PASSWORD_MISSING`, Subscription → `SECRET_CONNECTION_MISSING`, diğer rol dışı →
+/// `SECRET_MISSING` (hepsinin kodu `role_password_missing`; Plan 39a Karar 7, Plan 39b Karar 4).
 fn password_gate(statements: &[Statement], password: Option<&Secret>, req_def: Option<&ObjectDef>) -> Result<()> {
-    let missing = if secret_def(req_def).is_some() { SECRET_MISSING } else { ROLE_PASSWORD_MISSING };
+    let missing = secret_def(req_def).map_or(ROLE_PASSWORD_MISSING, secret_missing);
     match (statements.iter().any(|s| s.redacted), password) {
         (true, None) => Err(Error::Invalid(missing.into())),
         (false, Some(_)) => Err(Error::Invalid(PASSWORD_NOT_USED.into())),
@@ -733,6 +784,15 @@ fn secret_def(req_def: Option<&ObjectDef>) -> Option<&ObjectDef> {
     req_def.filter(|d| d.kind() != ObjectKind::Role)
 }
 
+/// Rol dışı türde eksik gizli değer iletisi: Subscription bağlantı dizgesi → `SECRET_CONNECTION_MISSING`, diğerleri
+/// (Server / User Mapping parolası) → `SECRET_MISSING`.
+fn secret_missing(def: &ObjectDef) -> &'static str {
+    match def {
+        ObjectDef::Subscription(_) => SECRET_CONNECTION_MISSING,
+        _ => SECRET_MISSING,
+    }
+}
+
 /// İstekteki (yeni) rol adı: gizlenmiş parola ifadesinin ait olabileceği tek rol.
 fn password_role(req: &PlanRequest) -> Option<&str> {
     match req {
@@ -744,21 +804,30 @@ fn password_role(req: &PlanRequest) -> Option<&str> {
 /// (10) Çalıştırma listesi: gizlenmiş ifade, istekteki rol adı ve parolayla somutlaşır (`role::materialize_password`:
 /// kabul kuralı + istemci tarafı SCRAM-SHA-256); diğerleri plandaki metni ödünç alır. Plan (`PlanView`) değişmez.
 /// Rol dışı türlerde gizli ifade `build::secret_forms` biçimlerinden biriyle birebir eşleşmeli (Karar 6;
-/// `materialize_secret`).
-pub(crate) fn materialize<'a>(statements: &'a [Statement], req: &PlanRequest, secret: Option<&Secret>) -> Result<Vec<ExecStatement<'a>>> {
-    materialize_for(statements, request_def(req), password_role(req), secret)
+/// `materialize_secret`). `ctx`: planı üreten aynı sürüm bağlamı (Subscription create biçimi sürüme bağlıdır).
+pub(crate) fn materialize<'a>(
+    statements: &'a [Statement],
+    req: &PlanRequest,
+    secret: Option<&Secret>,
+    ctx: &BuildCtx,
+) -> Result<Vec<ExecStatement<'a>>> {
+    materialize_for(statements, request_def(req), password_role(req), secret, ctx)
 }
 
-/// `req_def`: isteğin (yeni) tanımı. Rol ya da `None` → Plan 15 rol yolu (`role` + SCRAM; davranış değişmez); diğer
-/// türler → genel gizli değer yolu.
+/// `req_def`: isteğin (yeni) tanımı. Rol ya da `None` → Plan 15 rol yolu (`role` + SCRAM; davranış değişmez, `ctx`
+/// kullanılmaz); diğer türler → genel gizli değer yolu (türün kuralı `build::secret_rule`, biçimler
+/// `build::secret_forms(def, ctx, …)`).
 pub(crate) fn materialize_for<'a>(
     statements: &'a [Statement],
     req_def: Option<&ObjectDef>,
     role: Option<&str>,
     secret: Option<&Secret>,
+    ctx: &BuildCtx,
 ) -> Result<Vec<ExecStatement<'a>>> {
     if let Some(def) = secret_def(req_def) {
-        return materialize_secret(statements, secret, |v| build::secret_forms(def, v));
+        return materialize_secret(statements, secret, build::secret_rule(def), secret_missing(def), |v| {
+            build::secret_forms(def, ctx, v)
+        });
     }
     statements
         .iter()
@@ -779,13 +848,17 @@ pub(crate) fn materialize_for<'a>(
 
 /// Rol dışı gizli değer yolu (Plan 39a Karar 6). `forms`: türün tüm olası gizli ifade biçimleri (`build::secret_forms`).
 /// Kurallar: plandaki gizlenmiş ifade sayısı ≤ 1 (aksi `INVALID_DEF`); gizli ifade yoksa değer de gelmemeli
-/// (`PASSWORD_NOT_USED`); varsa değer gelmeli (`SECRET_MISSING`); ifade metni `forms(Redacted)` içinden birine
-/// **birebir** eşit olmalı (aksi `INVALID_DEF`: planda başka gizli metin somutlaşmaz), değer kabul kuralından geçmeli
-/// (`check_secret_value`, sabit iletiler); çalıştırma metni aynı sıradaki `forms(Value)` biçimidir (`SecretStatement`).
-/// Seçilmeyen biçimler sıfırlanır. Hiçbir ileti değeri, uzunluğunu ya da metni taşımaz.
+/// (`PASSWORD_NOT_USED`); varsa değer gelmeli (`missing`: `SECRET_MISSING` / `SECRET_CONNECTION_MISSING`); ifade metni
+/// `forms(Redacted)` içinden birine **birebir** eşit olmalı (aksi `INVALID_DEF`: planda başka gizli metin
+/// somutlaşmaz), değer türün kabul kuralından geçmeli (`check_secret_value_with(rule)`, sabit iletiler; `Value`
+/// biçimleri ancak bundan sonra kurulur, NUL `quote_literal`'e ulaşmaz); çalıştırma metni aynı sıradaki
+/// `forms(Value)` biçimidir (`SecretStatement`). Seçilmeyen biçimler sıfırlanır. Hiçbir ileti değeri, uzunluğunu ya da
+/// metni taşımaz.
 fn materialize_secret<'a>(
     statements: &'a [Statement],
     secret: Option<&Secret>,
+    rule: &SecretRule,
+    missing: &'static str,
     forms: impl Fn(SecretSql<'_>) -> Vec<String>,
 ) -> Result<Vec<ExecStatement<'a>>> {
     let invalid = || Error::Invalid(INVALID_DEF.into());
@@ -800,10 +873,10 @@ fn materialize_secret<'a>(
         }
         return Ok(statements.iter().map(ExecStatement::plain).collect());
     };
-    let Some(secret) = secret else { return Err(Error::Invalid(SECRET_MISSING.into())) };
+    let Some(secret) = secret else { return Err(Error::Invalid(missing.into())) };
     let shapes = forms(SecretSql::Redacted);
     let Some(i) = shapes.iter().position(|f| *f == target.sql) else { return Err(invalid()) };
-    check_secret_value(secret, MAX_SECRET_BYTES).map_err(|m| Error::Invalid(m.into()))?;
+    check_secret_value_with(secret, rule).map_err(|m| Error::Invalid(m.into()))?;
     let mut values = forms(SecretSql::Value(secret));
     if values.len() != shapes.len() {
         values.into_iter().for_each(zero);
@@ -820,6 +893,23 @@ fn materialize_secret<'a>(
             None => ExecStatement::plain(s),
         })
         .collect())
+}
+
+/// `prefix` ile başlayan ifadede nesne adından (tırnaklı — `""` kaçışlı — ya da tırnaksız tek tanımlayıcı) sonraki
+/// kısım; ifade `prefix` ile başlamıyorsa ya da tırnak kapanmıyorsa `None`. İpucu eşleşmesi ifade başına bağlanır
+/// (adın ya da süzgeç metninin içindeki alt dize eşleşmez).
+fn after_name<'a>(sql: &'a str, prefix: &str) -> Option<&'a str> {
+    let rest = sql.strip_prefix(prefix)?;
+    let Some(quoted) = rest.strip_prefix('"') else { return Some(&rest[rest.find(' ').unwrap_or(rest.len())..]) };
+    let mut i = 0;
+    while let Some(p) = quoted[i..].find('"') {
+        let end = i + p + 1;
+        if !quoted[end..].starts_with('"') {
+            return Some(&quoted[end..]);
+        }
+        i = end + 1;
+    }
+    None
 }
 
 /// İfadeye ve SQLSTATE'e göre ipucu (Karar 1/8/9, inceleme m-2: kod tek başına yetmez, başarısız ifade de eşleşmeli).
@@ -884,6 +974,41 @@ fn hint_for(kind: ObjectKind, op: &str, ctx: HintCtx, sql: &str, code: &str) -> 
         ("HV00D", ObjectKind::ForeignDataWrapper | ObjectKind::ForeignServer | ObjectKind::UserMapping | ObjectKind::ForeignTable) => {
             FDW_OPTION_HINT
         }
+        // Plan 39b Karar 19 (SQLSTATE'ler Task 6'da Docker'da sabitlendi): tür + başarısız ifade birlikte eşleşmeli.
+        // 42710 (yinelenen yayın/abonelik, tablo zaten yayında) özel ipucu almaz.
+        ("42501", ObjectKind::Subscription) if sql.starts_with("CREATE SUBSCRIPTION ") => SUBSCRIPTION_SUPERUSER_HINT,
+        // PG 10–15'te sahip süper kullanıcı olmalı; gizli create planında PG iletisi sabit olduğundan tek bilgi bu.
+        ("42501", ObjectKind::Subscription)
+            if after_name(sql, "ALTER SUBSCRIPTION ").is_some_and(|r| r.starts_with(" OWNER TO ")) =>
+        {
+            SUBSCRIPTION_OWNER_HINT
+        }
+        // PG 16+ `password_required`: yalnız gizli bağlantı ifadeleri (create ve CONNECTION); PG ipucu orada silinir.
+        ("2F003", ObjectKind::Subscription)
+            if sql.starts_with("CREATE SUBSCRIPTION ")
+                || after_name(sql, "ALTER SUBSCRIPTION ").is_some_and(|r| r.starts_with(" CONNECTION ")) =>
+        {
+            SUBSCRIPTION_PASSWORD_REQUIRED_HINT
+        }
+        // Yalnız FOR ALL TABLES / TABLES IN SCHEMA ekleme; tablo listeli yayındaki 42501 (sahip değil) ve şema çıkarma
+        // (`DROP TABLES IN SCHEMA`, yalnız sahiplik ister) genel ipucunu alır. Eşleşme ifade başındadır (ad atlanarak):
+        // tırnaklı ad ya da süzgeç metnindeki alt dize eşleşmez. Create'te şema listesi süzgeçlerden sonra gelebilir →
+        // istekten (`HintCtx.publication_schemas`).
+        ("42501", ObjectKind::Publication)
+            if after_name(sql, "CREATE PUBLICATION ").is_some_and(|r| {
+                r.starts_with(" FOR ALL TABLES") || r.starts_with(" FOR TABLES IN SCHEMA ") || ctx.publication_schemas
+            })
+                || after_name(sql, "ALTER PUBLICATION ")
+                    .is_some_and(|r| r.starts_with(" ADD TABLES IN SCHEMA ") || r.starts_with(" SET TABLES IN SCHEMA ")) =>
+        {
+            PUBLICATION_SUPERUSER_HINT
+        }
+        // Devre dışı abonelikte REFRESH: PG 10–13 sözdizimi hatası kodu (42601), PG 14+ 55000.
+        ("42601" | "55000", ObjectKind::Subscription)
+            if sql.starts_with("ALTER SUBSCRIPTION ") && sql.contains(" REFRESH PUBLICATION") =>
+        {
+            SUBSCRIPTION_REFRESH_DISABLED_HINT
+        }
         // Plan 20 Karar 15: yetki istekleri işleme (`op`) göre; genel 42501 kolundan önce.
         ("42501", _) if op == "privileges" => ACL_PRIVILEGE_HINT,
         ("42501", _) if op == "default_privileges" => DEFAULT_ACL_PRIVILEGE_HINT,
@@ -919,6 +1044,18 @@ fn override_hint_for(kind: ObjectKind, op: &str, sql: &str, code: &str, pg_hint:
         // silineceği uyarısıyla) geçer. Tür + başarısız ifade birlikte eşleşmeli.
         ("2BP01", ObjectKind::ForeignDataWrapper) if sql.starts_with("DROP FOREIGN DATA WRAPPER ") => FDW_DEPENDENTS_HINT,
         ("2BP01", ObjectKind::ForeignServer) if sql.starts_with("DROP SERVER ") => FDW_DEPENDENTS_HINT,
+        // Plan 39b Karar 19: slotlu DROP SUBSCRIPTION yayıncıya bağlanamadı. Gözlenen: PG 10–13 kodsuz (XX000), PG 14+
+        // 08006 (08001 savunma). XX000 genel bir koddur: yalnız tür + `DROP SUBSCRIPTION ` ifadesiyle birlikte eşleşir.
+        ("08006" | "08001" | "XX000", ObjectKind::Subscription) if sql.starts_with("DROP SUBSCRIPTION ") => {
+            SUBSCRIPTION_DROP_CONNECT_HINT
+        }
+        // PG 10–12 bölümlenmiş tablo (gözlenen 0A000): PG İngilizce "You can add the table partitions individually."
+        // ipucu verir (Task 7'de Docker'da gözlendi); Türkçe karşılığı sürüm sınırını da söyler.
+        ("0A000", ObjectKind::Publication)
+            if (sql.starts_with("CREATE PUBLICATION ") || sql.starts_with("ALTER PUBLICATION ")) && sql.contains(" TABLE ONLY ") =>
+        {
+            PUBLICATION_PARTITIONED_HINT
+        }
         _ => return None,
     })
 }
@@ -938,7 +1075,9 @@ fn scrub_secret_payload(kind: ObjectKind, secret: bool, failed: Option<&Statemen
     kind != ObjectKind::Role && (secret || failed.is_some_and(|s| s.redacted))
 }
 
-/// `failure_payload_for` + istek bağlamı (`HintCtx`) ve planın gizli değer planı olup olmadığı (`secret`).
+/// `failure_payload_for` + istek bağlamı (`HintCtx`) ve planın gizli değer planı olup olmadığı (`secret`). Test
+/// yardımcısı: plan yalnız başarısız ifadeden ibaretmiş gibi (`failure_payload_in`, `failed_index = 0`).
+#[cfg(test)]
 pub(crate) fn failure_payload_with(
     kind: ObjectKind,
     op: &str,
@@ -948,6 +1087,30 @@ pub(crate) fn failure_payload_with(
     committed: u32,
     e: &Error,
 ) -> ErrorPayload {
+    failure_payload_in(kind, op, ctx, secret, failed.map_or(&[][..], std::slice::from_ref), 0, committed, e)
+}
+
+/// Kısmi uygulama: en az bir ifade kalıcılaştı (`committed > 0`) ve başarısız ifade ya da öncekilerden biri
+/// transaction dışı. Örnek: transaction dışı `CREATE SUBSCRIPTION` başarılı, ardından transaction içi COMMENT/OWNER
+/// başarısız (`committed = 1`) — kural yalnız başarısız ifadeye baksaydı ipucu eklenmezdi.
+fn partial_apply(statements: &[Statement], failed_index: usize, committed: u32) -> bool {
+    committed > 0 && statements.iter().take(failed_index.saturating_add(1)).any(|s| !s.transactional)
+}
+
+/// Başarısız ifadenin arayüz yükü (üretim yolu): `statements[failed_index]` başarısız ifadedir.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn failure_payload_in(
+    kind: ObjectKind,
+    op: &str,
+    ctx: HintCtx,
+    secret: bool,
+    statements: &[Statement],
+    failed_index: u32,
+    committed: u32,
+    e: &Error,
+) -> ErrorPayload {
+    let failed_index = failed_index as usize;
+    let failed = statements.get(failed_index);
     let mut p = apply::failure_payload(e);
     if scrub_secret_payload(kind, secret, failed) {
         // Plan 39a Karar 7: rol dışı gizli ifade düz metin değer taşır; sunucu iletisi/ayrıntısı/ipucu onu (ya da
@@ -971,7 +1134,7 @@ pub(crate) fn failure_payload_with(
             p.hint = hint_for(kind, op, ctx, &s.sql, code).map(str::to_string);
         }
     }
-    if p.hint.is_none() && committed > 0 && failed.is_some_and(|s| !s.transactional) {
+    if p.hint.is_none() && partial_apply(statements, failed_index, committed) {
         p.hint = Some(PARTIAL_APPLY_HINT.into());
     }
     p
@@ -1174,8 +1337,10 @@ impl DdlManager {
         }
         // (2a)
         let target = apply_target(req, database_oid)?;
-        // (3) — sürüm oturumun önbelleğinden okunur (bağlantı açılmaz).
-        let view = plan_view(req, load::server_version(&self.mgr, server).await?);
+        // (3) — sürüm oturumun önbelleğinden okunur (bağlantı açılmaz); bir kez okunur, plan ve materializer aynı sürümü
+        // kullanır (Plan 39b Karar 3: gizli create biçimi sürüme bağlıdır).
+        let version_num = load::server_version(&self.mgr, server).await?;
+        let view = plan_view(req, version_num);
         if !view.errors.is_empty() {
             return Err(Error::Invalid(INVALID_DEF.into()));
         }
@@ -1234,7 +1399,7 @@ impl DdlManager {
         check_lock_timeout(opts.lock_timeout_ms)?;
         // (9) + (10)
         password_gate(&view.statements, opts.password.as_ref(), request_def(req))?;
-        let exec = materialize(&view.statements, req, opts.password.as_ref())?;
+        let exec = materialize(&view.statements, req, opts.password.as_ref(), &BuildCtx { version_num, concurrently: false })?;
         let created = match req {
             PlanRequest::Create { def, .. } => Some(def.clone()),
             PlanRequest::Alter { old, new, .. } if identity_changed(old, new) => Some(new.clone()),
@@ -1367,10 +1532,11 @@ impl DdlManager {
                 let error = if outcome_unknown {
                     unknown_payload_for(kind, secret, failed, &error)
                 } else {
-                    failure_payload_with(kind, op, hint, secret, failed, committed, &error)
+                    failure_payload_in(kind, op, hint, secret, statements, failed_index, committed, &error)
                 };
                 // Kısmi uygulama: oluşturulan/yeniden adlandırılan nesne yine de bulunur (ör. CREATE DATABASE kalıcı).
-                let created = match created_after_failure(&created, committed) {
+                // Sonuç belirsizse (bağlantı koptu) en iyi çaba aranır: başarısız ifade de kalıcılaşmış olabilir.
+                let created = match created_after_failure(&created, committed, outcome_unknown) {
                     Some(def) => self.find_created(server, target, def).await,
                     None => None,
                 };
@@ -1407,7 +1573,7 @@ impl DdlManager {
         lock_timeout_ms: u32,
         password: Option<(&str, &Secret)>,
     ) -> Result<ApplyOutcome> {
-        let exec = materialize_for(statements, None, password.map(|p| p.0), password.map(|p| p.1))?;
+        let exec = materialize_for(statements, None, password.map(|p| p.0), password.map(|p| p.1), &BuildCtx::default())?;
         let job = Job {
             op,
             // Parola verilen test planı rol yoludur (`materialize_for(None, …)`); hata yükü de rol kuralını izler.
@@ -1561,6 +1727,9 @@ impl DdlManager {
                 (ObjectKind::UserMapping, FIND_USER_MAPPING_SQL.into(), p)
             }
             ObjectDef::ForeignTable(d) => (ObjectKind::ForeignTable, FIND_FOREIGN_TABLE_SQL.into(), text(&[&d.schema, &d.name])),
+            // Plan 39b Karar 20: adla; abonelik yalnız bağlı veritabanında (kısıtlı rolde 42501 → `None`).
+            ObjectDef::Publication(d) => (ObjectKind::Publication, FIND_PUBLICATION_SQL.into(), text(&[&d.name])),
+            ObjectDef::Subscription(d) => (ObjectKind::Subscription, FIND_SUBSCRIPTION_SQL.into(), text(&[&d.name])),
         };
         let row = self
             .mgr
@@ -1932,6 +2101,12 @@ impl DdlManager {
                     unsupported: vec![],
                 })
             }
+            // Plan 39b Karar 20: bağlam yasak; sürüm oturum önbelleğinden (bağlantı açılmaz).
+            ObjectKind::Publication | ObjectKind::Subscription if ctx != CreateContext::default() => {
+                return invalid("Publication ve subscription veritabanı düzeyinde oluşturulur (şema/tablo bağlamı olmadan).");
+            }
+            ObjectKind::Publication => publication_defaults(load::server_version(&self.mgr, server).await?),
+            ObjectKind::Subscription => subscription_defaults(load::server_version(&self.mgr, server).await?),
             ObjectKind::Partition => {
                 let Some(table_oid) = ctx.table_oid else {
                     return invalid("Bölüm yalnızca bir bölümlenmiş tablo altında oluşturulabilir.");
@@ -2121,6 +2296,56 @@ fn object_check(req: &PlanRequest) -> Option<Expected<'_>> {
     }
 }
 
+/// Plan 39b Karar 20: yeni yayın varsayılanı (sürüm bağlamlı): `truncate` PG 11+, `publish_generated_columns` PG 18+'da
+/// `Some(Excluded)` (yükleyici biçimi), altında `None`.
+fn publication_defaults(version_num: u32) -> ObjectDef {
+    ObjectDef::Publication(PublicationDef {
+        name: String::new(),
+        owner: None,
+        all_tables: false,
+        tables: vec![],
+        schemas: vec![],
+        publish: PublishOps { insert: true, update: true, delete: true, truncate: version_num >= 110000 },
+        via_partition_root: false,
+        publish_generated_columns: (version_num >= 180000).then_some(PublishGeneratedColumns::Excluded),
+        comment: None,
+        editable: true,
+        unsupported: vec![],
+    })
+}
+
+/// Plan 39b Karar 20: yeni abonelik varsayılanı (sürüm bağlamlı): bağlantı `set` (create'te zorunlu), `streaming`
+/// PG 18'de `parallel` (sunucu varsayılanı), diğerleri PG varsayılanları.
+fn subscription_defaults(version_num: u32) -> ObjectDef {
+    ObjectDef::Subscription(SubscriptionDef {
+        name: String::new(),
+        owner: None,
+        connection: PasswordChange::Set,
+        connection_masked: None,
+        password_set: None,
+        publications: vec![],
+        enabled: true,
+        slot_name: None,
+        no_slot: false,
+        create_slot: true,
+        copy_data: true,
+        connect: true,
+        synchronous_commit: SubSyncCommit::Off,
+        binary: false,
+        streaming: if version_num >= 180000 { SubStreaming::Parallel } else { SubStreaming::Off },
+        two_phase: false,
+        disable_on_error: false,
+        origin: SubOrigin::Any,
+        password_required: true,
+        run_as_owner: false,
+        failover: false,
+        comment: None,
+        editable: true,
+        unsupported: vec![],
+        refresh_publication: None,
+    })
+}
+
 /// İstekten saf plan üretimi (önizleme ve uygulama aynı yolu kullanır; hash yalnızca ifadelerden).
 pub(crate) fn plan_view(req: &PlanRequest, version_num: u32) -> PlanView {
     let ctx = |concurrently| BuildCtx { version_num, concurrently };
@@ -2129,9 +2354,9 @@ pub(crate) fn plan_view(req: &PlanRequest, version_num: u32) -> PlanView {
         PlanRequest::DefaultPrivileges { old, new, .. } => build::default_acl::default_privileges(&ctx(false), old, new),
         PlanRequest::Create { def, concurrently } => build::create(def, &ctx(*concurrently)),
         PlanRequest::Alter { old, new, .. } => build::alter(old, new, &ctx(false)),
-        PlanRequest::Drop { def, cascade, force, concurrently, .. } => build::drop_with(
+        PlanRequest::Drop { def, cascade, force, concurrently, keep_slot, .. } => build::drop_with(
             def,
-            build::DropOptions { cascade: *cascade, force: *force, concurrently: *concurrently },
+            build::DropOptions { cascade: *cascade, force: *force, concurrently: *concurrently, keep_slot: *keep_slot },
             &ctx(false),
         ),
         // REINDEX CONCURRENTLY `ReindexOptions`'tan gelir (`ctx.concurrently` kullanılmaz).
@@ -2179,6 +2404,7 @@ pub(crate) fn check_lock_timeout(ms: u32) -> Result<()> {
 mod tests {
     use super::*;
     use crate::error_codes::NEEDS_DATABASE;
+    use crate::secret::PASSWORD_RULE;
     use serde_json::json;
 
     fn schema(name: &str) -> ObjectDef {
@@ -2429,7 +2655,7 @@ mod tests {
 
     #[test]
     fn request_and_outcome_json_shapes() {
-        let r = PlanRequest::Drop { object: ObjectRef { kind: ObjectKind::Schema, oid: 1 }, def: schema("a"), cascade: true, force: false, concurrently: false };
+        let r = PlanRequest::Drop { object: ObjectRef { kind: ObjectKind::Schema, oid: 1 }, def: schema("a"), cascade: true, force: false, concurrently: false, keep_slot: false };
         let v = serde_json::to_value(&r).unwrap();
         assert_eq!(v["op"], "drop");
         assert_eq!(v["def"]["kind"], "schema");
@@ -2557,10 +2783,10 @@ mod tests {
     #[test]
     fn plan_view_drop_passes_force() {
         let object = ObjectRef { kind: ObjectKind::Schema, oid: 1 };
-        let v = plan_view(&PlanRequest::Drop { object, def: schema("a"), cascade: false, force: true, concurrently: false }, 160000);
+        let v = plan_view(&PlanRequest::Drop { object, def: schema("a"), cascade: false, force: true, concurrently: false, keep_slot: false }, 160000);
         assert!(v.empty);
         assert_eq!(v.errors[0].path, "force");
-        let v = plan_view(&PlanRequest::Drop { object, def: schema("a"), cascade: false, force: false, concurrently: false }, 160000);
+        let v = plan_view(&PlanRequest::Drop { object, def: schema("a"), cascade: false, force: false, concurrently: false, keep_slot: false }, 160000);
         assert!(!v.empty && v.errors.is_empty());
     }
 
@@ -2595,6 +2821,8 @@ mod tests {
             ObjectKind::ForeignServer,
             ObjectKind::UserMapping,
             ObjectKind::ForeignTable,
+            ObjectKind::Publication,
+            ObjectKind::Subscription,
         ];
         for k in kinds {
             for db in [None, Some(5)] {
@@ -2636,6 +2864,8 @@ mod tests {
             ObjectKind::ForeignServer,
             ObjectKind::UserMapping,
             ObjectKind::ForeignTable,
+            ObjectKind::Publication,
+            ObjectKind::Subscription,
         ] {
             assert_eq!(target_for(k, Some(5)).unwrap(), Target::Database(5), "{k:?}");
             assert!(matches!(target_for(k, None), Err(Error::Invalid(m)) if m == NEEDS_DATABASE), "{k:?}");
@@ -2676,7 +2906,7 @@ mod tests {
         assert!(view.statements.iter().any(|s| s.redacted), "{view:?}");
         let before = view.clone();
         let secret = Secret::new("gizli-parola-M1");
-        let exec = materialize(&view.statements, &req, Some(&secret)).unwrap();
+        let exec = materialize(&view.statements, &req, Some(&secret), &BuildCtx { version_num: 160000, concurrently: false }).unwrap();
         assert_eq!(exec.len(), view.statements.len());
         for (e, s) in exec.iter().zip(&view.statements) {
             assert_eq!((e.transactional, e.redacted), (s.transactional, s.redacted));
@@ -2705,7 +2935,7 @@ mod tests {
         renamed.password = PasswordChange::Set;
         let req = PlanRequest::Alter { object: ObjectRef { kind: ObjectKind::Role, oid: 1 }, old: ObjectDef::Role(old), new: ObjectDef::Role(renamed) };
         let view = plan_view(&req, 160000);
-        let exec = materialize(&view.statements, &req, Some(&secret)).unwrap();
+        let exec = materialize(&view.statements, &req, Some(&secret), &BuildCtx { version_num: 160000, concurrently: false }).unwrap();
         assert!(exec.iter().any(|e| matches!(&e.sql, ExecSql::Password(p) if p.sql().starts_with("ALTER ROLE app2 PASSWORD 'SCRAM"))));
     }
 
@@ -2713,22 +2943,22 @@ mod tests {
     fn materialize_refuses_mismatched_or_unusable_secrets() {
         let st = [stmt("CREATE ROLE app", false), role::password_redacted("app")];
         let ok = Secret::new("p");
-        assert!(materialize_for(&st, None, Some("app"), Some(&ok)).is_ok());
+        assert!(materialize_for(&st, None, Some("app"), Some(&ok), &BuildCtx::default()).is_ok());
         // Gizlenmiş ifade başka bir role ait: somutlaştırılmaz.
-        assert!(matches!(materialize_for(&st, None, Some("other"), Some(&ok)), Err(Error::Invalid(m)) if m == INVALID_DEF));
+        assert!(matches!(materialize_for(&st, None, Some("other"), Some(&ok), &BuildCtx::default()), Err(Error::Invalid(m)) if m == INVALID_DEF));
         // Plan dışı gizlenmiş metin somutlaşmaz.
         let forged = [stmt("DROP ROLE app", true)];
-        assert!(matches!(materialize_for(&forged, None, Some("app"), Some(&ok)), Err(Error::Invalid(m)) if m == INVALID_DEF));
-        assert!(matches!(materialize_for(&st, None, Some("app"), None), Err(Error::Invalid(m)) if m == ROLE_PASSWORD_MISSING));
-        assert!(matches!(materialize_for(&st, None, None, Some(&ok)), Err(Error::Invalid(m)) if m == ROLE_PASSWORD_MISSING));
+        assert!(matches!(materialize_for(&forged, None, Some("app"), Some(&ok), &BuildCtx::default()), Err(Error::Invalid(m)) if m == INVALID_DEF));
+        assert!(matches!(materialize_for(&st, None, Some("app"), None, &BuildCtx::default()), Err(Error::Invalid(m)) if m == ROLE_PASSWORD_MISSING));
+        assert!(matches!(materialize_for(&st, None, None, Some(&ok), &BuildCtx::default()), Err(Error::Invalid(m)) if m == ROLE_PASSWORD_MISSING));
         let empty = Secret::new("");
-        assert!(matches!(materialize_for(&st, None, Some("app"), Some(&empty)), Err(Error::Invalid(m)) if m == role::SECRET_EMPTY_MSG));
+        assert!(matches!(materialize_for(&st, None, Some("app"), Some(&empty), &BuildCtx::default()), Err(Error::Invalid(m)) if m == role::SECRET_EMPTY_MSG));
         let nul = Secret::new(&format!("a{}b", char::from(0)));
-        let e = materialize_for(&st, None, Some("app"), Some(&nul)).unwrap_err();
+        let e = materialize_for(&st, None, Some("app"), Some(&nul), &BuildCtx::default()).unwrap_err();
         assert!(matches!(&e, Error::Invalid(m) if m == role::SECRET_NUL_MSG));
         // Gizlenmiş ifade yoksa parola metinleri hiç işlenmez.
         let plain = [stmt("CREATE ROLE app", false)];
-        assert_eq!(materialize_for(&plain, None, None, None).unwrap().len(), 1);
+        assert_eq!(materialize_for(&plain, None, None, None, &BuildCtx::default()).unwrap().len(), 1);
     }
 
     #[test]
@@ -2768,7 +2998,7 @@ mod tests {
         for (i, op) in ["ADD", "SET"].iter().enumerate() {
             let redacted = secret_stmt(&format!("ALTER USER MAPPING FOR app SERVER s OPTIONS ({op} password ********)"));
             let st = [stmt("CREATE USER MAPPING FOR app SERVER s", false), redacted];
-            let exec = materialize_secret(&st, Some(&secret), um_forms).unwrap();
+            let exec = materialize_secret(&st, Some(&secret), &PASSWORD_RULE, SECRET_MISSING, um_forms).unwrap();
             assert_eq!(exec.len(), 2);
             assert!(matches!(&exec[0].sql, ExecSql::Plan(t) if *t == st[0].sql));
             match &exec[1].sql {
@@ -2799,30 +3029,30 @@ mod tests {
             "ALTER USER MAPPING FOR app SERVER s OPTIONS (ADD password  ********)",
             "ALTER USER MAPPING FOR app SERVER s OPTIONS (ADD password ********); DROP ROLE app",
         ] {
-            assert!(invalid(materialize_secret(&[secret_stmt(forged)], Some(&ok), um_forms)), "{forged}");
+            assert!(invalid(materialize_secret(&[secret_stmt(forged)], Some(&ok), &PASSWORD_RULE, SECRET_MISSING, um_forms)), "{forged}");
         }
         // İki gizli ifade.
-        assert!(invalid(materialize_secret(&[secret_stmt(add), secret_stmt(add)], Some(&ok), um_forms)));
+        assert!(invalid(materialize_secret(&[secret_stmt(add), secret_stmt(add)], Some(&ok), &PASSWORD_RULE, SECRET_MISSING, um_forms)));
         // Biçim listesi boş (bu görevde tüm türler) ya da iki hâl uyuşmuyor.
-        assert!(invalid(materialize_secret(&[secret_stmt(add)], Some(&ok), |_| vec![])));
+        assert!(invalid(materialize_secret(&[secret_stmt(add)], Some(&ok), &PASSWORD_RULE, SECRET_MISSING, |_| vec![])));
         let lopsided = |v: SecretSql<'_>| match v {
             SecretSql::Redacted => um_forms(v),
             SecretSql::Value(_) => vec![],
         };
-        assert!(invalid(materialize_secret(&[secret_stmt(add)], Some(&ok), lopsided)));
+        assert!(invalid(materialize_secret(&[secret_stmt(add)], Some(&ok), &PASSWORD_RULE, SECRET_MISSING, lopsided)));
         // Değer yok → SECRET_MISSING (kod role_password_missing).
-        let e = materialize_secret(&[secret_stmt(add)], None, um_forms).unwrap_err();
+        let e = materialize_secret(&[secret_stmt(add)], None, &PASSWORD_RULE, SECRET_MISSING, um_forms).unwrap_err();
         assert!(matches!(&e, Error::Invalid(m) if m == SECRET_MISSING));
         assert_eq!(crate::ddl_payload(&e).code, "role_password_missing");
         // Değer var ama gizli ifade yok → PASSWORD_NOT_USED; ikisi de yoksa düz liste.
         let plain = [stmt("CREATE SERVER s FOREIGN DATA WRAPPER w", false)];
-        assert!(matches!(materialize_secret(&plain, Some(&ok), um_forms), Err(Error::Invalid(m)) if m == PASSWORD_NOT_USED));
-        assert_eq!(materialize_secret(&plain, None, um_forms).unwrap().len(), 1);
+        assert!(matches!(materialize_secret(&plain, Some(&ok), &PASSWORD_RULE, SECRET_MISSING, um_forms), Err(Error::Invalid(m)) if m == PASSWORD_NOT_USED));
+        assert_eq!(materialize_secret(&plain, None, &PASSWORD_RULE, SECRET_MISSING, um_forms).unwrap().len(), 1);
         // Değer kabul kuralı: sabit iletiler, değer yankılanmaz.
         let nul = Secret::new(&format!("{MARKER}{}", char::from(0)));
         let over = Secret::new(&"p".repeat(crate::secret::MAX_SECRET_BYTES + 1));
         for (bad, want) in [(Secret::new(""), role::SECRET_EMPTY_MSG), (nul, role::SECRET_NUL_MSG), (over, role::SECRET_TOO_LONG_MSG)] {
-            let e = materialize_secret(&[secret_stmt(add)], Some(&bad), um_forms).unwrap_err();
+            let e = materialize_secret(&[secret_stmt(add)], Some(&bad), &PASSWORD_RULE, SECRET_MISSING, um_forms).unwrap_err();
             assert!(matches!(&e, Error::Invalid(m) if m == want && !m.contains(MARKER)), "{e:?}");
         }
     }
@@ -2833,16 +3063,16 @@ mod tests {
         let def = schema_def();
         let add = [secret_stmt("ALTER USER MAPPING FOR app SERVER s OPTIONS (ADD password ********)")];
         // `build::secret_forms` gizli değeri olmayan türlerde (ör. şema) boş: o türde hiçbir gizli ifade somutlaşmaz.
-        assert!(build::secret_forms(&def, SecretSql::Redacted).is_empty());
-        assert!(matches!(materialize_for(&add, Some(&def), None, Some(&ok)), Err(Error::Invalid(m)) if m == INVALID_DEF));
-        assert!(matches!(materialize_for(&add, Some(&def), None, None), Err(Error::Invalid(m)) if m == SECRET_MISSING));
+        assert!(build::secret_forms(&def, &BuildCtx::default(), SecretSql::Redacted).is_empty());
+        assert!(matches!(materialize_for(&add, Some(&def), None, Some(&ok), &BuildCtx::default()), Err(Error::Invalid(m)) if m == INVALID_DEF));
+        assert!(matches!(materialize_for(&add, Some(&def), None, None, &BuildCtx::default()), Err(Error::Invalid(m)) if m == SECRET_MISSING));
         // Rol parolası yer tutucusu rol dışı türde de somutlaşmaz (rol yolu yalnız rol türünde).
         let role_ph = [role::password_redacted("app")];
-        assert!(matches!(materialize_for(&role_ph, Some(&def), Some("app"), Some(&ok)), Err(Error::Invalid(m)) if m == INVALID_DEF));
+        assert!(matches!(materialize_for(&role_ph, Some(&def), Some("app"), Some(&ok), &BuildCtx::default()), Err(Error::Invalid(m)) if m == INVALID_DEF));
         // Rol türü mevcut yolu izler.
         let mut r = role("app");
         r.password = PasswordChange::Set;
-        let exec = materialize_for(&role_ph, Some(&ObjectDef::Role(r)), Some("app"), Some(&ok)).unwrap();
+        let exec = materialize_for(&role_ph, Some(&ObjectDef::Role(r)), Some("app"), Some(&ok), &BuildCtx::default()).unwrap();
         assert!(matches!(&exec[0].sql, ExecSql::Password(p) if p.sql().starts_with("ALTER ROLE app PASSWORD 'SCRAM")));
         // Kapı: rol dışı türde eksik değer SECRET_MISSING, aynı kod.
         let e = password_gate(&add, None, Some(&def)).unwrap_err();
@@ -2851,6 +3081,159 @@ mod tests {
         assert!(matches!(password_gate(&add, None, Some(&ObjectDef::Role(role("app")))), Err(Error::Invalid(m)) if m == ROLE_PASSWORD_MISSING));
         assert!(matches!(password_gate(&[], Some(&ok), Some(&def)), Err(Error::Invalid(m)) if m == PASSWORD_NOT_USED));
         assert!(password_gate(&add, Some(&ok), Some(&def)).is_ok());
+    }
+
+    /// Plan 39b: Subscription tanımı (PG 17 ve altı varsayılanları; `streaming = Off`).
+    fn subscription_def() -> ObjectDef {
+        ObjectDef::Subscription(SubscriptionDef {
+            name: "sb".into(),
+            owner: None,
+            connection: PasswordChange::Set,
+            connection_masked: None,
+            password_set: None,
+            publications: vec!["p".into()],
+            enabled: true,
+            slot_name: None,
+            no_slot: false,
+            create_slot: true,
+            copy_data: true,
+            connect: true,
+            synchronous_commit: SubSyncCommit::Off,
+            binary: false,
+            streaming: SubStreaming::Off,
+            two_phase: false,
+            disable_on_error: false,
+            origin: SubOrigin::Any,
+            password_required: true,
+            run_as_owner: false,
+            failover: false,
+            comment: None,
+            editable: true,
+            unsupported: vec![],
+            refresh_publication: None,
+        })
+    }
+
+    #[test]
+    fn password_gate_missing_message_per_kind() {
+        let red = [secret_stmt("CREATE SUBSCRIPTION sb CONNECTION '********' PUBLICATION p")];
+        let server = ObjectDef::ForeignServer(ForeignServerDef {
+            name: "s".into(),
+            fdw: "w".into(),
+            server_type: None,
+            version: None,
+            owner: None,
+            options: vec![],
+            password: PasswordChange::Set,
+            password_set: false,
+            comment: None,
+            editable: true,
+            unsupported: vec![],
+        });
+        let sub = subscription_def();
+        let cases: [(Option<&ObjectDef>, &str); 5] = [
+            (Some(&sub), SECRET_CONNECTION_MISSING),
+            (Some(&server), SECRET_MISSING),
+            (Some(&schema_def()), SECRET_MISSING),
+            (Some(&ObjectDef::Role(role("app"))), ROLE_PASSWORD_MISSING),
+            (None, ROLE_PASSWORD_MISSING),
+        ];
+        for (def, want) in cases {
+            let e = password_gate(&red, None, def).unwrap_err();
+            assert!(matches!(&e, Error::Invalid(m) if m == want), "{e:?}");
+            let p = crate::ddl_payload(&e);
+            assert_eq!((p.code.as_str(), p.message.as_str()), ("role_password_missing", want));
+        }
+        // Değer + gizli ifade birlikte → kapı geçer; değer var, ifade yok → PASSWORD_NOT_USED.
+        let ok = Secret::new(MARKER);
+        assert!(password_gate(&red, Some(&ok), Some(&sub)).is_ok());
+        assert!(matches!(password_gate(&[], Some(&ok), Some(&sub)), Err(Error::Invalid(m)) if m == PASSWORD_NOT_USED));
+    }
+
+    /// Plan 39b Task 5: create planının gizli ifadesi yalnız planı üreten sürüm bağlamıyla somutlaşır (PG 17 ↔ PG 18
+    /// `streaming = Off` farklı create metni verir → yanlış sürümle kurulan biçim eşleşmez, `INVALID_DEF`).
+    #[test]
+    fn materialize_for_subscription_uses_conninfo_rule_and_version_bound_forms() {
+        let sub = subscription_def();
+        let ctx = BuildCtx { version_num: 180000, concurrently: false };
+        let v17 = BuildCtx { version_num: 170000, concurrently: false };
+        let ok = Secret::new(&format!("host=h password={MARKER}"));
+        let plan17 = build::create(&sub, &v17).unwrap();
+        let plan18 = build::create(&sub, &ctx).unwrap();
+        assert_eq!(plan17.statements[0].sql, "CREATE SUBSCRIPTION sb CONNECTION '********' PUBLICATION p");
+        assert_eq!(plan18.statements[0].sql, "CREATE SUBSCRIPTION sb CONNECTION '********' PUBLICATION p WITH (streaming = false)");
+        for (plan, right, wrong) in [(&plan17, &v17, &ctx), (&plan18, &ctx, &v17)] {
+            let exec = materialize_for(&plan.statements, Some(&sub), None, Some(&ok), right).unwrap();
+            match &exec[0].sql {
+                ExecSql::Secret(p) => {
+                    assert_eq!(p.sql(), plan.statements[0].sql.replace("'********'", &format!("'host=h password={MARKER}'")));
+                }
+                _ => panic!("gizli ifade somutlaşmadı"),
+            }
+            assert!(!exec[0].transactional, "connect && create_slot → transaction dışı");
+            assert!(!format!("{exec:?}").contains(MARKER));
+            let e = materialize_for(&plan.statements, Some(&sub), None, Some(&ok), wrong).unwrap_err();
+            assert!(matches!(&e, Error::Invalid(m) if m == INVALID_DEF), "{e:?}");
+        }
+        // Alter CONNECTION ifadesi 1. biçimle eşleşir (sürümden bağımsız).
+        let red = [secret_stmt("ALTER SUBSCRIPTION sb CONNECTION '********'")];
+        assert!(materialize_for(&red, Some(&sub), None, Some(&ok), &v17).is_ok());
+        // Biçimlerde olmayan gizli metin somutlaşmaz.
+        let forged = [secret_stmt("CREATE SUBSCRIPTION sb CONNECTION '********' PUBLICATION x")];
+        let e = materialize_for(&forged, Some(&sub), None, Some(&ok), &ctx).unwrap_err();
+        assert!(matches!(&e, Error::Invalid(m) if m == INVALID_DEF));
+        let e = materialize_for(&red, Some(&sub), None, None, &ctx).unwrap_err();
+        assert!(matches!(&e, Error::Invalid(m) if m == SECRET_CONNECTION_MISSING));
+        assert_eq!(crate::ddl_payload(&e).code, "role_password_missing");
+        // Gizli ifade yoksa düz liste (değer yok) ya da PASSWORD_NOT_USED.
+        let plain = [stmt("ALTER SUBSCRIPTION sb DISABLE", false)];
+        assert_eq!(materialize_for(&plain, Some(&sub), None, None, &ctx).unwrap().len(), 1);
+        assert!(matches!(materialize_for(&plain, Some(&sub), None, Some(&ok), &ctx), Err(Error::Invalid(m)) if m == PASSWORD_NOT_USED));
+    }
+
+    /// Bağlantı dizgesi kuralı materializer'da: 8192 bayt kabul, 8193 ve boş/NUL sabit iletiyle red (değer ve uzunluk
+    /// yankılanmaz). Biçimler `embed_literal` ile (tırnaklı yer tutucu).
+    #[test]
+    fn materialize_secret_with_conninfo_rule() {
+        use crate::secret::{CONNINFO_EMPTY_MSG, CONNINFO_NUL_MSG, CONNINFO_RULE, CONNINFO_TOO_LONG_MSG, MAX_CONNINFO_BYTES};
+        let forms = |v: SecretSql<'_>| vec![v.embed_literal("ALTER SUBSCRIPTION sb CONNECTION ", "")];
+        let red = [secret_stmt("ALTER SUBSCRIPTION sb CONNECTION '********'")];
+        let run = |s: &Secret| materialize_secret(&red, Some(s), &CONNINFO_RULE, SECRET_CONNECTION_MISSING, forms);
+        let at = Secret::new(&format!("{MARKER} {}", "p".repeat(MAX_CONNINFO_BYTES - MARKER.len() - 1)));
+        let exec = run(&at).unwrap();
+        match &exec[0].sql {
+            ExecSql::Secret(p) => {
+                assert!(p.sql().starts_with("ALTER SUBSCRIPTION sb CONNECTION '") && p.sql().contains(MARKER));
+                assert!(build::scan_semicolons(p.sql()).is_clean());
+            }
+            _ => panic!("gizli ifade somutlaşmadı"),
+        }
+        let dbg = format!("{exec:?}");
+        assert!(!dbg.contains(MARKER) && !dbg.contains("ALTER SUBSCRIPTION"), "{dbg}");
+        // Ters bölü → E'…' (quote_literal).
+        let esc = Secret::new(&format!("host=h password='{MARKER}\\'x'"));
+        match &run(&esc).unwrap()[0].sql {
+            ExecSql::Secret(p) => assert_eq!(p.sql(), format!("ALTER SUBSCRIPTION sb CONNECTION E'host=h password=''{MARKER}\\\\''x'''")),
+            _ => panic!("gizli ifade somutlaşmadı"),
+        }
+        let over = Secret::new(&format!("{MARKER}{}", "p".repeat(MAX_CONNINFO_BYTES + 1 - MARKER.len())));
+        let nul = Secret::new(&format!("{MARKER}{}", char::from(0)));
+        for (bad, want) in [(Secret::new(""), CONNINFO_EMPTY_MSG), (nul, CONNINFO_NUL_MSG), (over, CONNINFO_TOO_LONG_MSG)] {
+            let e = run(&bad).unwrap_err();
+            assert!(matches!(&e, Error::Invalid(m) if m == want), "{e:?}");
+            let p = crate::ddl_payload(&e);
+            assert!(!p.message.contains(MARKER) && !p.message.contains("8193") && !p.message.contains("ppp"), "{}", p.message);
+        }
+        // Parola kuralı aynı 8192 baytı reddeder (tür başına kural).
+        assert!(matches!(
+            materialize_secret(&red, Some(&at), &PASSWORD_RULE, SECRET_MISSING, forms),
+            Err(Error::Invalid(m)) if m == role::SECRET_TOO_LONG_MSG
+        ));
+        // Değer yok → türün eksik iletisi.
+        assert!(matches!(
+            materialize_secret(&red, None, &CONNINFO_RULE, SECRET_CONNECTION_MISSING, forms),
+            Err(Error::Invalid(m)) if m == SECRET_CONNECTION_MISSING
+        ));
     }
 
     #[test]
@@ -3160,7 +3543,7 @@ mod tests {
         let mut new = ro.clone();
         new.comment = Some("x".into());
         let alter = PlanRequest::Alter { object, old: ObjectDef::Function(ro.clone()), new: ObjectDef::Function(new) };
-        let drop = PlanRequest::Drop { object, def: ObjectDef::Function(ro.clone()), cascade: false, force: false, concurrently: false };
+        let drop = PlanRequest::Drop { object, def: ObjectDef::Function(ro.clone()), cascade: false, force: false, concurrently: false, keep_slot: false };
         for req in [&alter, &drop] {
             let m = read_only_refusal(req).expect("salt okunur reddedilmeli");
             assert!(m.starts_with(READ_ONLY_PREFIX), "{m}");
@@ -3171,7 +3554,7 @@ mod tests {
         // Gerekçe ilk girdiden, genel biçimde.
         assert_eq!(read_only_refusal(&drop).unwrap(), format!("{READ_ONLY_PREFIX}{}", read_only_reason(Some("LANGUAGE c"))));
         // Düzenlenebilir nesne ve create geçer.
-        let ok = PlanRequest::Drop { object, def: ObjectDef::Function(func("f", &[])), cascade: false, force: false, concurrently: false };
+        let ok = PlanRequest::Drop { object, def: ObjectDef::Function(func("f", &[])), cascade: false, force: false, concurrently: false, keep_slot: false };
         assert_eq!(read_only_refusal(&ok), None);
         assert_eq!(read_only_refusal(&PlanRequest::Create { def: ObjectDef::Function(ro.clone()), concurrently: false }), None);
         // Beş türün her biri.
@@ -3183,11 +3566,11 @@ mod tests {
         (dm.editable, dm.unsupported) = (false, vec![]);
         let p = ObjectDef::Procedure(FunctionDef { returns: None, ..ro.clone() });
         for def in [p, ObjectDef::Trigger(t), ObjectDef::Type(ty), ObjectDef::Domain(dm)] {
-            let req = PlanRequest::Drop { object: ObjectRef { kind: def.kind(), oid: 1 }, def, cascade: true, force: false, concurrently: false };
+            let req = PlanRequest::Drop { object: ObjectRef { kind: def.kind(), oid: 1 }, def, cascade: true, force: false, concurrently: false, keep_slot: false };
             assert!(read_only_refusal(&req).is_some_and(|m| m.starts_with(READ_ONLY_PREFIX)), "{req:?}");
         }
         // Eski türler bu kapıdan etkilenmez.
-        assert_eq!(read_only_refusal(&PlanRequest::Drop { object, def: schema("s"), cascade: false, force: false, concurrently: false }), None);
+        assert_eq!(read_only_refusal(&PlanRequest::Drop { object, def: schema("s"), cascade: false, force: false, concurrently: false, keep_slot: false }), None);
     }
 
     fn policy(name: &str) -> PolicyDef {
@@ -3243,7 +3626,7 @@ mod tests {
         let ro_pol = PolicyDef { editable: false, unsupported: vec!["komut 'zz_gizli'".into()], ..policy("zz_gizli") };
         for def in [t(ro_ts), p(ro_pol)] {
             let object = ObjectRef { kind: def.kind(), oid: 1 };
-            let drop = PlanRequest::Drop { object, def: def.clone(), cascade: false, force: false, concurrently: false };
+            let drop = PlanRequest::Drop { object, def: def.clone(), cascade: false, force: false, concurrently: false, keep_slot: false };
             let alter = PlanRequest::Alter { object, old: def.clone(), new: def.clone() };
             for r in [&drop, &alter] {
                 let m = read_only_refusal(r).expect("salt okunur reddedilmeli");
@@ -3251,11 +3634,11 @@ mod tests {
             }
             assert_eq!(read_only_refusal(&PlanRequest::Create { def, concurrently: false }), None);
         }
-        let ok = PlanRequest::Drop { object: ObjectRef { kind: ObjectKind::Policy, oid: 1 }, def: p(policy("p")), cascade: false, force: false, concurrently: false };
+        let ok = PlanRequest::Drop { object: ObjectRef { kind: ObjectKind::Policy, oid: 1 }, def: p(policy("p")), cascade: false, force: false, concurrently: false, keep_slot: false };
         assert_eq!(read_only_refusal(&ok), None);
         // Nesne denetimi: iki tür de yeniden yükleme eşitliği ister.
         assert!(matches!(object_check(&ok), Some(Expected::Def(o, d)) if o.kind == ObjectKind::Policy && *d == p(policy("p"))));
-        let drop_ts = PlanRequest::Drop { object: ObjectRef { kind: ObjectKind::Tablespace, oid: 2 }, def: t(tablespace("a")), cascade: false, force: false, concurrently: false };
+        let drop_ts = PlanRequest::Drop { object: ObjectRef { kind: ObjectKind::Tablespace, oid: 2 }, def: t(tablespace("a")), cascade: false, force: false, concurrently: false, keep_slot: false };
         assert!(matches!(object_check(&drop_ts), Some(Expected::Def(o, _)) if o.kind == ObjectKind::Tablespace));
         // Tablespace sunucu kapsamlıdır: `database_oid` gerekmez.
         assert_eq!(apply_target(&drop_ts, None).unwrap(), Target::Maintenance);
@@ -3294,7 +3677,7 @@ mod tests {
         // Salt okunur kapısı: alter ve drop, gerekçe genel ve adsız; create geçer.
         let ro = PartitionDef { editable: false, unsupported: vec!["sınır ifadesi ayrıştırılamadı".into()], ..partition("zz_gizli") };
         let object = ObjectRef { kind: ObjectKind::Partition, oid: 1 };
-        let drop = PlanRequest::Drop { object, def: pt(ro.clone()), cascade: false, force: false, concurrently: false };
+        let drop = PlanRequest::Drop { object, def: pt(ro.clone()), cascade: false, force: false, concurrently: false, keep_slot: false };
         let alter = PlanRequest::Alter { object, old: pt(ro.clone()), new: pt(ro.clone()) };
         for r in [&drop, &alter] {
             let m = read_only_refusal(r).expect("salt okunur reddedilmeli");
@@ -3303,13 +3686,13 @@ mod tests {
         assert_eq!(read_only_reason(Some("bölümleme stratejisi 'x'")), "desteklenmeyen bölümleme stratejisi");
         assert_eq!(read_only_reason(Some("sınır ifadesi ayrıştırılamadı")), "sınır ifadesi ayrıştırılamadı");
         assert_eq!(read_only_refusal(&PlanRequest::Create { def: pt(ro), concurrently: false }), None);
-        let ok = PlanRequest::Drop { object, def: pt(partition("c")), cascade: false, force: false, concurrently: false };
+        let ok = PlanRequest::Drop { object, def: pt(partition("c")), cascade: false, force: false, concurrently: false, keep_slot: false };
         assert_eq!(read_only_refusal(&ok), None);
         // Nesne denetimi yeniden yükleme eşitliği ister; bölüm veritabanı kapsamlıdır.
         assert!(matches!(object_check(&ok), Some(Expected::Def(o, d)) if o.kind == ObjectKind::Partition && *d == pt(partition("c"))));
         assert_eq!(apply_target(&ok, Some(7)).unwrap(), Target::Database(7));
         // `concurrently` Drop'tan plana geçer: PG 14+'da CONCURRENTLY, normal ayırmada yok; PG 13'te alan hatası.
-        let drop = |concurrently| PlanRequest::Drop { object, def: pt(partition("c")), cascade: false, force: false, concurrently };
+        let drop = |concurrently| PlanRequest::Drop { object, def: pt(partition("c")), cascade: false, force: false, concurrently, keep_slot: false };
         let v = plan_view(&drop(true), 160000);
         assert!(v.errors.is_empty() && v.statements.len() == 1 && !v.statements[0].transactional, "{v:?}");
         assert!(v.statements[0].sql.ends_with(" CONCURRENTLY"), "{}", v.statements[0].sql);
@@ -3318,7 +3701,7 @@ mod tests {
         assert_eq!(plan_view(&drop(true), 130000).errors[0].path, "concurrently");
         // Diğer türlerde `concurrently` alan hatasıdır.
         let o = ObjectRef { kind: ObjectKind::Schema, oid: 1 };
-        let v = plan_view(&PlanRequest::Drop { object: o, def: schema("a"), cascade: false, force: false, concurrently: true }, 160000);
+        let v = plan_view(&PlanRequest::Drop { object: o, def: schema("a"), cascade: false, force: false, concurrently: true, keep_slot: false }, 160000);
         assert_eq!(v.errors[0].path, "concurrently");
     }
 
@@ -3380,9 +3763,12 @@ mod tests {
         assert!(view.statements[0].sql.starts_with("CREATE TABLESPACE ") && view.statements[1].sql.starts_with("COMMENT ON TABLESPACE "));
         // COMMENT (indeks 1) başarısız → bir ifade kalıcı → `created` aranır; CREATE başarısızsa aranmaz.
         let created = Some(ObjectDef::Tablespace(tablespace("pgt_ts")));
-        assert!(created_after_failure(&created, 1).is_some());
-        assert!(created_after_failure(&created, 0).is_none());
-        assert!(created_after_failure(&None, 1).is_none());
+        assert!(created_after_failure(&created, 1, false).is_some());
+        assert!(created_after_failure(&created, 0, false).is_none());
+        assert!(created_after_failure(&None, 1, false).is_none());
+        // Sonuç belirsiz (bağlantı transaction dışı CREATE sırasında koptu): hiçbir ifade sayılmasa da aranır.
+        assert!(created_after_failure(&created, 0, true).is_some());
+        assert!(created_after_failure(&None, 0, true).is_none());
         // Kısmi uygulama ipucu: ipucu yoksa kısmi uygulama söylenir.
         let p = failure_payload_for(ObjectKind::Tablespace, "create", view.statements.get(1), 1, &q("XX000", None));
         assert_eq!(p.hint.as_deref(), Some(PARTIAL_APPLY_HINT));
@@ -3541,7 +3927,7 @@ mod tests {
         for def in defs {
             let object = ObjectRef { kind: def.kind(), oid: 1 };
             let alter = PlanRequest::Alter { object, old: def.clone(), new: def.clone() };
-            let drop = PlanRequest::Drop { object, def: def.clone(), cascade: true, force: false, concurrently: false };
+            let drop = PlanRequest::Drop { object, def: def.clone(), cascade: true, force: false, concurrently: false, keep_slot: false };
             for req in [&alter, &drop] {
                 let msg = read_only_refusal(req).unwrap_or_else(|| panic!("salt okunur reddedilmeli: {:?}", def.kind()));
                 assert!(msg.starts_with(READ_ONLY_PREFIX), "{msg}");
@@ -3553,7 +3939,7 @@ mod tests {
         }
         // Düzenlenebilir nesne geçer.
         let ok = ObjectDef::ForeignServer(srv_def("s"));
-        let drop = PlanRequest::Drop { object: ObjectRef { kind: ok.kind(), oid: 1 }, def: ok, cascade: false, force: false, concurrently: false };
+        let drop = PlanRequest::Drop { object: ObjectRef { kind: ok.kind(), oid: 1 }, def: ok, cascade: false, force: false, concurrently: false, keep_slot: false };
         assert_eq!(read_only_refusal(&drop), None);
     }
 
@@ -3700,7 +4086,7 @@ mod tests {
             assert!(view.errors.is_empty(), "{:?}", view.errors);
             assert!(!format!("{view:?}").contains(MARKER) && !serde_json::to_string(&view).unwrap().contains(MARKER));
             password_gate(&view.statements, Some(&secret), request_def(req)).unwrap();
-            let exec = materialize(&view.statements, req, Some(&secret)).unwrap();
+            let exec = materialize(&view.statements, req, Some(&secret), &BuildCtx { version_num: 160000, concurrently: false }).unwrap();
             assert_eq!(exec.iter().filter(|e| matches!(e.sql, ExecSql::Secret(_))).count(), 1, "{req:?}");
             assert!(!format!("{exec:?}").contains(MARKER), "çalıştırma listesi Debug'ında değer var");
             // Değer eksik → SECRET_MISSING (kod role_password_missing).
@@ -3806,7 +4192,7 @@ mod tests {
         let def = ObjectDef::ForeignDataWrapper(w);
         let reqs = [
             PlanRequest::Alter { object, old: def.clone(), new },
-            PlanRequest::Drop { object, def, cascade: true, force: false, concurrently: false },
+            PlanRequest::Drop { object, def, cascade: true, force: false, concurrently: false, keep_slot: false },
         ];
         for req in reqs {
             let o = ApplyOptions {
@@ -3824,10 +4210,451 @@ mod tests {
         }
     }
 
+    // ---- Plan 39b Task 7: Publication / Subscription yönetici entegrasyonu ----
+
+    fn pub_def(name: &str) -> PublicationDef {
+        match publication_defaults(160000) {
+            ObjectDef::Publication(d) => PublicationDef { name: name.into(), ..d },
+            other => panic!("{other:?}"),
+        }
+    }
+
+    fn sub_def(name: &str) -> SubscriptionDef {
+        match subscription_def() {
+            ObjectDef::Subscription(d) => SubscriptionDef { name: name.into(), ..d },
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn pub_sub_defaults_follow_the_server_version() {
+        for v in [100000, 110000, 170000, 180000] {
+            let ObjectDef::Publication(p) = publication_defaults(v) else { panic!("publication") };
+            assert_eq!(p.publish, PublishOps { insert: true, update: true, delete: true, truncate: v >= 110000 }, "{v}");
+            assert_eq!(p.publish_generated_columns, (v >= 180000).then_some(PublishGeneratedColumns::Excluded), "{v}");
+            assert!(p.name.is_empty() && p.owner.is_none() && p.comment.is_none(), "{v}");
+            assert!(!p.all_tables && p.tables.is_empty() && p.schemas.is_empty() && !p.via_partition_root, "{v}");
+            assert!(p.editable && p.unsupported.is_empty(), "{v}");
+            let ObjectDef::Subscription(s) = subscription_defaults(v) else { panic!("subscription") };
+            let streaming = if v >= 180000 { SubStreaming::Parallel } else { SubStreaming::Off };
+            assert_eq!(s, SubscriptionDef { name: String::new(), publications: vec![], streaming, ..sub_def("") }, "{v}");
+            // Varsayılan = sürüm varsayılanı: adı/yayını doldurulan varsayılan `WITH`'siz create üretir.
+            let ctx = BuildCtx { version_num: v, concurrently: false };
+            let named = ObjectDef::Publication(PublicationDef { name: "p".into(), ..p });
+            assert_eq!(build::create(&named, &ctx).unwrap().statements[0].sql, "CREATE PUBLICATION p", "{v}");
+            let named = ObjectDef::Subscription(SubscriptionDef { name: "s".into(), publications: vec!["p".into()], ..s });
+            let plan = build::create(&named, &ctx).unwrap();
+            assert_eq!(plan.statements[0].sql, "CREATE SUBSCRIPTION s CONNECTION '********' PUBLICATION p", "{v}");
+            assert!(plan.statements[0].redacted && !plan.statements[0].transactional, "{v}");
+        }
+    }
+
+    #[test]
+    fn pub_sub_read_only_gate_uses_fixed_reasons() {
+        let generic = read_only_reason(None);
+        let cases = [
+            (crate::load::SUB_OPTIONS_UNREADABLE_REASON, "abonelik seçenekleri okunamadı (yetki)"),
+            ("synchronous_commit değeri", "desteklenmeyen synchronous_commit değeri"),
+            ("streaming değeri", "desteklenmeyen streaming değeri"),
+            ("publish_generated_columns değeri", generic),
+            ("two_phase değeri", generic),
+            ("origin değeri", generic),
+            ("EXTENSION zz_gizli_eklenti (eklentiye ait)", "eklentiye ait"),
+            (crate::load::INVALID_UTF8_REASON, "geçerli UTF-8 olmayan ad"),
+        ];
+        for (entry, want) in cases {
+            assert_eq!(read_only_reason(Some(entry)), want, "{entry}");
+        }
+        let mut p = pub_def("zz_gizli_yayin");
+        (p.editable, p.unsupported) = (false, vec!["EXTENSION zz_gizli_eklenti (eklentiye ait)".into()]);
+        let mut s = sub_def("zz_gizli_abonelik");
+        (s.editable, s.unsupported) = (false, vec![crate::load::SUB_OPTIONS_UNREADABLE_REASON.into()]);
+        let mut sc = sub_def("zz_gizli_abonelik");
+        (sc.editable, sc.unsupported) = (false, vec!["synchronous_commit değeri".into()]);
+        let cases = [
+            (ObjectDef::Publication(p), "eklentiye ait"),
+            (ObjectDef::Subscription(s), "abonelik seçenekleri okunamadı (yetki)"),
+            (ObjectDef::Subscription(sc), "desteklenmeyen synchronous_commit değeri"),
+        ];
+        for (def, reason) in cases {
+            let object = ObjectRef { kind: def.kind(), oid: 1 };
+            let alter = PlanRequest::Alter { object, old: def.clone(), new: def.clone() };
+            let keep_slot = def.kind() == ObjectKind::Subscription;
+            let drop = PlanRequest::Drop { object, def: def.clone(), cascade: false, force: false, concurrently: false, keep_slot };
+            for req in [&alter, &drop] {
+                let msg = read_only_refusal(req).unwrap_or_else(|| panic!("salt okunur reddedilmeli: {:?}", def.kind()));
+                assert_eq!(msg, format!("{READ_ONLY_PREFIX}{reason}"));
+                assert!(!msg.contains("zz_gizli"), "ad yok: {msg}");
+                assert_eq!(crate::ddl_payload(&Error::Invalid(msg)).code, "invalid");
+            }
+            assert_eq!(read_only_refusal(&PlanRequest::Create { def: def.clone(), concurrently: false }), None);
+        }
+        // Düzenlenebilir nesneler geçer.
+        for def in [ObjectDef::Publication(pub_def("p")), ObjectDef::Subscription(sub_def("s"))] {
+            let drop = PlanRequest::Drop { object: ObjectRef { kind: def.kind(), oid: 1 }, def, cascade: false, force: false, concurrently: false, keep_slot: false };
+            assert_eq!(read_only_refusal(&drop), None);
+        }
+    }
+
+    #[test]
+    fn pub_sub_identity_changed() {
+        let p = |n: &str| ObjectDef::Publication(pub_def(n));
+        let s = |n: &str| ObjectDef::Subscription(sub_def(n));
+        let cases = [
+            (p("a"), p("a"), false),
+            (p("a"), p("b"), true),
+            // Yorum/tablo/publish farkı kimliği değiştirmez.
+            (p("a"), ObjectDef::Publication(PublicationDef { comment: Some("x".into()), tables: vec![], ..pub_def("a") }), false),
+            (p("a"), ObjectDef::Publication(PublicationDef { publish: PublishOps { insert: false, update: true, delete: true, truncate: true }, ..pub_def("a") }), false),
+            (s("a"), s("a"), false),
+            (s("a"), s("b"), true),
+            (s("a"), ObjectDef::Subscription(SubscriptionDef { enabled: false, publications: vec!["q".into()], ..sub_def("a") }), false),
+        ];
+        for (a, b, want) in cases {
+            assert_eq!(identity_changed(&a, &b), want, "{a:?} → {b:?}");
+        }
+    }
+
+    #[test]
+    fn pub_sub_hints() {
+        let none = HintCtx::default();
+        let (p, s) = (ObjectKind::Publication, ObjectKind::Subscription);
+        let create_sub = "CREATE SUBSCRIPTION s CONNECTION '********' PUBLICATION p";
+        type Case<'a> = (ObjectKind, &'a str, &'a str, &'a str, Option<&'a str>);
+        let cases: [Case; 35] = [
+            (s, "create", create_sub, "42501", Some(SUBSCRIPTION_SUPERUSER_HINT)),
+            // OWNER TO: PG 10–15 sahip süper kullanıcı olmalı (gizli create planında tek bilgi kanalı).
+            (s, "create", "ALTER SUBSCRIPTION s OWNER TO r", "42501", Some(SUBSCRIPTION_OWNER_HINT)),
+            (s, "alter", "ALTER SUBSCRIPTION \"a \"\" b\" OWNER TO r", "42501", Some(SUBSCRIPTION_OWNER_HINT)),
+            // Tırnaklı addaki alt dize eşleşmez; COMMENT gibi diğer abonelik ifadeleri genel yetki ipucunu alır.
+            (s, "alter", "ALTER SUBSCRIPTION \"x OWNER TO y\" DISABLE", "42501", Some(PRIVILEGE_HINT)),
+            (s, "alter", "COMMENT ON SUBSCRIPTION s IS 'x'", "42501", Some(PRIVILEGE_HINT)),
+            // PG 16+ password_required (2F003): yalnız create ve CONNECTION.
+            (s, "create", create_sub, "2F003", Some(SUBSCRIPTION_PASSWORD_REQUIRED_HINT)),
+            (s, "alter", "ALTER SUBSCRIPTION s CONNECTION '********'", "2F003", Some(SUBSCRIPTION_PASSWORD_REQUIRED_HINT)),
+            (s, "alter", "ALTER SUBSCRIPTION \"s\" CONNECTION '********'", "2F003", Some(SUBSCRIPTION_PASSWORD_REQUIRED_HINT)),
+            (s, "alter", "ALTER SUBSCRIPTION \"x CONNECTION y\" ENABLE", "2F003", None),
+            (s, "alter", "ALTER SUBSCRIPTION s REFRESH PUBLICATION", "2F003", None),
+            (p, "create", "CREATE PUBLICATION p", "2F003", None),
+            (p, "create", "CREATE PUBLICATION p FOR ALL TABLES", "42501", Some(PUBLICATION_SUPERUSER_HINT)),
+            (p, "create", "CREATE PUBLICATION \"p q\" FOR ALL TABLES WITH (publish = 'insert')", "42501", Some(PUBLICATION_SUPERUSER_HINT)),
+            (p, "create", "CREATE PUBLICATION p FOR TABLES IN SCHEMA s", "42501", Some(PUBLICATION_SUPERUSER_HINT)),
+            // Süzgeçten sonra gelen şema listesi istekten okunur (`HintCtx.publication_schemas`; aşağıda); bağlamsız
+            // metin araması yapılmaz.
+            (p, "create", "CREATE PUBLICATION p FOR TABLE ONLY public.t, TABLES IN SCHEMA s", "42501", Some(PRIVILEGE_HINT)),
+            (p, "alter", "ALTER PUBLICATION p ADD TABLES IN SCHEMA s", "42501", Some(PUBLICATION_SUPERUSER_HINT)),
+            (p, "alter", "ALTER PUBLICATION \"p\"\"\" ADD TABLES IN SCHEMA s", "42501", Some(PUBLICATION_SUPERUSER_HINT)),
+            // Şema çıkarma yalnız sahiplik ister; tırnaklı ad ya da süzgeç metnindeki alt dize eşleşmez.
+            (p, "alter", "ALTER PUBLICATION p DROP TABLES IN SCHEMA s", "42501", Some(PRIVILEGE_HINT)),
+            (p, "create", "CREATE PUBLICATION \"x FOR ALL TABLES\" FOR TABLE ONLY public.t", "42501", Some(PRIVILEGE_HINT)),
+            (p, "create", "CREATE PUBLICATION p FOR TABLE ONLY public.t WHERE (v <> ' FOR ALL TABLES, TABLES IN SCHEMA x')", "42501", Some(PRIVILEGE_HINT)),
+            (p, "alter", "ALTER PUBLICATION \"y ADD TABLES IN SCHEMA \" ADD TABLE ONLY public.t", "42501", Some(PRIVILEGE_HINT)),
+            // FOR TABLE (ALL/SCHEMA değil): genel yetki ipucu.
+            (p, "create", "CREATE PUBLICATION p FOR TABLE ONLY public.t", "42501", Some(PRIVILEGE_HINT)),
+            (p, "alter", "ALTER PUBLICATION p ADD TABLE ONLY public.t", "42501", Some(PRIVILEGE_HINT)),
+            (p, "create", "CREATE PUBLICATION p", "42501", Some(PRIVILEGE_HINT)),
+            // Devre dışı abonelikte REFRESH: PG 14+ 55000, PG 10–13 42601.
+            (s, "alter", "ALTER SUBSCRIPTION s REFRESH PUBLICATION", "55000", Some(SUBSCRIPTION_REFRESH_DISABLED_HINT)),
+            (s, "alter", "ALTER SUBSCRIPTION s REFRESH PUBLICATION WITH (copy_data = false)", "42601", Some(SUBSCRIPTION_REFRESH_DISABLED_HINT)),
+            // Aynı kodlar başka abonelik ifadesinde ipucu almaz (ör. etkin abonelikte failover 55000).
+            (s, "alter", "ALTER SUBSCRIPTION s SET (failover = true)", "55000", None),
+            (s, "alter", "ALTER SUBSCRIPTION s SET (binary = true)", "42601", None),
+            // PG 10–12 bölümlenmiş tablo (0A000) `override_hint_for`'dadır (aşağıda); aynı kod başka ifadede ipucu almaz.
+            (p, "alter", "ALTER PUBLICATION p ADD TABLE ONLY public.pt", "0A000", None),
+            (p, "alter", "ALTER PUBLICATION p SET (publish = '')", "0A000", None),
+            (ObjectKind::Table, "alter", "ALTER PUBLICATION p ADD TABLE ONLY public.pt", "0A000", None),
+            // Yinelenen nesne: özel ipucu yok.
+            (p, "create", "CREATE PUBLICATION p", "42710", None),
+            (s, "create", create_sub, "42710", None),
+            // DROP bağlantı hatası `hint_for`'da değil (`override_hint_for`, aşağıda).
+            (s, "drop", "DROP SUBSCRIPTION s", "08006", None),
+            (s, "drop", "DROP SUBSCRIPTION s", "XX000", None),
+        ];
+        for (kind, op, sql, code, want) in cases {
+            assert_eq!(hint_for(kind, op, none, sql, code), want, "{kind:?} {code} {sql}");
+            if sql.starts_with("DROP SUBSCRIPTION ") || sql.contains(" TABLE ONLY public.pt") {
+                continue;
+            }
+            // PG ipucu varken kural ipucu eklenmez (PG'ninki korunur).
+            let r = failure_payload_for(kind, op, Some(&stmt(sql, false)), 0, &q(code, Some("pg")));
+            assert_eq!(r.hint.as_deref(), Some("pg"), "{kind:?} {code} {sql}");
+        }
+        // DROP bağlantı hatası (çok satırlı libpq iletisi): PG iletisi korunur (gizli plan değil), Türkçe ipucu PG'ninkinin
+        // yerine geçer; PG ipucu yokken de eklenir. Kod hatadan okunur (ileti metninden değil).
+        let drop_nt = Statement { sql: "DROP SUBSCRIPTION s".into(), risk: Risk::Destructive, transactional: false, note: None, redacted: false };
+        let msg = "could not connect to publisher when attempting to drop replication slot \"s\": connection to server at \
+                   \"127.0.0.1\", port 1 failed: Connection refused\n\tIs the server running on that host and accepting TCP/IP connections?";
+        for code in ["08006", "08001", "XX000"] {
+            for pg in [Some("Use ALTER SUBSCRIPTION ... DISABLE to disable the subscription, and then use ALTER SUBSCRIPTION ... SET (slot_name = NONE) to disassociate it from the slot."), None] {
+                let e = Error::Query { sqlstate: Some(code.into()), message: msg.into(), detail: None, hint: pg.map(Into::into) };
+                let r = failure_payload_with(s, "drop", none, false, Some(&drop_nt), 0, &e);
+                assert_eq!((r.message.as_str(), r.hint.as_deref()), (msg, Some(SUBSCRIPTION_DROP_CONNECT_HINT)), "{code} {pg:?}");
+            }
+        }
+        let r = failure_payload_with(s, "drop", none, false, Some(&drop_nt), 0, &q("08006", Some("…")));
+        assert_eq!((r.message.as_str(), r.hint.as_deref()), ("m", Some(SUBSCRIPTION_DROP_CONNECT_HINT)));
+        // PG 10–12 bölümlenmiş tablo: PG'nin İngilizce ipucunun yerine (yokken de) Türkçe ipucu; başka ifade/türde PG'ninki.
+        for sql in ["ALTER PUBLICATION p ADD TABLE ONLY public.pt", "CREATE PUBLICATION p FOR TABLE ONLY public.pt"] {
+            for pg in [Some("You can add the table partitions individually."), None] {
+                let r = failure_payload_for(p, "alter", Some(&stmt(sql, false)), 0, &q("0A000", pg));
+                assert_eq!(r.hint.as_deref(), Some(PUBLICATION_PARTITIONED_HINT), "{sql} {pg:?}");
+            }
+        }
+        for (kind, sql) in [(p, "ALTER PUBLICATION p SET (publish = '')"), (ObjectKind::Table, "ALTER PUBLICATION p ADD TABLE ONLY public.pt")] {
+            let r = failure_payload_for(kind, "alter", Some(&stmt(sql, false)), 0, &q("0A000", Some("pg")));
+            assert_eq!(r.hint.as_deref(), Some("pg"), "{kind:?} {sql}");
+        }
+        // Genel XX000 yalnız tür + `DROP SUBSCRIPTION ` ile eşleşir.
+        for (kind, sql) in [(s, "ALTER SUBSCRIPTION s DISABLE"), (p, "DROP PUBLICATION p"), (ObjectKind::Table, "DROP SUBSCRIPTION s")] {
+            let r = failure_payload_for(kind, "drop", Some(&stmt(sql, false)), 0, &q("XX000", Some("pg")));
+            assert_eq!(r.hint.as_deref(), Some("pg"), "{kind:?} {sql}");
+            assert_eq!(failure_payload_for(kind, "drop", Some(&stmt(sql, false)), 0, &q("XX000", None)).hint, None, "{kind:?} {sql}");
+        }
+        // Gizli create'te 42501: ileti sabit, PG ayrıntı/ipucu silinir, kural ipucu görünür; konum ifadeye bağlı değildir.
+        let red = secret_stmt(create_sub);
+        let e = Error::Query {
+            sqlstate: Some("42501".into()),
+            message: format!("must be superuser {MARKER}"),
+            detail: Some(MARKER.into()),
+            hint: Some(MARKER.into()),
+        };
+        for secret in [true, false] {
+            let r = failure_payload_with(s, "create", none, secret, Some(&red), 0, &e);
+            assert_eq!(
+                (r.message.as_str(), r.detail.as_deref(), r.hint.as_deref()),
+                (SECRET_FAILURE_MESSAGE, None, Some(SUBSCRIPTION_SUPERUSER_HINT))
+            );
+        }
+        // Gizli plandaki (create sonrası) OWNER ifadesi: ileti sabit, PG 10–15 sahip ipucu (PG iletisi silindiği için).
+        let r = failure_payload_with(s, "create", none, true, Some(&stmt("ALTER SUBSCRIPTION s OWNER TO r", false)), 1, &e);
+        assert_eq!((r.message.as_str(), r.hint.as_deref()), (SECRET_FAILURE_MESSAGE, Some(SUBSCRIPTION_OWNER_HINT)));
+        // Gizli create/CONNECTION'da 2F003: PG ipucu silinir, kural ipucu tek bilgi kanalıdır.
+        let pw = Error::Query { sqlstate: Some("2F003".into()), message: MARKER.into(), detail: Some(MARKER.into()), hint: Some(MARKER.into()) };
+        for sql in [create_sub, "ALTER SUBSCRIPTION s CONNECTION '********'"] {
+            let r = failure_payload_with(s, "alter", none, true, Some(&secret_stmt(sql)), 0, &pw);
+            assert_eq!(
+                (r.message.as_str(), r.detail.as_deref(), r.hint.as_deref()),
+                (SECRET_FAILURE_MESSAGE, None, Some(SUBSCRIPTION_PASSWORD_REQUIRED_HINT)),
+                "{sql}"
+            );
+        }
+        // Create'te şema listesi süzgeçlerden sonra gelebilir: istekten gelen bağlam (yalnız create + şemalı yayın).
+        let with_schemas = HintCtx { publication_schemas: true, ..HintCtx::default() };
+        let mixed = "CREATE PUBLICATION p FOR TABLE ONLY public.t WHERE (id > 1), TABLES IN SCHEMA s";
+        assert_eq!(hint_for(p, "create", with_schemas, mixed, "42501"), Some(PUBLICATION_SUPERUSER_HINT));
+        assert_eq!(hint_for(p, "create", none, mixed, "42501"), Some(PRIVILEGE_HINT));
+        assert_eq!(hint_for(p, "alter", with_schemas, "COMMENT ON PUBLICATION p IS 'x'", "42501"), Some(PRIVILEGE_HINT));
+        let mut pd = pub_def("p");
+        assert!(!HintCtx::of(&PlanRequest::Create { def: ObjectDef::Publication(pd.clone()), concurrently: false }).publication_schemas);
+        pd.schemas = vec!["s".into()];
+        assert!(HintCtx::of(&PlanRequest::Create { def: ObjectDef::Publication(pd.clone()), concurrently: false }).publication_schemas);
+        let alter = PlanRequest::Alter {
+            object: ObjectRef { kind: p, oid: 1 },
+            old: ObjectDef::Publication(pub_def("p")),
+            new: ObjectDef::Publication(pd),
+        };
+        assert!(!HintCtx::of(&alter).publication_schemas, "alter ifadeleri baştan eşleşir");
+        for t in [
+            SUBSCRIPTION_SUPERUSER_HINT,
+            PUBLICATION_SUPERUSER_HINT,
+            SUBSCRIPTION_DROP_CONNECT_HINT,
+            SUBSCRIPTION_REFRESH_DISABLED_HINT,
+            PUBLICATION_PARTITIONED_HINT,
+            SUBSCRIPTION_PASSWORD_REQUIRED_HINT,
+            SUBSCRIPTION_OWNER_HINT,
+        ] {
+            assert!(!t.contains(MARKER) && !t.is_empty());
+        }
+    }
+
+    /// Son inceleme: kısmi uygulama ipucu başarısız ifadeden önceki transaction dışı ifadeleri de sayar (create'te
+    /// transaction dışı CREATE başarılı, transaction içi COMMENT/OWNER başarısız → `committed = 1`).
+    #[test]
+    fn partial_apply_hint_counts_earlier_non_transactional_statements() {
+        let nt = |sql: &str| Statement { sql: sql.into(), risk: Risk::Safe, transactional: false, note: None, redacted: false };
+        let none = HintCtx::default();
+        let s = ObjectKind::Subscription;
+        let plan = [
+            Statement { note: Some(build::SECRET_NOTE.into()), redacted: true, ..nt("CREATE SUBSCRIPTION s CONNECTION '********' PUBLICATION p") },
+            stmt("COMMENT ON SUBSCRIPTION s IS 'x'", false),
+            stmt("ALTER SUBSCRIPTION s OWNER TO r", false),
+        ];
+        // COMMENT başarısız (kural ipucu yok): gizli planda ileti sabit, kısmi uygulama söylenir.
+        let p = failure_payload_in(s, "create", none, true, &plan, 1, 1, &q("42704", Some("pg")));
+        assert_eq!((p.message.as_str(), p.hint.as_deref()), (SECRET_FAILURE_MESSAGE, Some(PARTIAL_APPLY_HINT)));
+        // Kural ipucu önce gelir (OWNER 42501).
+        let p = failure_payload_in(s, "create", none, true, &plan, 2, 1, &q("42501", None));
+        assert_eq!(p.hint.as_deref(), Some(SUBSCRIPTION_OWNER_HINT));
+        // Hiçbir ifade kalıcı değilse (CREATE başarısız) ipucu yok.
+        assert_eq!(failure_payload_in(s, "create", none, true, &plan, 0, 0, &q("42704", None)).hint, None);
+        // Diğer türler: CREATE INDEX CONCURRENTLY (dışı) + COMMENT (içi) başarısız → ipucu; eski kural (başarısız ifade
+        // transaction dışı, önceki blok kalıcı) korunur; tümü transaction içi önek → ipucu yok.
+        let idx_plan = [nt("CREATE INDEX CONCURRENTLY i ON t (a)"), stmt("COMMENT ON INDEX i IS 'x'", false)];
+        let p = failure_payload_in(ObjectKind::Index, "create", none, false, &idx_plan, 1, 1, &q("42704", None));
+        assert_eq!(p.hint.as_deref(), Some(PARTIAL_APPLY_HINT));
+        let tx_then_nt = [stmt("ALTER SUBSCRIPTION s DISABLE", false), nt("ALTER SUBSCRIPTION s REFRESH PUBLICATION")];
+        let p = failure_payload_in(s, "alter", none, false, &tx_then_nt, 1, 1, &q("XX000", None));
+        assert_eq!(p.hint.as_deref(), Some(PARTIAL_APPLY_HINT));
+        let all_tx = [stmt("COMMENT ON TABLE t IS 'a'", false), stmt("COMMENT ON TABLE t IS 'b'", false)];
+        assert_eq!(failure_payload_in(ObjectKind::Table, "alter", none, false, &all_tx, 1, 1, &q("42704", None)).hint, None);
+        // Planda olmayan indeks paniklemez.
+        assert!(partial_apply(&plan, usize::MAX, 1));
+        assert_eq!(failure_payload_in(s, "create", none, false, &plan, 9, 1, &q("42704", None)).hint.as_deref(), Some(PARTIAL_APPLY_HINT));
+    }
+
+    /// Plan 39b: bağlantı dizgesi `ApplyOptions.password` ile gelir; çalıştırma listesinde yalnız gizli ifadede somutlaşır
+    /// ve `Debug`/JSON/hata yükü/iletilere girmez.
+    #[test]
+    fn subscription_secret_never_reaches_debug_json_or_payloads() {
+        use crate::secret::{CONNINFO_TOO_LONG_MSG, MAX_CONNINFO_BYTES};
+        let conninfo = format!("host=127.0.0.1 port=5432 dbname=d user=u password={MARKER}");
+        let secret: Secret = serde_json::from_value(json!(conninfo)).unwrap();
+        let o = ApplyOptions {
+            apply_id: Uuid::nil(),
+            lock_timeout_ms: 0,
+            expected_hash: "h".into(),
+            confirmed: false,
+            confirmed_production: false,
+            password: Some(secret.clone()),
+        };
+        for text in [format!("{o:?}"), serde_json::to_string(&o).unwrap()] {
+            assert!(!text.contains(MARKER) && !text.contains("host=127.0.0.1"), "ApplyOptions: {text}");
+        }
+        // Create (connect && create_slot): tek gizli ifade transaction dışı; `transactional` korunur.
+        let req = PlanRequest::Create { def: subscription_def(), concurrently: false };
+        for v in [100000, 160000, 180000] {
+            let ctx = BuildCtx { version_num: v, concurrently: false };
+            let view = plan_view(&req, v);
+            assert!(view.errors.is_empty(), "{:?}", view.errors);
+            assert!(!format!("{view:?}").contains(MARKER) && !serde_json::to_string(&view).unwrap().contains(MARKER));
+            password_gate(&view.statements, Some(&secret), request_def(&req)).unwrap();
+            let exec = materialize(&view.statements, &req, Some(&secret), &ctx).unwrap();
+            assert_eq!(exec.iter().filter(|e| matches!(e.sql, ExecSql::Secret(_))).count(), 1, "PG {v}");
+            match &exec[0].sql {
+                ExecSql::Secret(p) => assert!(p.sql().contains(&conninfo) && p.sql().starts_with("CREATE SUBSCRIPTION sb CONNECTION '")),
+                _ => panic!("PG {v}: create ifadesi somutlaşmadı"),
+            }
+            assert!(!exec[0].transactional && !view.statements[0].transactional, "PG {v}");
+            let dbg = format!("{exec:?}");
+            assert!(!dbg.contains(MARKER) && !dbg.contains("host=127.0.0.1"), "PG {v}: çalıştırma listesi Debug'ı");
+            // Değer yok → SECRET_CONNECTION_MISSING; 8193 bayt → sabit uzunluk iletisi (değer/uzunluk yankısı yok).
+            let e = password_gate(&view.statements, None, request_def(&req)).unwrap_err();
+            assert!(matches!(&e, Error::Invalid(m) if m == SECRET_CONNECTION_MISSING), "{e:?}");
+            let over = Secret::new(&"p".repeat(MAX_CONNINFO_BYTES + 1));
+            let e = materialize(&view.statements, &req, Some(&over), &ctx).unwrap_err();
+            assert!(matches!(&e, Error::Invalid(m) if m == CONNINFO_TOO_LONG_MSG), "{e:?}");
+            // Planı üretmeyen sürüm bağlamı: biçim eşleşmez (PG 18 `streaming` varsayılanı farklı).
+            let other = BuildCtx { version_num: if v >= 180000 { 170000 } else { 180000 }, concurrently: false };
+            assert!(matches!(materialize(&view.statements, &req, Some(&secret), &other), Err(Error::Invalid(m)) if m == INVALID_DEF));
+        }
+        // `create_slot = false`: create transaction içi kalır.
+        let def = ObjectDef::Subscription(SubscriptionDef { create_slot: false, ..sub_def("sb") });
+        let req = PlanRequest::Create { def, concurrently: false };
+        let view = plan_view(&req, 160000);
+        let exec = materialize(&view.statements, &req, Some(&secret), &BuildCtx { version_num: 160000, concurrently: false }).unwrap();
+        assert!(exec[0].transactional && matches!(exec[0].sql, ExecSql::Secret(_)));
+        // Alter: RENAME sonrası yeni adla CONNECTION (2. biçim).
+        // Yüklü biçim: slot adı dolu (`None` + `!no_slot` alter'da alan hatasıdır).
+        let loaded = SubscriptionDef { connection: PasswordChange::Keep, slot_name: Some("sb".into()), ..sub_def("sb") };
+        let new = ObjectDef::Subscription(SubscriptionDef { name: "sb2".into(), connection: PasswordChange::Set, ..loaded.clone() });
+        let req = PlanRequest::Alter { object: ObjectRef { kind: ObjectKind::Subscription, oid: 1 }, old: ObjectDef::Subscription(loaded), new };
+        let view = plan_view(&req, 160000);
+        assert!(view.errors.is_empty(), "{:?}", view.errors);
+        let exec = materialize(&view.statements, &req, Some(&secret), &BuildCtx { version_num: 160000, concurrently: false }).unwrap();
+        let secrets: Vec<&str> = exec
+            .iter()
+            .filter_map(|e| match &e.sql {
+                ExecSql::Secret(p) => Some(p.sql()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(secrets, [format!("ALTER SUBSCRIPTION sb2 CONNECTION '{conninfo}'").as_str()]);
+        // Sonuç JSON'u: gizli plan hata yükü ve iletiler sabit.
+        let e = Error::Query { sqlstate: Some("42601".into()), message: conninfo.clone(), detail: Some(MARKER.into()), hint: Some(MARKER.into()) };
+        let leaked = ServerMessage { severity: "WARNING".into(), code: Some("01000".into()), message: conninfo.clone(), detail: None, hint: Some(MARKER.into()) };
+        let outcome = ApplyOutcome::Failed {
+            failed_index: 0,
+            committed: 0,
+            sqlstate: Some("42601".into()),
+            position: None,
+            error: failure_payload_with(ObjectKind::Subscription, "alter", HintCtx::default(), true, Some(&view.statements[0]), 0, &e),
+            created: None,
+            messages: scrub_secret_messages(vec![leaked]),
+        };
+        for text in [serde_json::to_string(&outcome).unwrap(), format!("{outcome:?}")] {
+            assert!(!text.contains(MARKER) && !text.contains("host=127.0.0.1"), "{text}");
+        }
+        let p = unknown_payload_for(ObjectKind::Subscription, true, Some(&view.statements[0]), &e);
+        assert_eq!((p.message.as_str(), p.detail.as_deref()), (SECRET_FAILURE_MESSAGE, None));
+        // `keepSlot` Publication'da alan hatası.
+        let drop = PlanRequest::Drop {
+            object: ObjectRef { kind: ObjectKind::Publication, oid: 1 },
+            def: ObjectDef::Publication(pub_def("p")),
+            cascade: false,
+            force: false,
+            concurrently: false,
+            keep_slot: true,
+        };
+        let v = plan_view(&drop, 160000);
+        assert!(v.empty);
+        assert_eq!(v.errors[0].path, "keepSlot");
+    }
+
+    #[tokio::test]
+    async fn pub_sub_defaults_and_read_only_gate_refuse_before_connecting() {
+        use pgt_core::config::ServerConfig;
+        use pgt_core::registry::Registry;
+        let dir = tempfile::tempdir().unwrap();
+        let mut registry = Registry::load(dir.path().join("servers.json")).unwrap().registry;
+        let config = ServerConfig::new("x", "127.0.0.1", 1, "u");
+        let server = config.id;
+        registry.upsert(config).unwrap();
+        // Bağlantı yok: aşağıdaki her ret bağlantıdan (ve sürüm okumasından) önce gelmelidir.
+        let dm = DdlManager::new(Arc::new(ConnectionManager::new()), Arc::new(RwLock::new(registry)));
+        let ctx = |schema_oid, table_oid, parent_oid| CreateContext { schema_oid, table_oid, parent_oid };
+        for kind in [ObjectKind::Publication, ObjectKind::Subscription] {
+            for c in [ctx(Some(2), None, None), ctx(None, Some(4), None), ctx(None, None, Some(3)), ctx(Some(2), Some(4), None)] {
+                match dm.defaults(server, Some(5), kind, c, None).await {
+                    Err(Error::Invalid(m)) => assert_eq!(crate::ddl_payload(&Error::Invalid(m)).code, "invalid", "kodsuz"),
+                    other => panic!("{kind:?} {c:?}: Invalid bekleniyordu: {other:?}"),
+                }
+            }
+            let r = dm.defaults(server, None::<u32>, kind, CreateContext::default(), None).await;
+            assert!(matches!(r, Err(Error::Invalid(m)) if m == NEEDS_DATABASE), "{kind:?}");
+        }
+        // Salt okunur yayın (eklenti taklidi) ve abonelik: alter/drop bağlantıdan önce reddedilir.
+        let mut p = pub_def("zz_ext");
+        (p.editable, p.unsupported) = (false, vec!["EXTENSION zz (eklentiye ait)".into()]);
+        let mut s = sub_def("zz_sub");
+        (s.editable, s.unsupported) = (false, vec![crate::load::SUB_OPTIONS_UNREADABLE_REASON.into()]);
+        let defs = [(ObjectDef::Publication(p), "eklentiye ait"), (ObjectDef::Subscription(s), "abonelik seçenekleri okunamadı (yetki)")];
+        for (def, reason) in defs {
+            let object = ObjectRef { kind: def.kind(), oid: 1 };
+            let reqs = [
+                PlanRequest::Alter { object, old: def.clone(), new: def.clone() },
+                PlanRequest::Drop { object, def: def.clone(), cascade: false, force: false, concurrently: false, keep_slot: false },
+            ];
+            for req in reqs {
+                let o = ApplyOptions {
+                    apply_id: Uuid::new_v4(),
+                    lock_timeout_ms: 5000,
+                    expected_hash: String::new(),
+                    confirmed: true,
+                    confirmed_production: true,
+                    password: None,
+                };
+                match dm.apply(server, Some(5), &req, o).await {
+                    Err(Error::Invalid(m)) => assert_eq!(m, format!("{READ_ONLY_PREFIX}{reason}")),
+                    other => panic!("salt okunur reddi bekleniyordu: {other:?}"),
+                }
+            }
+        }
+    }
+
     #[test]
     fn routine_type_domain_hints() {
-        let none = HintCtx { leakproof: false };
-        let lp = HintCtx { leakproof: true };
+        let none = HintCtx::default();
+        let lp = HintCtx { leakproof: true, ..HintCtx::default() };
         type Case<'a> = (ObjectKind, &'a str, &'a str, &'a str, HintCtx, Option<&'a str>);
         let cases: [Case; 22] = [
             // Silme: bağımlılar (CASCADE önerilir).
@@ -3897,7 +4724,7 @@ mod tests {
         let object = ObjectRef { kind: ObjectKind::Function, oid: 1 };
         let alter = PlanRequest::Alter { object, old: ObjectDef::Function(f.clone()), new: ObjectDef::Function(l.clone()) };
         assert!(HintCtx::of(&alter).leakproof);
-        let drop = PlanRequest::Drop { object, def: ObjectDef::Function(l), cascade: false, force: false, concurrently: false };
+        let drop = PlanRequest::Drop { object, def: ObjectDef::Function(l), cascade: false, force: false, concurrently: false, keep_slot: false };
         assert!(!HintCtx::of(&drop).leakproof);
     }
 
@@ -3950,7 +4777,7 @@ mod tests {
         let comment = alter(&|n| n.comment = Some("c".into()));
         let limit = alter(&|n| n.connection_limit = 5);
         let no_conn = alter(&|n| n.connection_limit = 0);
-        let drop = PlanRequest::Drop { object, def: ObjectDef::Database(d("postgres")), cascade: false, force: false, concurrently: false };
+        let drop = PlanRequest::Drop { object, def: ObjectDef::Database(d("postgres")), cascade: false, force: false, concurrently: false, keep_slot: false };
         for r in [&rename, &move_ts, &close, &no_conn, &drop] {
             assert!(touches_maintenance(r, "postgres"), "{r:?}");
             assert!(!touches_maintenance(r, "other"), "{r:?}");

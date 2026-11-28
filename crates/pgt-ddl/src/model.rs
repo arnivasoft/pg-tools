@@ -98,6 +98,10 @@ pub enum ObjectKind {
     UserMapping,
     /// Veritabanı kapsamlı; `ObjectRef.oid` = foreign table'ın `pg_class.oid`'i.
     ForeignTable,
+    /// Veritabanı kapsamlı; `ObjectRef.oid` = `pg_publication.oid`.
+    Publication,
+    /// Veritabanı kapsamlı (`pg_subscription.subdbid` = bağlı veritabanı); `ObjectRef.oid` = `pg_subscription.oid`.
+    Subscription,
 }
 
 impl ObjectKind {
@@ -972,6 +976,8 @@ pub enum ObjectDef {
     ForeignServer(ForeignServerDef),
     UserMapping(UserMappingDef),
     ForeignTable(ForeignTableDef),
+    Publication(PublicationDef),
+    Subscription(SubscriptionDef),
 }
 
 impl ObjectDef {
@@ -998,6 +1004,8 @@ impl ObjectDef {
             ObjectDef::ForeignServer(_) => ObjectKind::ForeignServer,
             ObjectDef::UserMapping(_) => ObjectKind::UserMapping,
             ObjectDef::ForeignTable(_) => ObjectKind::ForeignTable,
+            ObjectDef::Publication(_) => ObjectKind::Publication,
+            ObjectDef::Subscription(_) => ObjectKind::Subscription,
         }
     }
 
@@ -1024,6 +1032,8 @@ impl ObjectDef {
             ObjectDef::ForeignServer(d) => &d.name,
             ObjectDef::UserMapping(d) => d.role.as_deref().unwrap_or("PUBLIC"),
             ObjectDef::ForeignTable(d) => &d.name,
+            ObjectDef::Publication(d) => &d.name,
+            ObjectDef::Subscription(d) => &d.name,
         }
     }
 }
@@ -1210,6 +1220,160 @@ pub struct ForeignTableDef {
     pub comment: Option<String>,
     pub editable: bool,
     pub unsupported: Vec<String>,
+}
+
+/// Yayındaki tablo öğesi (`TABLE ONLY <şema.ad>[ (kolonlar)][ WHERE (süzgeç)]`). Kolon listesi ve süzgeç PG 15+.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct PublicationTable {
+    pub schema: String,
+    pub name: String,
+    /// `None` = tüm kolonlar; karşılaştırmada küme (yükleyici `attnum` sırası).
+    pub columns: Option<Vec<String>>,
+    /// Satır süzgeci (serbest SQL; yükleyici `pg_get_expr(prqual, prrelid)`). TS'de `where`.
+    #[serde(rename = "where")]
+    pub row_filter: Option<String>,
+}
+
+/// Yayınlanan işlemler (`publish = '…'`); `truncate` PG 11+.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct PublishOps {
+    pub insert: bool,
+    pub update: bool,
+    pub delete: bool,
+    pub truncate: bool,
+}
+
+/// `publish_generated_columns` (PG 18+): `none` (varsayılan) ya da `stored`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum PublishGeneratedColumns {
+    #[serde(rename = "none")]
+    Excluded,
+    Stored,
+}
+
+/// Publication (veritabanı kapsamlı; `ObjectRef.oid` = `pg_publication.oid`). Tablolar `(schema, name)` anahtarlı,
+/// şemalar ada göre küme olarak karşılaştırılır.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct PublicationDef {
+    pub name: String,
+    pub owner: Option<String>,
+    /// `FOR ALL TABLES`; oluşturulduktan sonra değiştirilemez.
+    pub all_tables: bool,
+    pub tables: Vec<PublicationTable>,
+    /// `TABLES IN SCHEMA` (PG 15+).
+    pub schemas: Vec<String>,
+    pub publish: PublishOps,
+    /// `publish_via_partition_root` (PG 13+).
+    pub via_partition_root: bool,
+    /// PG 18+; altında `None`. PG 18+'da `None` ≡ `Some(Excluded)`.
+    pub publish_generated_columns: Option<PublishGeneratedColumns>,
+    pub comment: Option<String>,
+    pub editable: bool,
+    pub unsupported: Vec<String>,
+}
+
+/// Abonelik `synchronous_commit` değeri.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum SubSyncCommit {
+    Off,
+    Local,
+    RemoteWrite,
+    RemoteApply,
+    On,
+}
+
+/// Abonelik `streaming` değeri (PG 14+; `parallel` PG 16+).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum SubStreaming {
+    Off,
+    On,
+    Parallel,
+}
+
+/// Abonelik `origin` değeri (PG 16+): `any` ya da `none` (yalnız yerel kökenli değişiklikler).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum SubOrigin {
+    Any,
+    #[serde(rename = "none")]
+    LocalOnly,
+}
+
+/// Düzenlemede `ALTER SUBSCRIPTION … REFRESH PUBLICATION` niyeti (yükleyici `None` yazar).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct RefreshPublication {
+    pub copy_data: bool,
+}
+
+/// Subscription (veritabanı kapsamlı; `ObjectRef.oid` = `pg_subscription.oid`). Bağlantı dizgesinin tamamı gizlidir:
+/// tanımda yalnız niyet (`connection`) ve salt okunur maske durumu bulunur; değer `ApplyOptions.password` ile gelir.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct SubscriptionDef {
+    pub name: String,
+    pub owner: Option<String>,
+    /// Bağlantı dizgesi niyeti; değer asla tanımda değildir. Yükleme her zaman `keep`.
+    #[serde(default)]
+    pub connection: PasswordChange,
+    /// Salt okunur (yalnız yükleyici doldurur): maskelenmiş bağlantı dizgesi; `None` = okunamadı.
+    #[serde(default)]
+    pub connection_masked: Option<String>,
+    /// Salt okunur (yalnız yükleyici doldurur): dizgede parola var mı; `None` = bilinmiyor.
+    #[serde(default)]
+    pub password_set: Option<bool>,
+    /// Karşılaştırmada küme (yükleyici dizi sırası).
+    pub publications: Vec<String>,
+    pub enabled: bool,
+    /// `None` = abonelik adı (create) ya da slot yok (`no_slot`); yükleyici gerçek adı yazar.
+    pub slot_name: Option<String>,
+    /// `slot_name = NONE`.
+    pub no_slot: bool,
+    /// Yalnız create (katalogda saklanmaz; yükleyici `true` yazar, alter yok sayar).
+    pub create_slot: bool,
+    /// Yalnız create (bkz. `create_slot`).
+    pub copy_data: bool,
+    /// Yalnız create (bkz. `create_slot`).
+    pub connect: bool,
+    pub synchronous_commit: SubSyncCommit,
+    /// PG 14+.
+    pub binary: bool,
+    /// PG 14+ (`parallel` PG 16+; PG 18 varsayılanı `parallel`).
+    pub streaming: SubStreaming,
+    /// PG 15+; yalnız create.
+    pub two_phase: bool,
+    /// PG 15+.
+    pub disable_on_error: bool,
+    /// PG 16+.
+    pub origin: SubOrigin,
+    /// PG 16+.
+    pub password_required: bool,
+    /// PG 16+.
+    pub run_as_owner: bool,
+    /// PG 17+.
+    pub failover: bool,
+    pub comment: Option<String>,
+    pub editable: bool,
+    pub unsupported: Vec<String>,
+    /// Eylem niyeti (yalnız düzenleme); `None` iken JSON'a yazılmaz.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub refresh_publication: Option<RefreshPublication>,
 }
 
 /// Alan düzeyi doğrulama hatası; `path` arayüzdeki alanı gösterir (ör. `columns[1].key`).
@@ -1847,6 +2011,8 @@ mod tests {
             (ObjectKind::ForeignServer, false),
             (ObjectKind::UserMapping, false),
             (ObjectKind::ForeignTable, false),
+            (ObjectKind::Publication, false),
+            (ObjectKind::Subscription, false),
         ] {
             assert_eq!(k.server_scoped(), scoped, "{k:?}");
         }
@@ -1958,6 +2124,113 @@ mod tests {
     #[test]
     fn fdw_family_editable_and_unsupported_have_no_default() {
         for v in [fdw_json(), server_json(), mapping_json(), foreign_table_json()] {
+            for k in ["editable", "unsupported"] {
+                let mut v = v.clone();
+                v.as_object_mut().unwrap().remove(k);
+                assert!(serde_json::from_value::<ObjectDef>(v.clone()).is_err(), "{k}: {v}");
+            }
+        }
+    }
+
+    fn publication_json() -> serde_json::Value {
+        json!({
+            "kind": "publication", "name": "p", "owner": "o", "allTables": false,
+            "tables": [
+                {"schema": "public", "name": "t", "columns": ["a", "b"], "where": "(a > 0)"},
+                {"schema": "s", "name": "u", "columns": null, "where": null}
+            ],
+            "schemas": ["x"],
+            "publish": {"insert": true, "update": true, "delete": false, "truncate": true},
+            "viaPartitionRoot": true, "publishGeneratedColumns": "stored",
+            "comment": null, "editable": true, "unsupported": []
+        })
+    }
+
+    fn subscription_json() -> serde_json::Value {
+        json!({
+            "kind": "subscription", "name": "sb", "owner": null, "connection": "set",
+            "connectionMasked": "host=h password=********", "passwordSet": true,
+            "publications": ["p1", "p2"], "enabled": false, "slotName": "sl", "noSlot": false,
+            "createSlot": false, "copyData": true, "connect": true,
+            "synchronousCommit": "remote_apply", "binary": true, "streaming": "parallel",
+            "twoPhase": false, "disableOnError": true, "origin": "none",
+            "passwordRequired": true, "runAsOwner": false, "failover": true,
+            "comment": "c", "editable": true, "unsupported": [],
+            "refreshPublication": {"copyData": false}
+        })
+    }
+
+    #[test]
+    fn pub_sub_defs_round_trip_camel_case() {
+        for (v, kind, name) in [
+            (publication_json(), ObjectKind::Publication, "p"),
+            (subscription_json(), ObjectKind::Subscription, "sb"),
+        ] {
+            let d: ObjectDef = serde_json::from_value(v.clone()).unwrap_or_else(|e| panic!("{e}: {v}"));
+            assert_eq!(serde_json::to_value(&d).unwrap(), v);
+            assert_eq!((d.kind(), d.name()), (kind, name));
+        }
+        let ObjectDef::Publication(p) = serde_json::from_value(publication_json()).unwrap() else { panic!() };
+        assert_eq!(
+            p.tables[0],
+            PublicationTable {
+                schema: "public".into(),
+                name: "t".into(),
+                columns: Some(vec!["a".into(), "b".into()]),
+                row_filter: Some("(a > 0)".into()),
+            }
+        );
+        assert_eq!(p.publish, PublishOps { insert: true, update: true, delete: false, truncate: true });
+        assert_eq!((p.via_partition_root, p.publish_generated_columns), (true, Some(PublishGeneratedColumns::Stored)));
+        assert_eq!(serde_json::to_value(PublishGeneratedColumns::Excluded).unwrap(), "none");
+        let ObjectDef::Subscription(s) = serde_json::from_value(subscription_json()).unwrap() else { panic!() };
+        assert_eq!((s.connection, s.connection_masked.as_deref(), s.password_set), (PasswordChange::Set, Some("host=h password=********"), Some(true)));
+        assert_eq!((s.slot_name.as_deref(), s.no_slot, s.create_slot), (Some("sl"), false, false));
+        assert_eq!((s.synchronous_commit, s.streaming, s.origin), (SubSyncCommit::RemoteApply, SubStreaming::Parallel, SubOrigin::LocalOnly));
+        assert_eq!(s.refresh_publication, Some(RefreshPublication { copy_data: false }));
+        for (v, j) in [
+            (SubSyncCommit::Off, "off"),
+            (SubSyncCommit::Local, "local"),
+            (SubSyncCommit::RemoteWrite, "remote_write"),
+            (SubSyncCommit::RemoteApply, "remote_apply"),
+            (SubSyncCommit::On, "on"),
+        ] {
+            assert_eq!(serde_json::to_value(v).unwrap(), j);
+        }
+        for (v, j) in [(SubStreaming::Off, "off"), (SubStreaming::On, "on"), (SubStreaming::Parallel, "parallel")] {
+            assert_eq!(serde_json::to_value(v).unwrap(), j);
+        }
+        assert_eq!(serde_json::to_value(SubOrigin::Any).unwrap(), "any");
+        for (k, j) in [(ObjectKind::Publication, "publication"), (ObjectKind::Subscription, "subscription")] {
+            assert_eq!(serde_json::to_value(k).unwrap(), j);
+            assert_eq!(serde_json::from_value::<ObjectKind>(json!(j)).unwrap(), k);
+        }
+    }
+
+    #[test]
+    fn subscription_connection_defaults_refresh_skip_and_fixed_intent_error() {
+        // `connection`/`connectionMasked`/`passwordSet`/`refreshPublication` eksikse `keep`/`None`/`None`/`None`.
+        let mut v = subscription_json();
+        for k in ["connection", "connectionMasked", "passwordSet", "refreshPublication"] {
+            v.as_object_mut().unwrap().remove(k);
+        }
+        let ObjectDef::Subscription(s) = serde_json::from_value(v).unwrap() else { panic!() };
+        assert_eq!((s.connection, s.connection_masked.clone(), s.password_set, s.refresh_publication), (PasswordChange::Keep, None, None, None));
+        // `refreshPublication` `None` iken JSON'a yazılmaz; diğer salt okunur alanlar `null` yazılır.
+        let out = serde_json::to_value(ObjectDef::Subscription(s)).unwrap();
+        assert!(out.get("refreshPublication").is_none(), "{out}");
+        assert_eq!((out["connectionMasked"].clone(), out["passwordSet"].clone(), out["connection"].clone()), (json!(null), json!(null), json!("keep")));
+        // Bağlantı alanına dizge konursa ileti sabittir; değer yankılanmaz.
+        let mut v = subscription_json();
+        v["connection"] = json!("host=x password=y");
+        let e = serde_json::from_value::<ObjectDef>(v).unwrap_err().to_string();
+        assert!(e.contains(PASSWORD_INTENT_MSG), "{e}");
+        assert!(!e.contains("password=y") && !e.contains("host=x"), "{e}");
+    }
+
+    #[test]
+    fn pub_sub_editable_and_unsupported_have_no_default() {
+        for v in [publication_json(), subscription_json()] {
             for k in ["editable", "unsupported"] {
                 let mut v = v.clone();
                 v.as_object_mut().unwrap().remove(k);

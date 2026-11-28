@@ -17,6 +17,30 @@ pub const SECRET_TOO_LONG_MSG: &str = "Parola en çok 1024 bayt olabilir.";
 /// Gizli değer üst sınırı (bayt; `SECRET_TOO_LONG_MSG` bu sayıyı söyler).
 pub const MAX_SECRET_BYTES: usize = 1024;
 
+/// Subscription bağlantı dizgesinin (tümü gizli) kabul kuralı iletileri (Plan 39b Karar 4; değer/uzunluk yankısı yok).
+pub const CONNINFO_EMPTY_MSG: &str = "Bağlantı dizgesi boş olamaz.";
+pub const CONNINFO_NUL_MSG: &str = "Bağlantı dizgesi NUL karakteri içeremez.";
+pub const CONNINFO_TOO_LONG_MSG: &str = "Bağlantı dizgesi en çok 8192 bayt olabilir.";
+/// Bağlantı dizgesi üst sınırı (bayt; `CONNINFO_TOO_LONG_MSG` bu sayıyı söyler).
+pub const MAX_CONNINFO_BYTES: usize = 8192;
+
+/// Türe göre gizli değer kabul kuralı (Plan 39b Karar 4): üst sınır ve sabit iletiler (`build::secret_rule`).
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct SecretRule {
+    pub max_bytes: usize,
+    pub empty: &'static str,
+    pub nul: &'static str,
+    pub too_long: &'static str,
+}
+
+/// Parola kuralı: rol, Server ve User Mapping `password` seçeneği (1024 bayt, `SECRET_*_MSG`).
+pub(crate) const PASSWORD_RULE: SecretRule =
+    SecretRule { max_bytes: MAX_SECRET_BYTES, empty: SECRET_EMPTY_MSG, nul: SECRET_NUL_MSG, too_long: SECRET_TOO_LONG_MSG };
+
+/// Bağlantı dizgesi kuralı: Subscription `CONNECTION` (8192 bayt, `CONNINFO_*_MSG`).
+pub(crate) const CONNINFO_RULE: SecretRule =
+    SecretRule { max_bytes: MAX_CONNINFO_BYTES, empty: CONNINFO_EMPTY_MSG, nul: CONNINFO_NUL_MSG, too_long: CONNINFO_TOO_LONG_MSG };
+
 #[derive(Clone, PartialEq, Eq, TS)]
 #[ts(export, type = "string")]
 pub struct Secret(String);
@@ -62,7 +86,8 @@ impl Drop for Secret {
 
 /// Gizli değerin ifadedeki yeri: önizleme için tırnaksız `********` (kopyalanıp çalıştırılırsa sözdizimi hatası verir),
 /// çalıştırma için `quote_literal(değer)`. Aynı biçim işlevi iki hâlde de çağrılır; materializer önce `Redacted`
-/// metnini plandakiyle birebir karşılaştırır.
+/// metnini plandakiyle birebir karşılaştırır. `Copy`: tek biçim listesinde birden çok biçim aynı değerle kurulur.
+#[derive(Clone, Copy)]
 pub(crate) enum SecretSql<'a> {
     Redacted,
     Value(&'a Secret),
@@ -87,6 +112,16 @@ impl SecretSql<'_> {
         out.push_str(tail);
         zero(v);
         out
+    }
+
+    /// Tırnaklı yer tutuculu biçim (Plan 39b Karar 3; Subscription `CONNECTION`): `Redacted` → `head + '********' +
+    /// tail`, `Value` → `head + quote_literal(değer) + tail` (`\` varsa `E'…'`). Ara kopya sıfırlanır. NUL değer
+    /// buraya ulaşmaz: materializer kabul kuralını (`check_secret_value_with`) biçimlerden önce uygular.
+    pub(crate) fn embed_literal(&self, head: &str, tail: &str) -> String {
+        match self {
+            SecretSql::Redacted => format!("{head}'{REDACTED}'{tail}"),
+            SecretSql::Value(_) => self.embed(head, tail),
+        }
     }
 }
 
@@ -128,13 +163,19 @@ pub(crate) fn zero(s: String) {
 /// Gizli değerin kabul kuralı (uygulama kapısı): boş değil, NUL yok, ≤ `max_bytes`. İleti sabittir; değeri (ya da
 /// uzunluğunu) taşımaz. `SECRET_TOO_LONG_MSG` `MAX_SECRET_BYTES`'ı söyler; çağıranlar bu sınırı geçirir.
 pub(crate) fn check_secret_value(s: &Secret, max_bytes: usize) -> Result<(), &'static str> {
+    check_secret_value_with(s, &SecretRule { max_bytes, ..PASSWORD_RULE })
+}
+
+/// Türün kuralıyla kabul denetimi (Plan 39b Karar 4): boş değil, NUL yok, ≤ `rule.max_bytes`; ileti kuralın sabit
+/// metnidir (değeri ya da uzunluğunu taşımaz).
+pub(crate) fn check_secret_value_with(s: &Secret, rule: &SecretRule) -> Result<(), &'static str> {
     let v = s.expose();
     if v.is_empty() {
-        Err(SECRET_EMPTY_MSG)
+        Err(rule.empty)
     } else if v.contains('\0') {
-        Err(SECRET_NUL_MSG)
-    } else if v.len() > max_bytes {
-        Err(SECRET_TOO_LONG_MSG)
+        Err(rule.nul)
+    } else if v.len() > rule.max_bytes {
+        Err(rule.too_long)
     } else {
         Ok(())
     }
@@ -182,6 +223,58 @@ mod tests {
         }
         assert!(SECRET_TOO_LONG_MSG.contains(&MAX_SECRET_BYTES.to_string()));
         // Sınır parametredir: küçük sınırda aynı sabit ileti.
+        assert_eq!(check_secret_value(&Secret::new("ab"), 1), Err(SECRET_TOO_LONG_MSG));
+    }
+
+    #[test]
+    fn embed_literal_quotes_placeholder_and_value() {
+        let marker = "pgt_gizli_parola_7f3";
+        assert_eq!(
+            SecretSql::Redacted.embed_literal("ALTER SUBSCRIPTION s CONNECTION ", ""),
+            "ALTER SUBSCRIPTION s CONNECTION '********'"
+        );
+        assert_eq!(SecretSql::Redacted.embed_literal("A ", " B"), "A '********' B");
+        // Değer quote_literal ile: tek tırnak ikilenir; ters bölü yoksa düz '…'.
+        let plain = Secret::new(&format!("host=a password='{marker}'"));
+        assert_eq!(
+            SecretSql::Value(&plain).embed_literal("CONNECTION ", " PUBLICATION p"),
+            format!("CONNECTION 'host=a password=''{marker}''' PUBLICATION p")
+        );
+        // Ters bölü → E'…' ve ters bölü ikilenir (libpq kaçışı `\'` değerde aynen kalır).
+        let esc = Secret::new(&format!("host=a password='{marker}\\'x'"));
+        let got = SecretSql::Value(&esc).embed_literal("CONNECTION ", "");
+        assert_eq!(got, format!("CONNECTION E'host=a password=''{marker}\\\\''x'''"));
+        assert_eq!(got, format!("CONNECTION {}", quote_literal(esc.expose())));
+        // Redacted biçimi değeri asla taşımaz.
+        assert!(!SecretSql::Redacted.embed_literal("x", "y").contains(marker));
+    }
+
+    #[test]
+    fn check_secret_value_with_uses_rule_messages() {
+        let marker = "pgt_gizli_parola_7f3";
+        assert_eq!(PASSWORD_RULE.max_bytes, 1024);
+        assert_eq!(CONNINFO_RULE.max_bytes, 8192);
+        assert!(CONNINFO_TOO_LONG_MSG.contains("8192"));
+        for rule in [&PASSWORD_RULE, &CONNINFO_RULE] {
+            let at = "p".repeat(rule.max_bytes);
+            let over = "p".repeat(rule.max_bytes + 1);
+            assert_eq!(check_secret_value_with(&Secret::new(marker), rule), Ok(()));
+            assert_eq!(check_secret_value_with(&Secret::new(&at), rule), Ok(()));
+            let nul = format!("{marker}{}x", char::from(0));
+            for (bad, want) in [("", rule.empty), (nul.as_str(), rule.nul), (over.as_str(), rule.too_long)] {
+                let m = check_secret_value_with(&Secret::new(bad), rule).unwrap_err();
+                assert_eq!(m, want);
+                assert!(!m.contains(marker) && !m.contains("ppp") && !m.contains(&(rule.max_bytes + 1).to_string()), "{m}");
+            }
+        }
+        // 8192 bayt bağlantı dizgesi kabul, parola kuralında reddedilir.
+        let conn = Secret::new(&"p".repeat(MAX_CONNINFO_BYTES));
+        assert_eq!(check_secret_value_with(&conn, &CONNINFO_RULE), Ok(()));
+        assert_eq!(check_secret_value_with(&conn, &PASSWORD_RULE), Err(SECRET_TOO_LONG_MSG));
+        // İletiler türe özgü.
+        assert_eq!(check_secret_value_with(&Secret::new(""), &CONNINFO_RULE), Err(CONNINFO_EMPTY_MSG));
+        assert_eq!(check_secret_value_with(&Secret::new("\0"), &CONNINFO_RULE), Err(CONNINFO_NUL_MSG));
+        // Eski işlev parola iletileriyle aynı kalır.
         assert_eq!(check_secret_value(&Secret::new("ab"), 1), Err(SECRET_TOO_LONG_MSG));
     }
 

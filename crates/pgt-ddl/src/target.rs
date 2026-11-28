@@ -11,6 +11,7 @@
 //! FDW ailesi (Plan 39a): FDW `db:D/fdw:F` (koleksiyonu `fdws`), server `db:D/fdw:F/fsrv:S` (koleksiyonu `fservers`,
 //! oluşturmada `parentOid = F`), user mapping `…/fsrv:S/um:U` (koleksiyonu `umaps`, oluşturmada `parentOid = S`),
 //! foreign table `…/sch:N/ftbl:O` (koleksiyonu `ftables`) ve kolonu `…/ftbl:O/col:A` (foreign table'ı `focus` ile).
+//! Publication `db:D/pub:O` (koleksiyonu `pubs`), subscription `db:D/sub:O` (koleksiyonu `subs`; Plan 39b).
 //! Görünüm/materialized view kolonları ve diğer her düğüm boştur.
 
 use pgt_catalog::node::{Coll, NodeId, Seg};
@@ -289,6 +290,13 @@ pub fn target_of(node_id: &str) -> Result<DdlTarget> {
                 t.create = create(ObjectKind::ForeignTable, Some(s), None);
             }
         }
+        // Publication / Subscription (Plan 39b): yalnızca veritabanının hemen altında.
+        Some(Seg::Publication(oid)) if matches!(prev, Some(Seg::Db(_))) => t.object = obj(ObjectKind::Publication, oid),
+        Some(Seg::Coll(Coll::Publications)) if matches!(prev, Some(Seg::Db(_))) => t.create = create(ObjectKind::Publication, None, None),
+        Some(Seg::Subscription(oid)) if matches!(prev, Some(Seg::Db(_))) => t.object = obj(ObjectKind::Subscription, oid),
+        Some(Seg::Coll(Coll::Subscriptions)) if matches!(prev, Some(Seg::Db(_))) => {
+            t.create = create(ObjectKind::Subscription, None, None)
+        }
         Some(Seg::Coll(Coll::Indexes)) => {
             // Şema, yoldaki en yakın `Schema` parçasıdır; tablo koleksiyonun hemen üstündeki parçadır.
             if let Some(Seg::Table(tbl)) = prev
@@ -358,6 +366,8 @@ pub fn target_of(node_id: &str) -> Result<DdlTarget> {
             ObjectKind::ForeignServer => Coll::ForeignServers,
             ObjectKind::UserMapping => Coll::UserMappings,
             ObjectKind::ForeignTable => Coll::ForeignTables,
+            ObjectKind::Publication => Coll::Publications,
+            ObjectKind::Subscription => Coll::Subscriptions,
         };
         t.refresh_node_id = Some(id.parent().child(Seg::Coll(coll)).to_string());
     }
@@ -421,6 +431,26 @@ mod tests {
             create_with_parent(ObjectKind::ForeignServer, 7).unwrap().context,
             CreateContext { schema_oid: None, table_oid: None, parent_oid: Some(7) }
         );
+    }
+
+    #[test]
+    fn publication_subscription_nodes() {
+        let s = |p: &str| Some(format!("srv:{U}/{p}"));
+        // (düğüm, nesne, oluşturma, yenilenecek düğüm)
+        let cases = [
+            ("db:5/pubs", None, cr(ObjectKind::Publication, None, None), s("db:5/pubs")),
+            ("db:5/pub:5", obj(ObjectKind::Publication, 5), None, s("db:5/pubs")),
+            ("db:5/subs", None, cr(ObjectKind::Subscription, None, None), s("db:5/subs")),
+            ("db:5/sub:6", obj(ObjectKind::Subscription, 6), None, s("db:5/subs")),
+        ];
+        for (p, object, create, refresh) in cases {
+            let x = t(p);
+            assert_eq!((x.object, x.create, x.focus, x.database_oid), (object, create, None, Some(5)), "{p}");
+            assert_eq!((x.partition, x.tables_refresh_node_id), (None, None), "{p}");
+            assert_eq!(x.refresh_node_id, refresh, "{p}");
+            let id = x.refresh_node_id.unwrap();
+            assert_eq!(NodeId::parse(&id).unwrap().to_string(), id, "{p}");
+        }
     }
 
     #[test]
@@ -710,12 +740,17 @@ mod tests {
             "",
             "db:5/sch:2200/tbl:24576/columns",
             "db:5/sch:2200/tbl:24576/constraints",
-            // Foreign table kolon koleksiyonu ve publication / subscription (Plan 39b) designer hedefi üretmez.
+            // Foreign table kolon koleksiyonu designer hedefi üretmez.
             "db:5/sch:2200/ftbl:4/columns",
-            "db:5/pubs",
-            "db:5/pub:5",
-            "db:5/subs",
-            "db:5/sub:6",
+            // Publication / subscription (Plan 39b) yalnızca veritabanının hemen altında.
+            "db:5/sch:2200/pubs",
+            "db:5/sch:2200/pub:5",
+            "db:5/fdw:1/sub:6",
+            "db:5/sch:2200/subs",
+            "pub:5",
+            "sub:6",
+            "pubs",
+            "subs",
             // FDW ailesi yalnızca geçerli konumda: server FDW altında, mapping server altında, foreign table şema altında.
             "db:5/fsrv:2",
             "db:5/um:3",

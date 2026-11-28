@@ -27,6 +27,16 @@ pub fn mask_options(options: &[String]) -> Vec<String> {
 /// libpq bağlantı dizgesindeki parolaları maskeler: `anahtar=değer` biçimi ve `postgres(ql)://` URI biçimi.
 /// Diğer anahtarlar ve boşluklar aynen kalır; belirsizlikte tüm dizge `MASK` olur.
 pub fn mask_conninfo(conninfo: &str) -> String {
+    conninfo_mask_state(conninfo).0
+}
+
+/// `mask_conninfo` çıktısı ve dizgede parola olup olmadığı (Plan 39b Karar 2): ayrıştırma başarılıysa
+/// `Some(<anahtarı birebir 'password' (büyük/küçük harf duyarsız) olan bir öğe ya da URI kullanıcı-parolası var mı>)`;
+/// `sslpassword` vb. sayılmaz (yalnız maskelenir). **Boş parola sayılmaz** (`password=`, `password=''`,
+/// `postgresql://u:@h`): libpq boş parolayı saklamaz, sunucunun `password_required` denetimi de yalnız boş olmayan
+/// parolayı sayar. Yinelenen anahtarda libpq gibi son değer geçerlidir (URI'de sorgu parametresi kullanıcı-parolasından
+/// sonra işlenir). Belirsiz dizge (maske tümüyle `MASK`) → `None`. Her girdide `.0 == mask_conninfo(girdi)`.
+pub fn conninfo_mask_state(conninfo: &str) -> (String, Option<bool>) {
     let rest = conninfo.trim_start();
     let lower = rest.get(..13).unwrap_or(rest).to_ascii_lowercase();
     let masked = if lower.starts_with("postgresql://") || lower.starts_with("postgres://") {
@@ -34,7 +44,25 @@ pub fn mask_conninfo(conninfo: &str) -> String {
     } else {
         mask_keyword_value(conninfo)
     };
-    masked.unwrap_or_else(|| MASK.to_string())
+    match masked {
+        Some((out, password)) => (out, Some(password)),
+        None => (MASK.to_string(), None),
+    }
+}
+
+/// Anahtar birebir `password` mı (büyük/küçük harf duyarsız; `sslpassword` değil).
+fn is_password_key(key: &str) -> bool {
+    key.eq_ignore_ascii_case("password")
+}
+
+/// Düşerken baytlarını sıfırlayan ara tampon (ayrıştırılan değer parola olabilir; en iyi çaba).
+struct Wipe(Vec<u8>);
+
+impl Drop for Wipe {
+    fn drop(&mut self) {
+        self.0.fill(0);
+        std::hint::black_box(&self.0);
+    }
 }
 
 /// libpq `isspace` kümesi (dikey sekme dahil).
@@ -53,11 +81,13 @@ fn suspicious_value(value: &str) -> bool {
     lower.contains("password") || lower.contains("://")
 }
 
-/// `anahtar = değer` biçimi (libpq `conninfo_parse` kuralları: tırnaklı değerde `\'`/`\\` kaçışları).
-fn mask_keyword_value(s: &str) -> Option<String> {
+/// `anahtar = değer` biçimi (libpq `conninfo_parse` kuralları: tırnaklı değerde `\'`/`\\` kaçışları). İkinci
+/// değer: birebir `password` anahtarının (son) değeri boş değil mi.
+fn mask_keyword_value(s: &str) -> Option<(String, bool)> {
     let b = s.as_bytes();
     let mut out = String::with_capacity(s.len());
     let mut copied = 0;
+    let mut password = false;
     let mut i = 0;
     loop {
         while i < b.len() && is_space(b[i]) {
@@ -84,14 +114,15 @@ fn mask_keyword_value(s: &str) -> Option<String> {
         while i < b.len() && is_space(b[i]) {
             i += 1;
         }
-        let mut value = Vec::new();
+        // Değer baytları (gizli anahtarda parola): her öğe sonunda ya da erken dönüşte sıfırlanır (en iyi çaba).
+        let mut value = Wipe(Vec::new());
         if i < b.len() && b[i] == b'\'' {
             i += 1;
             loop {
                 match b.get(i) {
                     None => return None, // kapanmamış tırnak
                     Some(b'\\') => {
-                        value.push(*b.get(i + 1)?);
+                        value.0.push(*b.get(i + 1)?);
                         i += 2;
                     }
                     Some(b'\'') => {
@@ -99,7 +130,7 @@ fn mask_keyword_value(s: &str) -> Option<String> {
                         break;
                     }
                     Some(&c) => {
-                        value.push(c);
+                        value.0.push(c);
                         i += 1;
                     }
                 }
@@ -108,26 +139,30 @@ fn mask_keyword_value(s: &str) -> Option<String> {
             while i < b.len() && !is_space(b[i]) {
                 if b[i] == b'\\' {
                     // Sonda tek ters bölü: libpq sessizce atar; belirsiz say.
-                    value.push(*b.get(i + 1)?);
+                    value.0.push(*b.get(i + 1)?);
                     i += 2;
                 } else {
-                    value.push(b[i]);
+                    value.0.push(b[i]);
                     i += 1;
                 }
             }
         }
         if is_secret_key(key) {
+            if is_password_key(key) {
+                // Son değer geçerli (libpq); boş parola saklanmaz.
+                password = !value.0.is_empty();
+            }
             out.push_str(&s[copied..key_start]);
             out.push_str(key);
             out.push('=');
             out.push_str(MASK);
             copied = i;
-        } else if suspicious_value(&String::from_utf8_lossy(&value)) {
+        } else if suspicious_value(&String::from_utf8_lossy(&value.0)) {
             return None;
         }
     }
     out.push_str(&s[copied..]);
-    Some(out)
+    Some((out, password))
 }
 
 /// `%XX` kodlamasını çözer; bozuk kodlama `None`.
@@ -149,7 +184,9 @@ fn percent_decode(s: &str) -> Option<String> {
 }
 
 /// URI biçimi: `postgres(ql)://[kullanıcı[:parola]@][konak][/vt][?anahtar=değer&…]`. `start` önekin başladığı bayt.
-fn mask_uri(s: &str, start: usize) -> Option<String> {
+/// İkinci değer: boş olmayan kullanıcı-parolası (`kullanıcı:…@`) ya da birebir `password` sorgu anahtarının (son)
+/// değeri boş değil mi (boş parola libpq'da saklanmaz; maske yine yazılır).
+fn mask_uri(s: &str, start: usize) -> Option<(String, bool)> {
     let after = start + s[start..].find("://")? + 3;
     // libpq kullanıcı bilgisini ilk `/`'ye kadar arar; birden çok `@` ya da `/`'den sonra `@` belirsizdir.
     let authority_end = s[after..].find('/').map_or(s.len(), |p| after + p);
@@ -159,11 +196,13 @@ fn mask_uri(s: &str, start: usize) -> Option<String> {
         return None;
     }
     let mut out = String::with_capacity(s.len());
+    let mut password = false;
     let host_start = match at {
         Some(at) => {
             let userinfo = &s[after..at];
             match userinfo.find(':') {
                 Some(colon) => {
+                    password = colon + 1 < userinfo.len();
                     out.push_str(&s[..after + colon + 1]);
                     out.push_str(MASK);
                     out.push('@');
@@ -179,7 +218,7 @@ fn mask_uri(s: &str, start: usize) -> Option<String> {
     };
     let Some(q) = s[host_start..].find('?').map(|p| host_start + p) else {
         out.push_str(&s[host_start..]);
-        return Some(out);
+        return Some((out, password));
     };
     out.push_str(&s[host_start..=q]);
     let params: Vec<String> = s[q + 1..]
@@ -194,6 +233,9 @@ fn mask_uri(s: &str, start: usize) -> Option<String> {
                 return None;
             }
             if is_secret_key(&decoded_key) {
+                if is_password_key(&decoded_key) {
+                    password = !value.is_empty();
+                }
                 return Some(format!("{key}={MASK}"));
             }
             if suspicious_value(&percent_decode(value)?) {
@@ -203,7 +245,7 @@ fn mask_uri(s: &str, start: usize) -> Option<String> {
         })
         .collect::<Option<_>>()?;
     out.push_str(&params.join("&"));
-    Some(out)
+    Some((out, password))
 }
 
 #[cfg(test)]
@@ -271,6 +313,77 @@ mod tests {
         ] {
             let input = input.replace("SECRET", SECRET);
             assert_eq!(mask_conninfo(&input), MASK, "girdi: {input}");
+        }
+    }
+
+    /// Plan 39b Karar 2: maske + parola durumu; maske her girdide `mask_conninfo` ile aynı, çıktıda parola yok.
+    #[test]
+    fn conninfo_mask_state_reports_password_presence() {
+        let cases: &[(&str, &str, Option<bool>)] = &[
+            ("host=h password=SECRET", "host=h password=********", Some(true)),
+            ("host=h user=u", "host=h user=u", Some(false)),
+            ("host=h sslpassword=SECRET", "host=h sslpassword=********", Some(false)),
+            ("PASSWORD=SECRET", "PASSWORD=********", Some(true)),
+            ("host=h Password='SE CR\\'ET'", "host=h Password=********", Some(true)),
+            ("sslpassword=SECRET password=SECRET", "sslpassword=******** password=********", Some(true)),
+            ("postgresql://u:SECRET@h/db", "postgresql://u:********@h/db", Some(true)),
+            ("postgresql://u@h/db?password=SECRET", "postgresql://u@h/db?password=********", Some(true)),
+            ("postgresql://u@h/db?PassWord=SECRET", "postgresql://u@h/db?PassWord=********", Some(true)),
+            ("postgresql://h/db?pass%77ord=SECRET", "postgresql://h/db?pass%77ord=********", Some(true)),
+            ("postgresql://h/db?sslpassword=SECRET", "postgresql://h/db?sslpassword=********", Some(false)),
+            ("postgresql://h/db", "postgresql://h/db", Some(false)),
+            ("postgresql://u@h/db", "postgresql://u@h/db", Some(false)),
+            // Boş parola sayılmaz (libpq saklamaz); maske yine yazılır.
+            ("host=h password=", "host=h password=********", Some(false)),
+            ("host=h password='' user=u", "host=h password=******** user=u", Some(false)),
+            ("host=h password = ''", "host=h password=********", Some(false)),
+            ("postgresql://u:@h", "postgresql://u:********@h", Some(false)),
+            ("postgresql://u:@h/db?password=", "postgresql://u:********@h/db?password=********", Some(false)),
+            ("postgresql://h/db?password=", "postgresql://h/db?password=********", Some(false)),
+            // Yinelenen anahtar: son değer geçerli (libpq).
+            ("password=SECRET host=h password=''", "password=******** host=h password=********", Some(false)),
+            ("password='' password=SECRET", "password=******** password=********", Some(true)),
+            ("postgresql://u:SECRET@h/db?password=", "postgresql://u:********@h/db?password=********", Some(false)),
+            ("postgresql://u:@h/db?password=SECRET", "postgresql://u:********@h/db?password=********", Some(true)),
+            ("password='SECRET host=h", MASK, None),
+            ("host=h SECRET", MASK, None),
+            ("postgres://u:SE@CRET@h/db", MASK, None),
+            ("", "", Some(false)),
+            ("   ", "   ", Some(false)),
+        ];
+        for (input, masked, password) in cases {
+            let input = input.replace("SECRET", SECRET);
+            let got = conninfo_mask_state(&input);
+            assert_eq!(got, (masked.to_string(), *password), "girdi: {input}");
+            assert_eq!(got.0, mask_conninfo(&input), "girdi: {input}");
+            assert!(!got.0.contains(SECRET), "sır kaldı: {}", got.0);
+        }
+    }
+
+    /// Mevcut tablo girdilerinin hepsinde maske `mask_conninfo` ile aynı; belirsizler `(MASK, None)`.
+    #[test]
+    fn conninfo_mask_state_matches_mask_conninfo_everywhere() {
+        let inputs = [
+            "host=h password=SECRET dbname=d",
+            "password=SE\\ CRET host=h",
+            "application_name='a b' host=h",
+            "postgres://user:SECRET@host/db?sslmode=require&password=SECRET",
+            "  postgres://u:SECRET@h/db",
+            "postgres://u:@h",
+            "postgres://h1:5432,h2:5433/db?target_session_attrs=any",
+            "password='SECRET\\",
+            "=SECRET",
+            "dbname='postgresql://u:SECRET@h'",
+            "options='-c password=SECRET'",
+            "postgres://h/db?password",
+            "postgres://h/db?options=password%3DSECRET",
+        ];
+        for input in inputs {
+            let input = input.replace("SECRET", SECRET);
+            let (masked, password) = conninfo_mask_state(&input);
+            assert_eq!(masked, mask_conninfo(&input), "girdi: {input}");
+            assert!(!masked.contains(SECRET));
+            assert_eq!(password.is_none(), masked == MASK, "girdi: {input}");
         }
     }
 

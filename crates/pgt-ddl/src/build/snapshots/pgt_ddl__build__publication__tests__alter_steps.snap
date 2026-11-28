@@ -1,0 +1,54 @@
+---
+source: crates/pgt-ddl/src/build/publication.rs
+expression: out
+---
+# yalnız ad
+[Safe] ALTER PUBLICATION p RENAME TO p2
+
+# ad + tablo ekle
+[Safe] ALTER PUBLICATION p RENAME TO "Yeni Ad"
+[Safe] ALTER PUBLICATION "Yeni Ad" ADD TABLE ONLY public.w
+
+# tablo çıkar
+[Destructive] ALTER PUBLICATION p DROP TABLE ONLY public.u  -- Abonelere bu tablonun değişiklikleri artık gönderilmez.
+
+# karışık tablo farkı
+[Destructive] ALTER PUBLICATION p DROP TABLE ONLY public.u  -- Abonelere bu tablonun değişiklikleri artık gönderilmez.
+[Safe] ALTER PUBLICATION p DROP TABLE ONLY public.t  -- Kolon listesi/süzgeç değişimi: tablo aynı transaction'da çıkarılıp yeniden eklenir.
+[Safe] ALTER PUBLICATION p ADD TABLE ONLY public.t (id, v) WHERE (id > 20
+)
+[Safe] ALTER PUBLICATION p ADD TABLE ONLY public.w
+
+# kolon kümesi değişimi
+[Safe] ALTER PUBLICATION p DROP TABLE ONLY public.t  -- Kolon listesi/süzgeç değişimi: tablo aynı transaction'da çıkarılıp yeniden eklenir.
+[Safe] ALTER PUBLICATION p ADD TABLE ONLY public.t (id) WHERE ((id > 10)
+)
+
+# süzgeç kaldır
+[Safe] ALTER PUBLICATION p DROP TABLE ONLY public.t  -- Kolon listesi/süzgeç değişimi: tablo aynı transaction'da çıkarılıp yeniden eklenir.
+[Safe] ALTER PUBLICATION p ADD TABLE ONLY public.t (id, v)
+
+# şema ekle/çıkar
+[Destructive] ALTER PUBLICATION p DROP TABLE ONLY public.t  -- Abonelere bu tablonun değişiklikleri artık gönderilmez.
+[Destructive] ALTER PUBLICATION p DROP TABLES IN SCHEMA s1  -- Bu şemadaki tabloların değişiklikleri artık gönderilmez.
+[Safe] ALTER PUBLICATION p ADD TABLES IN SCHEMA s2
+[Safe] ALTER PUBLICATION p ADD TABLES IN SCHEMA "Şema 3"
+
+# insert kapat
+[Destructive] ALTER PUBLICATION p SET (publish = 'update, delete, truncate')  -- Abonelere bu işlem türü artık gönderilmez.
+
+# truncate aç
+[Safe] ALTER PUBLICATION p SET (publish = 'insert, update, delete, truncate')
+
+# insert kapat + truncate aç
+[Destructive] ALTER PUBLICATION p SET (publish = 'update, delete, truncate')  -- Abonelere bu işlem türü artık gönderilmez.
+
+# via root aç
+[Safe] ALTER PUBLICATION p SET (publish_via_partition_root = true)  -- Bölüm değişiklikleri kök tablo adıyla ya da bölüm adıyla yayınlanır; abonedeki tablo eşlemesi etkilenir.
+
+# publish + via root
+[Destructive] ALTER PUBLICATION p SET (publish = 'insert, delete, truncate', publish_via_partition_root = true)  -- Abonelere bu işlem türü artık gönderilmez. Bölüm değişiklikleri kök tablo adıyla ya da bölüm adıyla yayınlanır; abonedeki tablo eşlemesi etkilenir.
+
+# yorum kaldır + sahip
+[Safe] COMMENT ON PUBLICATION p IS NULL
+[Safe] ALTER PUBLICATION p OWNER TO "Yeni Sahip"

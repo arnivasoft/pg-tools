@@ -23,12 +23,14 @@ pub(crate) mod options;
 pub mod partition;
 pub mod pgtype;
 pub mod policy;
+pub mod publication;
 pub mod role;
 pub mod routine;
 pub mod schema;
 pub mod sequence;
 pub mod settings;
 mod sqlscan;
+pub mod subscription;
 pub mod table;
 pub mod table_alter;
 pub mod table_constraint;
@@ -43,10 +45,10 @@ pub use sqlscan::{ScanResult, scan_semicolons};
 
 use crate::model::{
     DomainDef, FieldError, ForeignDataWrapperDef, ForeignServerDef, ForeignTableDef, MatViewDef, ObjectDef, ObjectKind, PartitionDef,
-    PolicyDef, TableDef, TablespaceDef, TriggerDef, UserMappingDef, ViewDef,
+    PolicyDef, PublicationDef, SubscriptionDef, TableDef, TablespaceDef, TriggerDef, UserMappingDef, ViewDef,
 };
 use crate::plan::{Plan, Risk, Statement};
-use crate::secret::SecretSql;
+use crate::secret::{CONNINFO_RULE, PASSWORD_RULE, SecretRule, SecretSql};
 
 /// Rol dışı gizli değer ifadesinin notu (Plan 39a Karar 5).
 pub(crate) const SECRET_NOTE: &str = "Gizli değer; uygulamada girilen değer kullanılır.";
@@ -60,12 +62,25 @@ pub(crate) const SECRET_PLAINTEXT_WARNING: &str =
 /// aynı sırada olmalıdır. Rol bu yolu kullanmaz (SCRAM yolu; `manager::materialize_for`).
 ///
 /// Server ve User Mapping: `[ADD, SET]` biçimleri (`foreign_server::password_forms`, `user_mapping::password_forms`;
-/// mapping kimliği server + rol). Subscription Plan 39b'de eklenir. Diğer türlerde boş liste = bu türde gizli ifade somutlaşamaz (`INVALID_DEF`).
-pub(crate) fn secret_forms(def: &ObjectDef, v: SecretSql<'_>) -> Vec<String> {
+/// mapping kimliği server + rol); bu kollar `ctx`'i yok sayar. Subscription (Plan 39b Karar 3): `[CREATE, CONNECTION]`
+/// (`subscription::create_sql`, `subscription::connection_sql`); create metni sürüme bağlıdır (`WITH` listesi), bu
+/// yüzden `ctx` planı üreten bağlamla aynı olmalıdır. Diğer türlerde boş liste = bu türde gizli ifade somutlaşamaz
+/// (`INVALID_DEF`).
+pub(crate) fn secret_forms(def: &ObjectDef, ctx: &BuildCtx, v: SecretSql<'_>) -> Vec<String> {
     match def {
         ObjectDef::ForeignServer(d) => foreign_server::password_forms(&d.name, v).into(),
         ObjectDef::UserMapping(d) => user_mapping::password_forms(&d.server, d.role.as_deref(), v).into(),
+        ObjectDef::Subscription(d) => vec![subscription::create_sql(d, ctx, v), subscription::connection_sql(&d.name, v)],
         _ => Vec::new(),
+    }
+}
+
+/// Türün gizli değer kabul kuralı (Plan 39b Karar 4): Subscription bağlantı dizgesi → `CONNINFO_RULE` (8192 bayt),
+/// diğerleri (Server / User Mapping parolası) → `PASSWORD_RULE` (1024 bayt).
+pub(crate) fn secret_rule(def: &ObjectDef) -> &'static SecretRule {
+    match def {
+        ObjectDef::Subscription(_) => &CONNINFO_RULE,
+        _ => &PASSWORD_RULE,
     }
 }
 
@@ -204,13 +219,21 @@ pub(crate) fn stmt_nt(sql: String, risk: Risk, note: Option<&str>) -> Statement 
 }
 
 /// Silme seçenekleri: `force` yalnızca Database (`WITH (FORCE)`), `concurrently` yalnızca Partition
-/// (`DETACH PARTITION … CONCURRENTLY`).
+/// (`DETACH PARTITION … CONCURRENTLY`), `keep_slot` yalnızca Subscription ("Slotu bırakarak sil"; Plan 39b).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct DropOptions {
     pub cascade: bool,
     pub force: bool,
     pub concurrently: bool,
+    pub keep_slot: bool,
 }
+
+/// `keep_slot` Subscription dışında (Plan 39b Karar 17).
+pub(crate) const KEEP_SLOT_KIND_MSG: &str = "Slotu bırakarak silme yalnızca abonelikte kullanılır.";
+/// Publication silmede CASCADE (Plan 39b Karar 9).
+pub(crate) const PUBLICATION_CASCADE_MSG: &str = "Publication silmede CASCADE yoktur.";
+/// Subscription silmede CASCADE (Plan 39b Karar 17).
+pub(crate) const SUBSCRIPTION_CASCADE_MSG: &str = "Subscription silmede CASCADE yoktur.";
 
 fn mismatch(old: &ObjectDef, new: &ObjectDef) -> Vec<FieldError> {
     vec![err(
@@ -243,6 +266,8 @@ pub fn validate(def: &ObjectDef, ctx: &BuildCtx) -> Vec<FieldError> {
         ObjectDef::ForeignServer(d) => foreign_server::validate(ctx, d),
         ObjectDef::UserMapping(d) => user_mapping::validate(ctx, d),
         ObjectDef::ForeignTable(d) => foreign_table::validate(ctx, d),
+        ObjectDef::Publication(d) => publication::validate(ctx, d),
+        ObjectDef::Subscription(d) => subscription::validate(ctx, d),
     }
 }
 
@@ -335,6 +360,9 @@ pub(crate) fn validate_identity(def: &ObjectDef) -> Vec<FieldError> {
             check_old_schema_ident("schema", &d.schema, &mut e);
             check_old_ident("name", &d.name, &mut e);
         }
+        // Publication / Subscription (Plan 39b): yüklü ad yalnızca `quote_ident` ile yerleşir; gevşek eski taraf.
+        ObjectDef::Publication(d) => check_old_ident("name", &d.name, &mut e),
+        ObjectDef::Subscription(d) => check_old_ident("name", &d.name, &mut e),
     }
     e
 }
@@ -359,6 +387,8 @@ fn invalid_utf8_locked(d: &ObjectDef) -> bool {
         ObjectDef::ForeignServer(d) => &d.unsupported,
         ObjectDef::UserMapping(d) => &d.unsupported,
         ObjectDef::ForeignTable(d) => &d.unsupported,
+        ObjectDef::Publication(d) => &d.unsupported,
+        ObjectDef::Subscription(d) => &d.unsupported,
         _ => return false,
     };
     unsupported.iter().any(|u| u == crate::load::INVALID_UTF8_REASON)
@@ -408,6 +438,13 @@ fn droppable_despite_invalid_utf8(d: &ObjectDef) -> Option<ObjectDef> {
         ObjectDef::ForeignTable(x) if only_reason(&x.unsupported) => {
             ObjectDef::ForeignTable(ForeignTableDef { unsupported: vec![], editable: true, ..x.clone() })
         }
+        // Publication / Subscription: DROP (ve keepSlot ifadeleri) yalnız (geçerli UTF-8) adı yazar.
+        ObjectDef::Publication(x) if only_reason(&x.unsupported) => {
+            ObjectDef::Publication(PublicationDef { unsupported: vec![], editable: true, ..x.clone() })
+        }
+        ObjectDef::Subscription(x) if only_reason(&x.unsupported) => {
+            ObjectDef::Subscription(SubscriptionDef { unsupported: vec![], editable: true, ..x.clone() })
+        }
         _ => return None,
     })
 }
@@ -455,6 +492,8 @@ pub fn create(def: &ObjectDef, ctx: &BuildCtx) -> Result<Plan, Vec<FieldError>> 
         ObjectDef::ForeignServer(d) => foreign_server::create(ctx, d),
         ObjectDef::UserMapping(d) => user_mapping::create(ctx, d),
         ObjectDef::ForeignTable(d) => foreign_table::create(ctx, d),
+        ObjectDef::Publication(d) => publication::create(ctx, d),
+        ObjectDef::Subscription(d) => subscription::create(ctx, d),
     }
 }
 
@@ -521,6 +560,12 @@ pub fn alter(old: &ObjectDef, new: &ObjectDef, ctx: &BuildCtx) -> Result<Plan, V
         // table kolonları `original` ile eşlenir.
         (ObjectDef::UserMapping(o), ObjectDef::UserMapping(n)) => return user_mapping::alter(ctx, o, n),
         (ObjectDef::ForeignTable(o), ObjectDef::ForeignTable(n)) => return foreign_table::alter(ctx, o, n),
+        // Publication kendi doğrulamasını yapar: tablo/şema küme farkı, yalnızca yazılan öğeler, `allTables`
+        // değiştirilemez, salt okunur kapısı (Plan 39b Karar 6, 8).
+        (ObjectDef::Publication(o), ObjectDef::Publication(n)) => return publication::alter(ctx, o, n),
+        // Subscription kendi doğrulamasını yapar: yalnızca yazılan alanlar, slot/failover durum kuralları, `two_phase`
+        // create-only, salt okunur kapısı (Plan 39b Karar 11, 13).
+        (ObjectDef::Subscription(o), ObjectDef::Subscription(n)) => return subscription::alter(ctx, o, n),
         _ => {}
     }
     checked(new, ctx)?;
@@ -542,7 +587,7 @@ pub fn alter(old: &ObjectDef, new: &ObjectDef, ctx: &BuildCtx) -> Result<Plan, V
 }
 
 pub fn drop(def: &ObjectDef, cascade: bool, ctx: &BuildCtx) -> Result<Plan, Vec<FieldError>> {
-    drop_with(def, DropOptions { cascade, force: false, concurrently: false }, ctx)
+    drop_with(def, DropOptions { cascade, ..Default::default() }, ctx)
 }
 
 /// Silme; ortak kurallar: `force` yalnızca Database, `cascade` Database/Role'de yok.
@@ -569,6 +614,16 @@ pub fn drop_with(def: &ObjectDef, o: DropOptions, ctx: &BuildCtx) -> Result<Plan
     }
     if o.cascade && kind == ObjectKind::UserMapping {
         errs.push(err("cascade", user_mapping::CASCADE_MSG));
+    }
+    // Plan 39b: Publication/Subscription CASCADE bilmez; "Slotu bırakarak sil" yalnız abonelikte.
+    if o.cascade && kind == ObjectKind::Publication {
+        errs.push(err("cascade", PUBLICATION_CASCADE_MSG));
+    }
+    if o.cascade && kind == ObjectKind::Subscription {
+        errs.push(err("cascade", SUBSCRIPTION_CASCADE_MSG));
+    }
+    if o.keep_slot && kind != ObjectKind::Subscription {
+        errs.push(err("keepSlot", KEEP_SLOT_KIND_MSG));
     }
     if !errs.is_empty() {
         return Err(errs);
@@ -603,6 +658,10 @@ pub fn drop_with(def: &ObjectDef, o: DropOptions, ctx: &BuildCtx) -> Result<Plan
         // User mapping CASCADE bilmez (yukarıda alan hatası); foreign table CASCADE DataLoss.
         ObjectDef::UserMapping(d) => user_mapping::drop(d),
         ObjectDef::ForeignTable(d) => foreign_table::drop(d, cascade),
+        // Publication CASCADE bilmez (yukarıda alan hatası).
+        ObjectDef::Publication(d) => publication::drop(d),
+        // Subscription CASCADE bilmez (yukarıda alan hatası); "Slotu bırakarak sil" üç ifadelik akış.
+        ObjectDef::Subscription(d) => subscription::drop(d, o.keep_slot),
     }
 }
 
@@ -969,26 +1028,26 @@ mod tests {
     #[test]
     fn drop_with_common_rules() {
         let s = ObjectDef::Schema(SchemaDef { name: "a".into(), owner: None, comment: None });
-        let force = DropOptions { cascade: false, force: true, concurrently: false };
+        let force = DropOptions { cascade: false, force: true, concurrently: false, keep_slot: false };
         assert_eq!(drop_with(&s, force, &ctx()).unwrap_err()[0].path, "force");
-        let cascade = DropOptions { cascade: true, force: false, concurrently: false };
+        let cascade = DropOptions { cascade: true, force: false, concurrently: false, keep_slot: false };
         for d in [database(), role("r")] {
             let paths: Vec<String> = drop_with(&d, cascade, &ctx()).unwrap_err().into_iter().map(|e| e.path).collect();
             assert_eq!(paths, ["cascade"], "{d:?}");
         }
         // Role'de force da yasak; iki kural birlikte raporlanır.
-        let both = DropOptions { cascade: true, force: true, concurrently: false };
+        let both = DropOptions { cascade: true, force: true, concurrently: false, keep_slot: false };
         let paths: Vec<String> = drop_with(&role("r"), both, &ctx()).unwrap_err().into_iter().map(|e| e.path).collect();
         assert_eq!(paths, ["force", "cascade"]);
         // `drop` = force'suz `drop_with`; mevcut türlerde CASCADE serbest.
         assert_eq!(drop(&s, true, &ctx()), drop_with(&s, cascade, &ctx()));
         assert!(drop(&s, true, &ctx()).is_ok());
-        assert_eq!(DropOptions::default(), DropOptions { cascade: false, force: false, concurrently: false });
+        assert_eq!(DropOptions::default(), DropOptions { cascade: false, force: false, concurrently: false, keep_slot: false });
     }
 
     #[test]
     fn drop_with_concurrently_only_for_partition() {
-        let conc = DropOptions { cascade: false, force: false, concurrently: true };
+        let conc = DropOptions { cascade: false, force: false, concurrently: true, keep_slot: false };
         let s = ObjectDef::Schema(SchemaDef { name: "a".into(), owner: None, comment: None });
         for d in [s, database(), role("r")] {
             let paths: Vec<String> = drop_with(&d, conc, &ctx()).unwrap_err().into_iter().map(|e| e.path).collect();
@@ -996,6 +1055,128 @@ mod tests {
         }
         let e = drop_with(&role("r"), conc, &ctx()).unwrap_err();
         assert_eq!(e[0].message, "CONCURRENTLY yalnızca bölüm ayırmada kullanılır.");
+    }
+
+    fn publication() -> ObjectDef {
+        ObjectDef::Publication(PublicationDef {
+            name: "p".into(),
+            owner: None,
+            all_tables: false,
+            tables: vec![],
+            schemas: vec![],
+            publish: crate::model::PublishOps { insert: true, update: true, delete: true, truncate: true },
+            via_partition_root: false,
+            publish_generated_columns: None,
+            comment: None,
+            editable: true,
+            unsupported: vec![],
+        })
+    }
+
+    fn subscription() -> ObjectDef {
+        use crate::model::{PasswordChange, SubOrigin, SubStreaming, SubSyncCommit};
+        ObjectDef::Subscription(SubscriptionDef {
+            name: "sb".into(),
+            owner: None,
+            connection: PasswordChange::Keep,
+            connection_masked: None,
+            password_set: None,
+            publications: vec!["p".into()],
+            enabled: true,
+            slot_name: Some("sb".into()),
+            no_slot: false,
+            create_slot: true,
+            copy_data: true,
+            connect: true,
+            synchronous_commit: SubSyncCommit::Off,
+            binary: false,
+            streaming: SubStreaming::Off,
+            two_phase: false,
+            disable_on_error: false,
+            origin: SubOrigin::Any,
+            password_required: true,
+            run_as_owner: false,
+            failover: false,
+            comment: None,
+            editable: true,
+            unsupported: vec![],
+            refresh_publication: None,
+        })
+    }
+
+    /// Plan 39b Task 3/5: tür başına gizli değer kuralı; Subscription biçimleri `[CREATE, CONNECTION]` (sürüme bağlı).
+    #[test]
+    fn secret_rule_per_kind_and_subscription_forms() {
+        use crate::secret::{CONNINFO_RULE, PASSWORD_RULE};
+        let server = ObjectDef::ForeignServer(ForeignServerDef {
+            name: "s".into(),
+            fdw: "w".into(),
+            server_type: None,
+            version: None,
+            owner: None,
+            options: vec![],
+            password: PasswordChange::Set,
+            password_set: false,
+            comment: None,
+            editable: true,
+            unsupported: vec![],
+        });
+        let mapping = ObjectDef::UserMapping(UserMappingDef {
+            server: "s".into(),
+            role: None,
+            options: vec![],
+            password: PasswordChange::Set,
+            password_set: false,
+            editable: true,
+            unsupported: vec![],
+        });
+        for d in [&server, &mapping] {
+            assert_eq!(secret_rule(d), &PASSWORD_RULE);
+            assert_eq!(secret_rule(d).max_bytes, 1024);
+            // Server / User Mapping biçimleri ctx'ten bağımsız.
+            let v10 = BuildCtx { version_num: 100000, ..Default::default() };
+            assert_eq!(secret_forms(d, &ctx(), SecretSql::Redacted), secret_forms(d, &v10, SecretSql::Redacted));
+            assert_eq!(secret_forms(d, &ctx(), SecretSql::Redacted).len(), 2);
+        }
+        let sub = subscription();
+        assert_eq!(secret_rule(&sub), &CONNINFO_RULE);
+        assert_eq!(secret_rule(&sub).max_bytes, 8192);
+        let forms = secret_forms(&sub, &ctx(), SecretSql::Redacted);
+        assert_eq!(forms.len(), 2);
+        assert!(forms[0].starts_with("CREATE SUBSCRIPTION sb CONNECTION '********' PUBLICATION p"), "{forms:?}");
+        assert_eq!(forms[1], "ALTER SUBSCRIPTION sb CONNECTION '********'");
+        assert_eq!(secret_rule(&ObjectDef::Schema(SchemaDef { name: "a".into(), owner: None, comment: None })), &PASSWORD_RULE);
+    }
+
+    #[test]
+    fn drop_with_keep_slot_only_for_subscription() {
+        let keep = DropOptions { keep_slot: true, ..Default::default() };
+        let s = ObjectDef::Schema(SchemaDef { name: "a".into(), owner: None, comment: None });
+        for d in [s, database(), role("r"), publication()] {
+            let e = drop_with(&d, keep, &ctx()).unwrap_err();
+            let paths: Vec<&str> = e.iter().map(|e| e.path.as_str()).collect();
+            assert_eq!(paths, ["keepSlot"], "{d:?}");
+            assert_eq!(e[0].message, KEEP_SLOT_KIND_MSG);
+        }
+        // Subscription'da `keepSlot` dağıtıcı kuralına takılmaz: etkin, slotlu abonelikte üç ifade.
+        let p = drop_with(&subscription(), keep, &ctx()).unwrap();
+        assert_eq!(p.statements.len(), 3);
+        assert!(!DropOptions::default().keep_slot);
+    }
+
+    #[test]
+    fn drop_with_publication_and_subscription_have_no_cascade() {
+        let cascade = DropOptions { cascade: true, ..Default::default() };
+        for (d, msg) in [(publication(), PUBLICATION_CASCADE_MSG), (subscription(), SUBSCRIPTION_CASCADE_MSG)] {
+            let e = drop_with(&d, cascade, &ctx()).unwrap_err();
+            let paths: Vec<&str> = e.iter().map(|e| e.path.as_str()).collect();
+            assert_eq!(paths, ["cascade"], "{d:?}");
+            assert_eq!(e[0].message, msg);
+        }
+        // CASCADE + keepSlot (Publication): iki kural birlikte raporlanır.
+        let both = DropOptions { cascade: true, keep_slot: true, ..Default::default() };
+        let paths: Vec<String> = drop_with(&publication(), both, &ctx()).unwrap_err().into_iter().map(|e| e.path).collect();
+        assert_eq!(paths, ["cascade", "keepSlot"]);
     }
 
     #[test]
@@ -1030,7 +1211,7 @@ mod tests {
         let sys = ObjectDef::MaterializedView(sys);
         assert_eq!(alter(&sys, &mv, &ctx()).unwrap_err()[0].path, "old.schema");
         assert_eq!(drop(&sys, false, &ctx()).unwrap_err()[0].path, "schema");
-        assert_eq!(drop_with(&mv, DropOptions { cascade: false, force: true, concurrently: false }, &ctx()).unwrap_err()[0].path, "force");
+        assert_eq!(drop_with(&mv, DropOptions { cascade: false, force: true, concurrently: false, keep_slot: false }, &ctx()).unwrap_err()[0].path, "force");
         assert_eq!(alter(&mv, &view("public"), &ctx()).unwrap_err()[0].path, "kind");
     }
 
@@ -1043,7 +1224,7 @@ mod tests {
         assert!(!p.statements[0].transactional);
         assert!(alter(&d, &d, &ctx()).unwrap().statements.is_empty());
         assert_eq!(drop(&d, false, &ctx()).unwrap().statements[0].sql, "DROP DATABASE d");
-        let p = drop_with(&d, DropOptions { cascade: false, force: true, concurrently: false }, &ctx()).unwrap();
+        let p = drop_with(&d, DropOptions { cascade: false, force: true, concurrently: false, keep_slot: false }, &ctx()).unwrap();
         assert_eq!(p.statements[0].sql, "DROP DATABASE d WITH (FORCE)");
         assert_eq!(p.risk(), Risk::DataLoss);
         let ObjectDef::Database(mut empty) = d.clone() else { unreachable!() };
@@ -1065,7 +1246,7 @@ mod tests {
         // Eski taraf kimliği `old.` önekiyle; drop'ta sistem şeması reddedilir.
         assert_eq!(alter(&view("pg_catalog"), &v, &ctx()).unwrap_err()[0].path, "old.schema");
         assert_eq!(drop(&view("pg_catalog"), false, &ctx()).unwrap_err()[0].path, "schema");
-        assert_eq!(drop_with(&v, DropOptions { cascade: false, force: true, concurrently: false }, &ctx()).unwrap_err()[0].path, "force");
+        assert_eq!(drop_with(&v, DropOptions { cascade: false, force: true, concurrently: false, keep_slot: false }, &ctx()).unwrap_err()[0].path, "force");
     }
 
     #[test]
@@ -1182,7 +1363,7 @@ mod tests {
         assert_eq!(alter(sys, dom, &ctx()).unwrap_err()[0].path, "old.schema");
         assert_eq!(kind(create(sys, &ctx())), "schema");
         assert!(alter(dom, &defs[3], &ctx()).unwrap_err()[0].message.contains("uyuşmazlığı"));
-        assert_eq!(drop_with(dom, DropOptions { cascade: false, force: true, concurrently: false }, &ctx()).unwrap_err()[0].path, "force");
+        assert_eq!(drop_with(dom, DropOptions { cascade: false, force: true, concurrently: false, keep_slot: false }, &ctx()).unwrap_err()[0].path, "force");
     }
 
     #[test]
@@ -1222,7 +1403,7 @@ mod tests {
         let sys = &new_kind_defs("pg_catalog")[3];
         assert_eq!(alter(sys, ty, &ctx()).unwrap_err()[0].path, "old.schema");
         assert!(alter(ty, &defs[4], &ctx()).unwrap_err()[0].message.contains("uyuşmazlığı"));
-        assert_eq!(drop_with(ty, DropOptions { cascade: false, force: true, concurrently: false }, &ctx()).unwrap_err()[0].path, "force");
+        assert_eq!(drop_with(ty, DropOptions { cascade: false, force: true, concurrently: false, keep_slot: false }, &ctx()).unwrap_err()[0].path, "force");
     }
 
     #[test]
@@ -1243,7 +1424,7 @@ mod tests {
         let sys = &new_kind_defs("pg_catalog")[2];
         assert_eq!(alter(sys, trg, &ctx()).unwrap_err()[0].path, "old.schema");
         assert!(alter(trg, &defs[0], &ctx()).unwrap_err()[0].message.contains("uyuşmazlığı"));
-        assert_eq!(drop_with(trg, DropOptions { cascade: false, force: true, concurrently: false }, &ctx()).unwrap_err()[0].path, "force");
+        assert_eq!(drop_with(trg, DropOptions { cascade: false, force: true, concurrently: false, keep_slot: false }, &ctx()).unwrap_err()[0].path, "force");
     }
 
     #[test]
@@ -1266,7 +1447,7 @@ mod tests {
         let sys = &new_kind_defs("pg_catalog")[0];
         assert_eq!(alter(sys, func, &ctx()).unwrap_err()[0].path, "old.schema");
         assert_eq!(drop(sys, false, &ctx()).unwrap_err()[0].path, "schema");
-        assert_eq!(drop_with(func, DropOptions { cascade: false, force: true, concurrently: false }, &ctx()).unwrap_err()[0].path, "force");
+        assert_eq!(drop_with(func, DropOptions { cascade: false, force: true, concurrently: false, keep_slot: false }, &ctx()).unwrap_err()[0].path, "force");
     }
 
     #[test]

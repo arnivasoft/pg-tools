@@ -203,7 +203,7 @@ mod tests {
         assert!(p.statements.iter().all(|x| x.transactional));
         let dump = format!("{p:?} {p:#?} {}", render(p));
         assert!(!dump.contains(MARKER), "{dump}");
-        let forms = secret_forms(&o(def), SecretSql::Redacted);
+        let forms = secret_forms(&o(def), &ctx(), SecretSql::Redacted);
         let redacted: Vec<_> = p.statements.iter().filter(|x| x.redacted).collect();
         assert!(redacted.len() <= 1);
         for r in &redacted {
@@ -389,13 +389,13 @@ mod tests {
         let named = UserMappingDef { role: s("Rol \"x\""), server: "Srv".into(), password: PasswordChange::Set, ..um() };
         let public = UserMappingDef { password: PasswordChange::Set, ..um() };
         assert_eq!(
-            secret_forms(&o(&public), SecretSql::Redacted),
+            secret_forms(&o(&public), &ctx(), SecretSql::Redacted),
             [
                 "ALTER USER MAPPING FOR PUBLIC SERVER srv OPTIONS (ADD password ********)",
                 "ALTER USER MAPPING FOR PUBLIC SERVER srv OPTIONS (SET password ********)",
             ]
         );
-        let red = secret_forms(&o(&named), SecretSql::Redacted);
+        let red = secret_forms(&o(&named), &ctx(), SecretSql::Redacted);
         assert_eq!(
             red,
             [
@@ -411,12 +411,12 @@ mod tests {
         // `Value` biçiminde değer tırnaklı literal; sıra `Redacted` ile aynı.
         let secret = Secret::new(&format!("{MARKER}'\\"));
         for d in [&public, &named] {
-            let val = secret_forms(&o(d), SecretSql::Value(&secret));
+            let val = secret_forms(&o(d), &ctx(), SecretSql::Value(&secret));
             assert_eq!(val.len(), 2);
             assert!(val[0].contains(&format!("(ADD password E'{MARKER}''\\\\')")), "{}", val[0]);
             assert!(val[1].contains("(SET password E'") && val[1].contains(MARKER));
         }
-        assert_eq!(password_forms("srv", None, SecretSql::Redacted).to_vec(), secret_forms(&o(&public), SecretSql::Redacted));
+        assert_eq!(password_forms("srv", None, SecretSql::Redacted).to_vec(), secret_forms(&o(&public), &ctx(), SecretSql::Redacted));
         assert!(!format!("{p:?}").contains(MARKER));
     }
 

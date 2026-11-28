@@ -39,6 +39,8 @@ alt dizinini kullanır). Matris betiği her kapsayıcıda `/var/lib/postgresql/p
 `chown`'lar ve değişkeni yalnızca test komutu süresince `/var/lib/postgresql/pgt_ts` olarak ayarlar. Değişken
 tanımlı değilse (örn. elle çalıştırma) tablespace testleri atlanır, başarısız sayılmaz (çıktıda not düşülür).
 
+Matris kapsayıcıları `wal_level=logical`, `max_replication_slots=20` ve `max_wal_senders=20` ile başlar (Publication/Subscription slot varyantı testleri için, Plan 39b); abonelik testleri `SUB_LOCK` ile serileşir ve `cleanup_replication` ile temizlenir. Bu makinede matris, port tabanı 55600 olan bir betik kopyasıyla koşulur; `-PortBase` parametresi ayrı `fix/test-matrix-port-base` dalındadır.
+
 Matris süresinin büyük kısmını tek başına performans testi (`five_thousand_tables_stay_within_budget`) oluşturur:
 her sunucuda 5.000 tablo kurar (7 sürümlük matriste ~215 s, 9 sürümde daha uzun; geri kalan tüm testler toplamda ~45 s). Hızlı yineleme için
 `-SkipPerf` bu testi `cargo test ... -- --skip five_thousand_tables_stay_within_budget` ile atlar; varsayılan
@@ -608,3 +610,21 @@ Gizli değer işareti yalnız `crates/` altındaki testlerde geçer; önizleme, 
 Docker matrisi: `powershell -NoProfile -File scripts/test-matrix.ps1 -Versions 10,11,12,13,14,15,16,17,18 -SkipPerf` (bu makinede Windows port dışlaması nedeniyle port tabanı 55600 olan kopyayla; `-PortBase` parametresi `fix/test-matrix-port-base` dalındadır). Plan 39a Task 7'de PG 10–18: 2007 geçti / 0 başarısız.
 
 Elle kontrol: `docs/smoke-test.md` "Nesne diyalogları: FDW / Server / User Mapping / Foreign Table arka ucu (Plan 39a)".
+
+## Nesne diyalogları testleri: Publication / Subscription (Plan 39b)
+
+Sözleşme: `docs/superpowers/specs/2026-11-19-object-dialogs-remaining-design.md` §15. Birim testleri Docker'sız koşar (`cargo test -p pgt-ddl --lib`; üreticiler `build/{publication,subscription}.rs`, gizli değer `secret.rs`, bağlantı maskesi `crates/pgt-catalog/src/mask.rs`, hedefler `target.rs`, kapılar ve ipuçları `manager.rs`).
+
+| Dosya | Kapsam |
+|---|---|
+| `crates/pgt-ddl/tests/pub_sub_roundtrip.rs` (Docker) | Publication create → load → eşit, alter sabit noktası, drop; Subscription transaction içi varyant (`connect = false`) ve slot varyantı (`wal_level = logical`; çoğaltılan satır somutlaştırılan bağlantının doğru gittiğini kanıtlar); REFRESH ve slotlu DROP transaction dışı; `keepSlot` üçlüsü; PG 17+ failover; PG 16+ `password_required`; okuma izinleri (PG 10–13 kısıtlı rol, `SUB_BY_STATS` yedeği); SQLSTATE sabitleme; yönetici uçtan uca ve kapılar |
+| `crates/pgt-ddl/tests/load_in.rs` (Docker) | Publication için `load == load_in`; Subscription `Invalid` |
+| `crates/pgt-ddl/tests/logging.rs` (Docker) | `pub_sub_logging_is_secret_name_free`: bağlantı dizgesi, ad, slot, süzgeç ve yorum günlüğe girmez |
+
+Abonelik testleri küme geneli kaynaklar (replikasyon slotları, `pg_stat_subscription`) kullandığından `SUB_LOCK` ile serileşir ve `cleanup_replication` ile (abonelikler → slotlar → veritabanları → roller) temizlenir. Matris kapsayıcıları `wal_level=logical`, `max_replication_slots=20` ve `max_wal_senders=20` ile başlar (`scripts/test-matrix.ps1`); `wal_level` mantıksal değilse slot varyantı atlanır ve çıktıda not düşülür.
+
+Gizli değer işareti yalnız `crates/` altındaki testlerde geçer; önizleme, hash, `Debug`, JSON, hata yükü, anlık görüntü, yüklenen tanım ve günlükte aranır.
+
+Docker matrisi: bu makinede Windows port dışlaması nedeniyle matris, port tabanı 55600 olan bir betik kopyasıyla koşulur (`-PortBase` parametresi ayrı `fix/test-matrix-port-base` dalındadır). Plan 39b Task 7'de PG 10–18: `a335f7d` üzerinde 2075 geçti / 0 başarısız.
+
+Elle kontrol: `docs/smoke-test.md` "Nesne diyalogları: Publication / Subscription arka ucu (Plan 39b)".

@@ -24,6 +24,10 @@
 //!   `parse_foreign_table` (seçenekler katalog sırasıyla, `original = Some(ad)`; gizli anahtarın değeri SQL'de NULL'a
 //!   çevrilir ve hiçbir alana girmez; `unsupported` doluysa `editable = false`).
 //!
+//! - Publication/Subscription (Plan 39b): bkz. `parse_publication`/`parse_subscription` (tablolar `pg_publication_rel`
+//!   satırları, kolonlar `attnum` sırası; abonelikte ham `subconninfo` yalnız maske durumuna çevrilip sıfırlanır,
+//!   seçenek sütunları okunabilir sütun kümesinden; Subscription `load_in` ile yüklenmez).
+//!
 //! Okuma salt okunur katalog bağlantısındandır; SQL/değerler günlüğe yazılmaz.
 
 use pgt_catalog::version::{PgVersion, VersionedSql};
@@ -132,6 +136,25 @@ static FOREIGN_TABLE_COLUMNS_SQL: VersionedSql = VersionedSql(&[
     (10, include_str!("sql/load_foreign_table_columns.pg10.sql")),
     (12, include_str!("sql/load_foreign_table_columns.sql")),
 ]);
+/// Plan 39b Karar 16: Publication. Bayraklar sürüme bağlı (`pubtruncate` 11+, `pubviaroot` 13+, `pubgencols` 18+;
+/// Plan 38 `PUB_FLAGS` kalıbı); tablo kolon listesi/süzgeci ve şemalar PG 15+.
+static PUBLICATION_SQL: VersionedSql = VersionedSql(&[(10, include_str!("sql/load_publication.sql"))]);
+static PUBLICATION_FLAGS_SQL: VersionedSql = VersionedSql(&[
+    (10, "SELECT false AS trunc, false AS via_root, NULL::text AS gencols FROM pg_publication p WHERE p.oid = $1"),
+    (11, "SELECT p.pubtruncate AS trunc, false AS via_root, NULL::text AS gencols FROM pg_publication p WHERE p.oid = $1"),
+    (13, "SELECT p.pubtruncate AS trunc, p.pubviaroot AS via_root, NULL::text AS gencols FROM pg_publication p WHERE p.oid = $1"),
+    (18, "SELECT p.pubtruncate AS trunc, p.pubviaroot AS via_root, p.pubgencols::text AS gencols FROM pg_publication p WHERE p.oid = $1"),
+]);
+static PUBLICATION_TABLES_SQL: VersionedSql = VersionedSql(&[
+    (10, include_str!("sql/load_publication_tables.pg10.sql")),
+    (15, include_str!("sql/load_publication_tables.sql")),
+]);
+static PUBLICATION_SCHEMAS_SQL: VersionedSql = VersionedSql(&[
+    (10, include_str!("sql/load_publication_schemas.pg10.sql")),
+    (15, include_str!("sql/load_publication_schemas.sql")),
+]);
+/// Plan 39b Karar 16: Subscription sorgusu bu okunabilir sütun kümesinden çalışma anında kurulur (`SUB_EXPRS`).
+const SUBSCRIPTION_COLUMNS_SQL: &str = include_str!("sql/load_subscription_columns.sql");
 
 const SYSTEM_ERROR: &str = "sistem nesnesi düzenlenemez";
 
@@ -142,6 +165,10 @@ pub async fn server_version(mgr: &ConnectionManager, server: Uuid) -> Result<u32
 
 /// Sunucu kapsamlı türlerin (Database/Role/Tablespace) istemci alan yoldan yüklenmesinde döndürülen ileti.
 pub const SERVER_SCOPED_MSG: &str = "Veritabanı, rol ve tablespace bu yolla yüklenmez (bakım bağlantısı gerekir).";
+
+/// Subscription'ın istemci alan yoldan (`load_in`) yüklenmesinde döndürülen ileti (Plan 39b Karar 16): 42501 yedeği
+/// ayrı sorgu ister ve çağıranın transaction'ını bozabilir.
+pub const SUBSCRIPTION_LOAD_IN_MSG: &str = "Abonelik bu yolla yüklenmez (yetki yedeği ayrı sorgu ister).";
 
 /// İstemci alan yolun kapsam denetimi: sunucu kapsamlı türler (Database/Role/Tablespace) bakım bağlantısı ister → `Invalid`.
 pub(crate) fn in_scope(kind: ObjectKind) -> Result<()> {
@@ -164,7 +191,14 @@ async fn run_oid(mgr: &ConnectionManager, server: Uuid, db: u32, sql: &'static V
 /// Satır kümelerinden birinde geçersiz UTF-8 metin varsa `INVALID_UTF8_REASON` (bir kez). Bu gerekçeyi taşıyan
 /// yükleyiciler adı/tip metnini taşıyabilen alanları kayıplı okur (`lossy*`; yalnızca gösterim).
 pub(crate) fn note_invalid_utf8(sets: &[&[Row]], unsupported: &mut Vec<String>) {
-    if sets.iter().any(|rows| !rows.iter().all(is_utf8)) && !unsupported.iter().any(|u| u == INVALID_UTF8_REASON) {
+    note_invalid_utf8_except(sets, &[], unsupported);
+}
+
+/// [`note_invalid_utf8`]; `skip` sütunlarına bakılmaz (Subscription `conninfo`: yalnız kayıplı okunup maskelenir,
+/// SQL'e geri yazılmaz; okunamayan bağlantı dizgesi düzenlemeyi engellemez — spec §15.1).
+fn note_invalid_utf8_except(sets: &[&[Row]], skip: &[&str], unsupported: &mut Vec<String>) {
+    let valid = |r: &Row| pgt_core::pgtext::is_utf8_except(r, skip);
+    if sets.iter().any(|rows| !rows.iter().all(valid)) && !unsupported.iter().any(|u| u == INVALID_UTF8_REASON) {
         unsupported.push(INVALID_UTF8_REASON.to_string());
     }
 }
@@ -221,13 +255,15 @@ pub async fn load(mgr: &ConnectionManager, server: Uuid, database_oid: impl Into
         ObjectKind::ForeignServer => parse_foreign_server(run_oid(mgr, server, database_oid, &FOREIGN_SERVER_SQL, obj.oid).await?),
         ObjectKind::UserMapping => parse_user_mapping(run_oid(mgr, server, database_oid, &USER_MAPPING_SQL, obj.oid).await?),
         ObjectKind::ForeignTable => load_foreign_table(mgr, server, database_oid, obj.oid).await,
+        ObjectKind::Publication => load_publication(mgr, server, database_oid, obj.oid).await,
+        ObjectKind::Subscription => load_subscription(mgr, server, database_oid, obj.oid).await,
     }
 }
 
 /// Şema kapsamlı türleri (Schema, Sequence, Extension, Index, Table, View, MaterializedView, Function, Procedure,
-/// Trigger, Type, Domain, Policy, Partition, ForeignDataWrapper, ForeignServer, UserMapping, ForeignTable) verilen
+/// Trigger, Type, Domain, Policy, Partition, ForeignDataWrapper, ForeignServer, UserMapping, ForeignTable, Publication) verilen
 /// istemcide yükler. Sorgular, sıra ve normalleştirme `load` ile aynıdır.
-/// Database/Role/Tablespace → `Error::Invalid(SERVER_SCOPED_MSG)`. Sorgu hatası `Error::from_query` ile eşlenir.
+/// Database/Role/Tablespace → `Error::Invalid(SERVER_SCOPED_MSG)`; Subscription → `Error::Invalid(SUBSCRIPTION_LOAD_IN_MSG)`. Sorgu hatası `Error::from_query` ile eşlenir.
 pub async fn load_in(client: &Client, version_num: u32, obj: ObjectRef) -> Result<ObjectDef> {
     in_scope(obj.kind)?;
     let (v, oid) = (PgVersion(version_num), obj.oid);
@@ -252,6 +288,9 @@ pub async fn load_in(client: &Client, version_num: u32, obj: ObjectRef) -> Resul
         ObjectKind::ForeignServer => parse_foreign_server(query_oid(client, v, &FOREIGN_SERVER_SQL, oid).await.map_err(q)?),
         ObjectKind::UserMapping => parse_user_mapping(query_oid(client, v, &USER_MAPPING_SQL, oid).await.map_err(q)?),
         ObjectKind::ForeignTable => parse_foreign_table(fetch_foreign_table(client, v, oid).await.map_err(q)?),
+        ObjectKind::Publication => parse_publication(fetch_publication(client, v, oid).await.map_err(q)?),
+        // Karar 16: kalıcı ret (havuzlu `load` yolu kullanılır).
+        ObjectKind::Subscription => Err(Error::Invalid(SUBSCRIPTION_LOAD_IN_MSG.to_string())),
     }
 }
 
@@ -2067,6 +2106,301 @@ fn parse_foreign_table((head, cols): (Vec<Row>, Vec<Row>)) -> Result<ObjectDef> 
     }))
 }
 
+// ---------------------------------------------------------------------------------------------------------------
+// Publication / Subscription (Plan 39b)
+// ---------------------------------------------------------------------------------------------------------------
+
+/// Okunamayan abonelik iletisi (Karar 16): oid ve `pg_stat_subscription` yedeği 42501 ya da zorunlu sütun okunamıyor.
+pub const SUBSCRIPTION_PRIVILEGE_MSG: &str = "Aboneliği görüntülemek için yetki gerekir.";
+/// Sürümün modellediği bir seçenek sütunu var ama okunamıyor: değer bilinmez → salt okunur (Karar 16).
+pub(crate) const SUB_OPTIONS_UNREADABLE_REASON: &str = "abonelik seçenekleri okunamadı (yetki)";
+
+struct PublicationRows {
+    head: Vec<Row>,
+    flags: Vec<Row>,
+    tables: Vec<Row>,
+    schemas: Vec<Row>,
+}
+
+async fn fetch_publication(c: &Client, v: PgVersion, oid: u32) -> QueryResult<PublicationRows> {
+    let head = query_oid(c, v, &PUBLICATION_SQL, oid).await?;
+    if head.is_empty() {
+        return Ok(PublicationRows { head, flags: vec![], tables: vec![], schemas: vec![] });
+    }
+    Ok(PublicationRows {
+        head,
+        flags: query_oid(c, v, &PUBLICATION_FLAGS_SQL, oid).await?,
+        tables: query_oid(c, v, &PUBLICATION_TABLES_SQL, oid).await?,
+        schemas: query_oid(c, v, &PUBLICATION_SCHEMAS_SQL, oid).await?,
+    })
+}
+
+async fn load_publication(mgr: &ConnectionManager, server: Uuid, db: u32, oid: u32) -> Result<ObjectDef> {
+    let rows = mgr
+        .run(server, Target::Database(db), move |c| async move { fetch_publication(&c.client, PgVersion(c.version_num()), oid).await })
+        .await?;
+    parse_publication(rows)
+}
+
+/// Publication yükleyicisi (Karar 5, 16). Normalleştirme: sahip `Some`; `publish` bayrakları (PG 10'da
+/// `truncate = false`); `via_partition_root` PG < 13'te `false`; `publish_generated_columns` PG 18+'da her zaman `Some`
+/// (`n` → `Excluded`, `s` → `Stored`), altında `None`; tablolar `pg_publication_rel` satırları (şema, ad sırası;
+/// kalıtım çocukları kendi satırlarıyla), kolonlar `attnum` sırası, süzgeç `pg_get_expr` metni; şemalar ad sırası;
+/// boş yorum `None`. `unsupported` (R5; doluysa `editable = false`): `EXTENSION e (eklentiye ait)`, bilinmeyen
+/// `pubgencols` (`publish_generated_columns değeri`), geçersiz UTF-8 (tablo/şema adları dahil).
+fn parse_publication(rows: PublicationRows) -> Result<ObjectDef> {
+    let PublicationRows { head, flags, tables, schemas } = rows;
+    let h = head.first().ok_or_else(|| not_found("publication"))?;
+    let f = flags.first().ok_or_else(|| not_found("publication"))?;
+    let mut unsupported = vec![];
+    note_extension(h, &mut unsupported);
+    let publish_generated_columns = match lossy_opt(f, "gencols").as_deref() {
+        None => None,
+        Some("n") => Some(PublishGeneratedColumns::Excluded),
+        Some("s") => Some(PublishGeneratedColumns::Stored),
+        // Değer gerekçeye yazılmaz; salt okunur (bilinmeyen değerle SET farkı hesaplanamaz).
+        Some(_) => {
+            unsupported.push("publish_generated_columns değeri".to_string());
+            Some(PublishGeneratedColumns::Excluded)
+        }
+    };
+    let table_list = tables
+        .iter()
+        .map(|t| PublicationTable {
+            schema: lossy(t, "schema"),
+            name: lossy(t, "name"),
+            columns: t
+                .get::<_, Option<Vec<Option<PgText>>>>("columns")
+                .map(|v| v.into_iter().map(|c| c.map(PgText::into_lossy).unwrap_or_default()).collect()),
+            row_filter: lossy_opt(t, "row_filter"),
+        })
+        .collect();
+    note_invalid_utf8(&[&head, &flags, &tables, &schemas], &mut unsupported);
+    Ok(ObjectDef::Publication(PublicationDef {
+        name: lossy(h, "name"),
+        owner: lossy_opt(h, "owner"),
+        all_tables: h.get("all_tables"),
+        tables: table_list,
+        schemas: schemas.iter().map(|s| lossy(s, "name")).collect(),
+        publish: PublishOps { insert: h.get("ins"), update: h.get("upd"), delete: h.get("del"), truncate: f.get("trunc") },
+        via_partition_root: f.get("via_root"),
+        publish_generated_columns,
+        comment: comment_of(h),
+        editable: unsupported.is_empty(),
+        unsupported,
+    }))
+}
+
+/// `(pg_subscription sütunu, SELECT ifadesi)` (Plan 38 `SUB_EXPRS` ile aynı sütunlar): sorgu yalnız sunucuda var
+/// olan ve okunabilen sütunlardan kurulur (sürüm farkı ve sütun yetkisi aynı yoldan çözülür).
+const SUB_EXPRS: &[(&str, &str)] = &[
+    ("subname", "s.subname::text AS name"),
+    ("subowner", "pg_get_userbyid(s.subowner)::text AS owner"),
+    ("subenabled", "s.subenabled AS enabled"),
+    ("subpublications", "ARRAY(SELECT u.x::text FROM unnest(s.subpublications) WITH ORDINALITY u(x, n) ORDER BY u.n) AS publications"),
+    ("subslotname", "s.subslotname::text AS slot_name"),
+    ("subsynccommit", "s.subsynccommit::text AS sync_commit"),
+    ("subbinary", "s.subbinary AS bin"),
+    ("substream", "s.substream::text AS streaming"),
+    ("subtwophasestate", "s.subtwophasestate::text AS two_phase"),
+    ("subdisableonerr", "s.subdisableonerr AS disable_on_error"),
+    ("suborigin", "s.suborigin::text AS origin"),
+    ("subpasswordrequired", "s.subpasswordrequired AS password_required"),
+    ("subrunasowner", "s.subrunasowner AS run_as_owner"),
+    ("subfailover", "s.subfailover AS failover"),
+    ("subconninfo", "s.subconninfo AS conninfo"),
+];
+
+/// Okunamazsa abonelik bütünüyle "yetki gerekir" olan sütunlar (Plan 38 `SUB_REQUIRED` + `subsynccommit`).
+const SUB_REQUIRED: [&str; 6] = ["subname", "subowner", "subenabled", "subpublications", "subslotname", "subsynccommit"];
+
+/// Sürümün modellediği seçenek sütunları ve ilk sürümleri: sütun var ama okunamıyorsa tanım salt okunurdur.
+const SUB_OPTION_COLUMNS: [(&str, u32); 8] = [
+    ("subbinary", 140000),
+    ("substream", 140000),
+    ("subtwophasestate", 150000),
+    ("subdisableonerr", 150000),
+    ("suborigin", 160000),
+    ("subpasswordrequired", 160000),
+    ("subrunasowner", 160000),
+    ("subfailover", 170000),
+];
+
+/// Aboneliği oid'iyle seçen süzgeç (`pg_subscription.oid` okunabiliyorsa).
+const SUB_BY_OID: &str = "s.oid = $1";
+/// 42501 yedeği (Plan 38 `SUB_BY_STATS`): `pg_stat_subscription`'daki adla; ad başka veritabanında da varsa eşleşme yok.
+const SUB_BY_STATS: &str = "s.subname = (SELECT x.subname FROM pg_catalog.pg_stat_subscription x WHERE x.subid = $1 GROUP BY x.subname) \
+     AND (SELECT count(DISTINCT y.subid) FROM pg_catalog.pg_stat_subscription y WHERE y.subname = s.subname) = 1";
+
+enum SubscriptionRows {
+    /// Zorunlu sütun okunamıyor ya da oid ve yedek süzgeç 42501.
+    Denied,
+    Found { version_num: u32, readable: Vec<String>, rows: Vec<Row> },
+}
+
+/// Tek `mgr.run` içinde (otomatik commit kipi: 42501 bağlantıyı bozmaz) okunabilir sütunlar, sonra oid süzgeci,
+/// 42501'de `pg_stat_subscription` yedeği. Her zaman bağlı veritabanına süzülür.
+async fn fetch_subscription(c: &Client, version_num: u32, oid: u32) -> QueryResult<SubscriptionRows> {
+    let readable: Vec<String> = c.query(SUBSCRIPTION_COLUMNS_SQL, &[]).await?.iter().map(|r| lossy(r, "col")).collect();
+    let can_read = |col: &str| readable.iter().any(|r| r == col);
+    if SUB_REQUIRED.iter().any(|c| !can_read(c)) {
+        return Ok(SubscriptionRows::Denied);
+    }
+    let exprs: Vec<&str> = SUB_EXPRS.iter().filter(|(col, _)| can_read(col)).map(|(_, e)| *e).collect();
+    // Yorum veritabanına özgü `pg_description`'dadır (COMMENT ON SUBSCRIPTION paylaşılan katalog kullanmaz).
+    let sql = |filter: &str| {
+        format!(
+            "SELECT obj_description($1::oid, 'pg_subscription') AS comment, {} FROM pg_catalog.pg_subscription s \
+             WHERE s.subdbid = (SELECT d.oid FROM pg_catalog.pg_database d WHERE d.datname = current_database()) AND {filter}",
+            exprs.join(", ")
+        )
+    };
+    let params: [&(dyn ToSql + Sync); 1] = [&oid];
+    let denied = |e: &tokio_postgres::Error| e.code() == Some(&tokio_postgres::error::SqlState::INSUFFICIENT_PRIVILEGE);
+    // PG 10–11'de `oid` sistem sütunudur ve kısıtlı rolde okunamaz → 42501 → ad yedeği.
+    let rows = match c.query(&sql(SUB_BY_OID), &params).await {
+        Err(e) if denied(&e) => match c.query(&sql(SUB_BY_STATS), &params).await {
+            Err(e) if denied(&e) => return Ok(SubscriptionRows::Denied),
+            r => r?,
+        },
+        r => r?,
+    };
+    Ok(SubscriptionRows::Found { version_num, readable, rows })
+}
+
+async fn load_subscription(mgr: &ConnectionManager, server: Uuid, db: u32, oid: u32) -> Result<ObjectDef> {
+    let rows = mgr
+        .run(server, Target::Database(db), move |c| async move { fetch_subscription(&c.client, c.version_num(), oid).await })
+        .await?;
+    parse_subscription(rows)
+}
+
+fn has_column(r: &Row, name: &str) -> bool {
+    r.columns().iter().any(|c| c.name() == name)
+}
+
+/// Okunan bool seçenek; sütun yoksa (sürüm ya da yetki) `default`.
+fn opt_flag(r: &Row, name: &str, default: bool) -> bool {
+    if has_column(r, name) { r.get::<_, Option<bool>>(name).unwrap_or(default) } else { default }
+}
+
+fn opt_code(r: &Row, name: &str) -> Option<String> {
+    if has_column(r, name) { lossy_opt(r, name) } else { None }
+}
+
+/// Ham `subconninfo` → (maske, `password_set`); ham baytlar ve ara kopya hemen sıfırlanır (en iyi çaba; sürücünün
+/// satır arabelleği kapsam dışıdır, satırlar yükleyici dönünce bırakılır). Sütun yoksa (yetki) `(None, None)`.
+fn conninfo_state(r: &Row) -> (Option<String>, Option<bool>) {
+    if !has_column(r, "conninfo") {
+        return (None, None);
+    }
+    let Some(PgText(raw)) = r.get::<_, Option<PgText>>("conninfo") else { return (None, None) };
+    let (masked, password_set) = match String::from_utf8(raw) {
+        Ok(s) => {
+            let state = pgt_catalog::mask::conninfo_mask_state(&s);
+            crate::secret::zero(s);
+            state
+        }
+        Err(e) => {
+            let mut bytes = e.into_bytes();
+            let lossy = String::from_utf8_lossy(&bytes).into_owned();
+            bytes.fill(0);
+            std::hint::black_box(&bytes);
+            let state = pgt_catalog::mask::conninfo_mask_state(&lossy);
+            crate::secret::zero(lossy);
+            state
+        }
+    };
+    (Some(masked), password_set)
+}
+
+/// Subscription yükleyicisi (Karar 10, 16). Normalleştirme: `connection = keep`; `connection_masked`/`password_set`
+/// yalnız `conninfo_mask_state` çıktısı (`subconninfo` okunamıyorsa ikisi `None`, tanım yine düzenlenebilir);
+/// `slot_name` NULL → `None` + `no_slot = true`, aksi gerçek ad; `create_slot = copy_data = connect = true`;
+/// desteklemeyen sürümdeki alanlar PG varsayılanı; yayınlar dizi sırası; `refresh_publication = None`.
+/// `unsupported` (R5): okunamayan seçenek sütunu, bilinmeyen `synchronous_commit`/`streaming`/`two_phase`/`origin`
+/// değeri (değer yazılmaz), geçersiz UTF-8.
+fn parse_subscription(rows: SubscriptionRows) -> Result<ObjectDef> {
+    let SubscriptionRows::Found { version_num, readable, rows } = rows else {
+        return Err(Error::Invalid(SUBSCRIPTION_PRIVILEGE_MSG.to_string()));
+    };
+    let r = rows.first().ok_or_else(|| not_found("subscription"))?;
+    let mut unsupported = vec![];
+    if SUB_OPTION_COLUMNS.iter().any(|(col, min)| version_num >= *min && !readable.iter().any(|c| c == col)) {
+        unsupported.push(SUB_OPTIONS_UNREADABLE_REASON.to_string());
+    }
+    let synchronous_commit = match lossy(r, "sync_commit").as_str() {
+        "off" => SubSyncCommit::Off,
+        "local" => SubSyncCommit::Local,
+        "remote_write" => SubSyncCommit::RemoteWrite,
+        "remote_apply" => SubSyncCommit::RemoteApply,
+        "on" => SubSyncCommit::On,
+        _ => {
+            unsupported.push("synchronous_commit değeri".to_string());
+            SubSyncCommit::Off
+        }
+    };
+    // `substream`: PG 14–15 bool (`true`/`false`), PG 16+ char (`f`/`t`/`p`).
+    let streaming = match opt_code(r, "streaming").as_deref() {
+        None | Some("f" | "false") => SubStreaming::Off,
+        Some("t" | "true") => SubStreaming::On,
+        Some("p") => SubStreaming::Parallel,
+        Some(_) => {
+            unsupported.push("streaming değeri".to_string());
+            SubStreaming::Off
+        }
+    };
+    // `subtwophasestate`: `d` devre dışı, `p` beklemede, `e` etkin.
+    let two_phase = match opt_code(r, "two_phase").as_deref() {
+        None | Some("d") => false,
+        Some("p" | "e") => true,
+        Some(_) => {
+            unsupported.push("two_phase değeri".to_string());
+            false
+        }
+    };
+    let origin = match opt_code(r, "origin").as_deref() {
+        None | Some("any") => SubOrigin::Any,
+        Some("none") => SubOrigin::LocalOnly,
+        Some(_) => {
+            unsupported.push("origin değeri".to_string());
+            SubOrigin::Any
+        }
+    };
+    let slot_name = lossy_opt(r, "slot_name");
+    // `conninfo` geçersiz UTF-8 olsa da salt okunur yapmaz: maske kayıplı dizgeden üretilir, ham baytlar sıfırlanır
+    // (`conninfo_state`); diğer metin sütunları (ad, sahip, yayınlar, slot) yine sınanır.
+    let (connection_masked, password_set) = conninfo_state(r);
+    note_invalid_utf8_except(&[&rows], &["conninfo"], &mut unsupported);
+    Ok(ObjectDef::Subscription(SubscriptionDef {
+        name: lossy(r, "name"),
+        owner: lossy_opt(r, "owner"),
+        connection: PasswordChange::Keep,
+        connection_masked,
+        password_set,
+        publications: lossy_vec(r, "publications"),
+        enabled: r.get("enabled"),
+        no_slot: slot_name.is_none(),
+        slot_name,
+        create_slot: true,
+        copy_data: true,
+        connect: true,
+        synchronous_commit,
+        binary: opt_flag(r, "bin", false),
+        streaming,
+        two_phase,
+        disable_on_error: opt_flag(r, "disable_on_error", false),
+        origin,
+        password_required: opt_flag(r, "password_required", true),
+        run_as_owner: opt_flag(r, "run_as_owner", false),
+        failover: opt_flag(r, "failover", false),
+        comment: comment_of(r),
+        editable: unsupported.is_empty(),
+        unsupported,
+        refresh_publication: None,
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2118,6 +2452,8 @@ mod tests {
             ObjectKind::ForeignServer,
             ObjectKind::UserMapping,
             ObjectKind::ForeignTable,
+            ObjectKind::Publication,
+            ObjectKind::Subscription,
         ];
         for k in scoped {
             assert!(in_scope(k).is_ok(), "{k:?}");

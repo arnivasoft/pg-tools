@@ -67,6 +67,8 @@ const KIND_LABELS: Record<ObjectKind, string> = {
   foreign_server: "Foreign Server",
   user_mapping: "User Mapping",
   foreign_table: "Foreign Table",
+  publication: "Publication",
+  subscription: "Subscription",
 };
 export function kindLabel(kind: ObjectKind): string {
   return KIND_LABELS[kind];

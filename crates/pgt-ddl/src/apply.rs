@@ -343,7 +343,8 @@ impl Drop for Registration<'_> {
 #[derive(Debug)]
 pub(crate) enum RunResult {
     Done,
-    /// `outcome_unknown`: COMMIT yanıtı alınamadı (G/Ç hatası); blok kalıcılaşmış olabilir.
+    /// `outcome_unknown`: COMMIT ya da transaction dışı ifadenin yanıtı alınamadı (G/Ç hatası); blok ya da ifade
+    /// kalıcılaşmış olabilir.
     Failed { failed_index: u32, committed: u32, error: Error, outcome_unknown: bool, position: Option<u32> },
 }
 
@@ -386,6 +387,14 @@ pub(crate) async fn rollback(client: &Client) {
     }
 }
 
+/// Transaction dışı ifadenin hatası. SQLSTATE'siz hata (G/Ç, ifade sırasında kopan bağlantı) sonucu belirsiz kılar:
+/// ifade (ör. `CREATE DATABASE`, slotlu `CREATE SUBSCRIPTION`) sunucuda tamamlanmış olabilir → `outcome_unknown`
+/// (COMMIT yanıtsızlığıyla aynı yük ve ipucu). İptal hatası SQLSTATE taşır (57014), belirsiz sayılmaz.
+fn non_tx_failure(failed_index: u32, committed: u32, error: Error, position: Option<u32>) -> RunResult {
+    let outcome_unknown = sqlstate(&error).is_none();
+    RunResult::Failed { failed_index, committed, error, outcome_unknown, position }
+}
+
 /// İfadeleri blok blok çalıştırır. `committed`: hatadan önce kalıcılaşan ifade sayısı (önceki bloklar ve
 /// transaction dışı ifadeler); hatalı blok tümüyle geri alınır.
 pub(crate) async fn run_statements(client: &Client, statements: &[ExecStatement<'_>], reg: &Registration<'_>) -> RunResult {
@@ -402,7 +411,7 @@ pub(crate) async fn run_statements(client: &Client, statements: &[ExecStatement<
             }
             if let Err(e) = client.batch_execute(statements[i].text()).await {
                 let (error, position) = statement_error_at(e, reg, statements[i].redacted);
-                return RunResult::Failed { failed_index: idx(i), committed, error, outcome_unknown: false, position };
+                return non_tx_failure(idx(i), committed, error, position);
             }
             committed += 1;
             i += 1;
@@ -561,6 +570,20 @@ mod tests {
         assert_eq!(p.hint.as_deref(), Some(OUTCOME_UNKNOWN_HINT));
         assert!(OUTCOME_UNKNOWN_HINT.contains("belirsiz"));
         assert_eq!(p.code, "query");
+    }
+
+    #[test]
+    fn non_tx_failure_without_sqlstate_is_outcome_unknown() {
+        // İfade sırasında kopan bağlantı (SQLSTATE yok): sonuç belirsiz; sunucu hatası ve iptal belli.
+        let io = Error::Query { sqlstate: None, message: "connection closed".into(), detail: None, hint: None };
+        let RunResult::Failed { failed_index, committed, outcome_unknown, position, .. } = non_tx_failure(2, 1, io, None) else {
+            panic!("Failed beklenir")
+        };
+        assert_eq!((failed_index, committed, outcome_unknown, position), (2, 1, true, None));
+        for e in [q("42501", "permission denied"), cancelled_error()] {
+            let RunResult::Failed { outcome_unknown, position, .. } = non_tx_failure(0, 0, e, Some(5)) else { panic!("Failed beklenir") };
+            assert_eq!((outcome_unknown, position), (false, Some(5)));
+        }
     }
 
     #[test]

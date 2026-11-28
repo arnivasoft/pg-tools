@@ -1045,6 +1045,7 @@ async fn gates_body(ts: TestServer) {
         cascade,
         force: false,
         concurrently: false,
+        keep_slot: false,
     };
 
     // Kilitli sunucu: dört tür `locked` (önizleme serbest).

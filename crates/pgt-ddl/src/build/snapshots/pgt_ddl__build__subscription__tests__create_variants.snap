@@ -1,0 +1,67 @@
+---
+source: crates/pgt-ddl/src/build/subscription.rs
+expression: out
+---
+# connect = false + slot yok (PG 170000)
+[Safe] CREATE SUBSCRIPTION s CONNECTION '********' PUBLICATION p1, p2 WITH (connect = false, slot_name = NONE)  -- Gizli değer; uygulamada girilen değer kullanılır.
+WARN: Değer sunucuya düz metin olarak gider; sunucu günlüğüne (log_statement) ve pg_stat_statements'a düşebilir.
+
+# önceden açılmış slot (PG 180000)
+[Safe] CREATE SUBSCRIPTION s CONNECTION '********' PUBLICATION p WITH (create_slot = false, copy_data = false, slot_name = 'pgt_slot', synchronous_commit = 'local', streaming = false)  -- Gizli değer; uygulamada girilen değer kullanılır.
+WARN: Değer sunucuya düz metin olarak gider; sunucu günlüğüne (log_statement) ve pg_stat_statements'a düşebilir.
+
+# varsayılanlar (slot oluşturur) (PG 170000)
+[Safe non-tx] CREATE SUBSCRIPTION s CONNECTION '********' PUBLICATION p  -- Gizli değer; uygulamada girilen değer kullanılır.
+WARN: Değer sunucuya düz metin olarak gider; sunucu günlüğüne (log_statement) ve pg_stat_statements'a düşebilir.
+WARN: Yayıncı aynı PostgreSQL kümesindeyse slot oluşturma askıda kalır; slotu yayıncıda önceden oluşturup 'Slot oluştur'u kapatın.
+
+# slot yok + connect (PG 170000)
+[Safe] CREATE SUBSCRIPTION s CONNECTION '********' PUBLICATION p WITH (enabled = false, create_slot = false, slot_name = NONE)  -- Gizli değer; uygulamada girilen değer kullanılır.
+WARN: Değer sunucuya düz metin olarak gider; sunucu günlüğüne (log_statement) ve pg_stat_statements'a düşebilir.
+
+# PG 17 tüm seçenekler (PG 170000)
+[Safe non-tx] CREATE SUBSCRIPTION s CONNECTION '********' PUBLICATION p WITH (binary = true, streaming = true, two_phase = true, disable_on_error = true, origin = 'none', password_required = false, run_as_owner = true, failover = true)  -- Gizli değer; uygulamada girilen değer kullanılır.
+WARN: Değer sunucuya düz metin olarak gider; sunucu günlüğüne (log_statement) ve pg_stat_statements'a düşebilir.
+WARN: Yayıncı aynı PostgreSQL kümesindeyse slot oluşturma askıda kalır; slotu yayıncıda önceden oluşturup 'Slot oluştur'u kapatın.
+
+# PG 18 parallel varsayılan (PG 180000)
+[Safe non-tx] CREATE SUBSCRIPTION s CONNECTION '********' PUBLICATION p  -- Gizli değer; uygulamada girilen değer kullanılır.
+WARN: Değer sunucuya düz metin olarak gider; sunucu günlüğüne (log_statement) ve pg_stat_statements'a düşebilir.
+WARN: Yayıncı aynı PostgreSQL kümesindeyse slot oluşturma askıda kalır; slotu yayıncıda önceden oluşturup 'Slot oluştur'u kapatın.
+
+# PG 18 off (PG 180000)
+[Safe non-tx] CREATE SUBSCRIPTION s CONNECTION '********' PUBLICATION p WITH (streaming = false)  -- Gizli değer; uygulamada girilen değer kullanılır.
+WARN: Değer sunucuya düz metin olarak gider; sunucu günlüğüne (log_statement) ve pg_stat_statements'a düşebilir.
+WARN: Yayıncı aynı PostgreSQL kümesindeyse slot oluşturma askıda kalır; slotu yayıncıda önceden oluşturup 'Slot oluştur'u kapatın.
+
+# PG 16 off (PG 160000)
+[Safe non-tx] CREATE SUBSCRIPTION s CONNECTION '********' PUBLICATION p  -- Gizli değer; uygulamada girilen değer kullanılır.
+WARN: Değer sunucuya düz metin olarak gider; sunucu günlüğüne (log_statement) ve pg_stat_statements'a düşebilir.
+WARN: Yayıncı aynı PostgreSQL kümesindeyse slot oluşturma askıda kalır; slotu yayıncıda önceden oluşturup 'Slot oluştur'u kapatın.
+
+# PG 16 parallel (PG 160000)
+[Safe non-tx] CREATE SUBSCRIPTION s CONNECTION '********' PUBLICATION p WITH (streaming = parallel)  -- Gizli değer; uygulamada girilen değer kullanılır.
+WARN: Değer sunucuya düz metin olarak gider; sunucu günlüğüne (log_statement) ve pg_stat_statements'a düşebilir.
+WARN: Yayıncı aynı PostgreSQL kümesindeyse slot oluşturma askıda kalır; slotu yayıncıda önceden oluşturup 'Slot oluştur'u kapatın.
+
+# PG 10 varsayılanlar (PG 100000)
+[Safe non-tx] CREATE SUBSCRIPTION s CONNECTION '********' PUBLICATION p  -- Gizli değer; uygulamada girilen değer kullanılır.
+WARN: Değer sunucuya düz metin olarak gider; sunucu günlüğüne (log_statement) ve pg_stat_statements'a düşebilir.
+WARN: Yayıncı aynı PostgreSQL kümesindeyse slot oluşturma askıda kalır; slotu yayıncıda önceden oluşturup 'Slot oluştur'u kapatın.
+
+# yorum + sahip (PG 170000)
+[Safe] CREATE SUBSCRIPTION s CONNECTION '********' PUBLICATION p WITH (create_slot = false)  -- Gizli değer; uygulamada girilen değer kullanılır.
+[Safe] COMMENT ON SUBSCRIPTION s IS 'it''s'
+[Safe] ALTER SUBSCRIPTION s OWNER TO "Bob Sahip"
+WARN: Değer sunucuya düz metin olarak gider; sunucu günlüğüne (log_statement) ve pg_stat_statements'a düşebilir.
+
+# boş yorum (PG 170000)
+[Safe] CREATE SUBSCRIPTION s CONNECTION '********' PUBLICATION p WITH (create_slot = false)  -- Gizli değer; uygulamada girilen değer kullanılır.
+WARN: Değer sunucuya düz metin olarak gider; sunucu günlüğüne (log_statement) ve pg_stat_statements'a düşebilir.
+
+# hostile adlar (PG 170000)
+[Safe non-tx] CREATE SUBSCRIPTION "s""; DROP SUBSCRIPTION x; --" CONNECTION '********' PUBLICATION "p'1", "p;""x"  -- Gizli değer; uygulamada girilen değer kullanılır.
+[Safe] COMMENT ON SUBSCRIPTION "s""; DROP SUBSCRIPTION x; --" IS '''); DROP TABLE t; --'
+[Safe] ALTER SUBSCRIPTION "s""; DROP SUBSCRIPTION x; --" OWNER TO "o;"""
+WARN: Değer sunucuya düz metin olarak gider; sunucu günlüğüne (log_statement) ve pg_stat_statements'a düşebilir.
+WARN: Yayıncı aynı PostgreSQL kümesindeyse slot oluşturma askıda kalır; slotu yayıncıda önceden oluşturup 'Slot oluştur'u kapatın.
