@@ -2691,6 +2691,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "pgt-csv"
+version = "0.1.0"
+dependencies = [
+ "futures-util",
+ "insta",
+ "pgt-core",
+ "pgt-ddl",
+ "pgt-query",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tokio-postgres",
+ "tracing",
+ "ts-rs",
+ "uuid",
+]
+
+[[package]]
 name = "pgt-dash"
 version = "0.1.0"
 dependencies = [

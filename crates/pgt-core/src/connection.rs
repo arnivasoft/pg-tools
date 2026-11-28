@@ -43,6 +43,10 @@ const DASHBOARD_APPLICATION_NAME: &str = "pg-tools dash";
 const DDL_APPLICATION_NAME: &str = "pg-tools ddl";
 /// Veri düzenleyici uygulama oturumunun `application_name`'i: `pg_stat_activity`'de satır yazımları ayırt edilsin.
 const DATA_APPLICATION_NAME: &str = "pg-tools data";
+/// CSV içe/dışa aktarma oturumunun `application_name`'i: `pg_stat_activity`'de toplu yüklemeler ayırt edilsin.
+const TRANSFER_APPLICATION_NAME: &str = "pg-tools csv";
+/// `Transfer` profilinin `lock_timeout` üst sınırı (ms; 10 dk). CSV spec §3.7 aralığı 0–600000'dir.
+pub const MAX_TRANSFER_LOCK_TIMEOUT_MS: u32 = 600_000;
 
 /// Oturum ayarları profili.
 /// - `Catalog`: havuzdaki salt okunur katalog oturumu (`SESSION_OPTIONS`/`SESSION_SETS`, 30 sn, `search_path=pg_catalog`).
@@ -58,6 +62,10 @@ const DATA_APPLICATION_NAME: &str = "pg-tools data";
 ///   `MAX_STATEMENT_TIMEOUT_MS`). `search_path` verilmez: tanımlayıcılar şema ile nitelenerek üretilir.
 /// - `Data`: veri düzenleyicinin satır yazma oturumu; ayarları ve doğrulaması `Ddl` ile **aynı**, yalnızca
 ///   `application_name` farklı (`pg-tools data`).
+/// - `Transfer`: CSV içe/dışa aktarmanın ayrı (havuzsuz) oturumu (`pg-tools csv`): `statement_timeout = 0`,
+///   `lock_timeout` çağrıdan (en fazla `MAX_TRANSFER_LOCK_TIMEOUT_MS`), `standard_conforming_strings = on`.
+///   `read_only = true` (yalnız dışa aktarma) çıktıyı sabitleyen dört ayarı da taşır: `DateStyle = ISO`,
+///   `IntervalStyle = postgres`, `extra_float_digits = 3`, `bytea_output = hex`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SessionProfile {
     Catalog,
@@ -65,6 +73,7 @@ pub enum SessionProfile {
     Dashboard,
     Ddl { lock_timeout_ms: u32 },
     Data { lock_timeout_ms: u32 },
+    Transfer { read_only: bool, lock_timeout_ms: u32 },
 }
 
 impl SessionProfile {
@@ -75,6 +84,7 @@ impl SessionProfile {
             SessionProfile::Dashboard => DASHBOARD_APPLICATION_NAME,
             SessionProfile::Ddl { .. } => DDL_APPLICATION_NAME,
             SessionProfile::Data { .. } => DATA_APPLICATION_NAME,
+            SessionProfile::Transfer { .. } => TRANSFER_APPLICATION_NAME,
         }
     }
 }
@@ -97,6 +107,16 @@ fn profile_session_options(profile: SessionProfile) -> Cow<'static, str> {
         SessionProfile::Ddl { lock_timeout_ms } | SessionProfile::Data { lock_timeout_ms } => Cow::Owned(format!(
             "-c default_transaction_read_only=off -c statement_timeout=0 -c lock_timeout={lock_timeout_ms} -c standard_conforming_strings=on"
         )),
+        SessionProfile::Transfer { read_only, lock_timeout_ms } => {
+            let mut s = format!(
+                "-c default_transaction_read_only={} -c statement_timeout=0 -c lock_timeout={lock_timeout_ms} -c standard_conforming_strings=on",
+                on_off(read_only)
+            );
+            if read_only {
+                s.push_str(" -c DateStyle=ISO -c IntervalStyle=postgres -c extra_float_digits=3 -c bytea_output=hex");
+            }
+            Cow::Owned(s)
+        }
     }
 }
 
@@ -120,6 +140,24 @@ fn profile_session_sets(profile: SessionProfile) -> Vec<Cow<'static, str>> {
             // Üreticiler/tarayıcı `\` kaçışını yalnızca E'…' için varsayar; oturum bunu sabitler.
             Cow::Borrowed("SET standard_conforming_strings = on"),
         ],
+        SessionProfile::Transfer { read_only, lock_timeout_ms } => {
+            let mut sets = vec![
+                Cow::Owned(format!("SET default_transaction_read_only = {}", on_off(read_only))),
+                Cow::Borrowed("SET statement_timeout = 0"),
+                Cow::Owned(format!("SET lock_timeout = {lock_timeout_ms}")),
+                Cow::Borrowed("SET standard_conforming_strings = on"),
+            ];
+            if read_only {
+                // Dışa aktarma çıktısı oturum/rol ayarlarından bağımsız olsun (içe aktarmayla gidiş-dönüş).
+                sets.extend([
+                    Cow::Borrowed("SET DateStyle = ISO"),
+                    Cow::Borrowed("SET IntervalStyle = postgres"),
+                    Cow::Borrowed("SET extra_float_digits = 3"),
+                    Cow::Borrowed("SET bytea_output = hex"),
+                ]);
+            }
+            sets
+        }
     }
 }
 
@@ -462,6 +500,9 @@ fn validate_profile(profile: SessionProfile) -> Result<()> {
         {
             Err(Error::Invalid("lock_timeout en fazla 2147483647 ms olabilir.".into()))
         }
+        SessionProfile::Transfer { lock_timeout_ms, .. } if lock_timeout_ms > MAX_TRANSFER_LOCK_TIMEOUT_MS => {
+            Err(Error::Invalid("lock_timeout en fazla 600000 ms olabilir.".into()))
+        }
         _ => Ok(()),
     }
 }
@@ -641,6 +682,10 @@ fn settings_ok_for(profile: SessionProfile, read_only: &str, statement_timeout: 
         // `lock_timeout` doğrulanmaz (Dashboard ile aynı gerekçe): `statement_timeout = 0` denetimi yeterli sinyaldir.
         SessionProfile::Ddl { .. } | SessionProfile::Data { .. } => {
             read_only.trim() == "off" && timeout_ms(statement_timeout) == Some(0)
+        }
+        // `Transfer`: istenen salt okunurluk ve süre sınırsız; diğer ayarlar aynı gerekçeyle doğrulanmaz.
+        SessionProfile::Transfer { read_only: want_read_only, .. } => {
+            read_only.trim() == on_off(want_read_only) && timeout_ms(statement_timeout) == Some(0)
         }
     }
 }
@@ -1180,6 +1225,71 @@ mod tests {
         assert!(settings_ok_for(p, "off", "0", "public"));
         assert!(!settings_ok_for(p, "on", "0", "public"));
         assert!(!settings_ok_for(p, "off", "30s", "public"));
+    }
+
+    const T_RW: SessionProfile = SessionProfile::Transfer { read_only: false, lock_timeout_ms: 5000 };
+    const T_RO: SessionProfile = SessionProfile::Transfer { read_only: true, lock_timeout_ms: 5000 };
+    /// Yalnız dışa aktarma (`read_only = true`) oturumunun ek ayarları.
+    const EXPORT_EXTRA: [(&str, &str); 4] =
+        [("DateStyle", "ISO"), ("IntervalStyle", "postgres"), ("extra_float_digits", "3"), ("bytea_output", "hex")];
+
+    #[test]
+    fn transfer_profile_options() {
+        let rw = profile_session_options(T_RW);
+        assert!(rw.contains("default_transaction_read_only=off"), "{rw}");
+        assert!(rw.contains("statement_timeout=0"));
+        assert!(rw.contains("lock_timeout=5000"));
+        assert!(rw.contains("standard_conforming_strings=on"));
+        assert!(!rw.contains("DateStyle"));
+        assert!(!rw.contains("search_path"));
+        let ro = profile_session_options(T_RO);
+        assert!(ro.contains("default_transaction_read_only=on"), "{ro}");
+        for (k, v) in EXPORT_EXTRA {
+            assert!(ro.contains(&format!("-c {k}={v}")), "{k}");
+            assert!(!rw.contains(k), "{k}");
+        }
+        assert_eq!(T_RW.application_name(), "pg-tools csv");
+        assert_eq!(T_RO.application_name(), "pg-tools csv");
+    }
+
+    /// `SET` yedeği `options` ile aynı ayarları aynı değerlerle ve aynı sırayla taşır (iki kip için).
+    #[test]
+    fn transfer_profile_sets_match_options() {
+        for p in [T_RW, T_RO, SessionProfile::Transfer { read_only: true, lock_timeout_ms: 0 }] {
+            let from_options: Vec<String> = profile_session_options(p)
+                .split("-c ")
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| {
+                    let (k, v) = s.split_once('=').unwrap();
+                    format!("SET {k} = {v}")
+                })
+                .collect();
+            let sets: Vec<String> = profile_session_sets(p).into_iter().map(Cow::into_owned).collect();
+            assert_eq!(from_options, sets, "{p:?}");
+        }
+        let ro_sets: Vec<String> = profile_session_sets(T_RO).into_iter().map(Cow::into_owned).collect();
+        assert_eq!(ro_sets.len(), 8);
+        assert!(ro_sets.contains(&"SET default_transaction_read_only = on".to_string()));
+        for (k, v) in EXPORT_EXTRA {
+            assert!(ro_sets.contains(&format!("SET {k} = {v}")), "{k}");
+        }
+        assert_eq!(profile_session_sets(T_RW).len(), 4);
+    }
+
+    #[test]
+    fn transfer_profile_validation_and_settings_check() {
+        assert!(validate_profile(SessionProfile::Transfer { read_only: false, lock_timeout_ms: 0 }).is_ok());
+        assert!(validate_profile(SessionProfile::Transfer { read_only: false, lock_timeout_ms: 600_000 }).is_ok());
+        let err = validate_profile(SessionProfile::Transfer { read_only: true, lock_timeout_ms: 600_001 }).unwrap_err();
+        assert!(matches!(&err, Error::Invalid(m) if m.contains("600000")), "{err:?}");
+        // Diğer profillerin sınırı değişmez.
+        assert!(validate_profile(SessionProfile::Ddl { lock_timeout_ms: 600_001 }).is_ok());
+        assert!(settings_ok_for(T_RW, "off", "0", "x"));
+        assert!(!settings_ok_for(T_RW, "on", "0", "x"));
+        assert!(settings_ok_for(T_RO, "on", "0", "x"));
+        assert!(!settings_ok_for(T_RO, "off", "0", "x"));
+        assert!(!settings_ok_for(T_RO, "on", "30s", "x"));
     }
 
     #[test]
