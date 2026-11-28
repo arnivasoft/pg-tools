@@ -9,7 +9,7 @@ import type { SchemaDef } from "../../ipc/bindings/SchemaDef";
 import type { SequenceDef } from "../../ipc/bindings/SequenceDef";
 import { addColumn, groupIssues, issuesFor, moveColumn, removeColumn, updateColumn } from "./designer-model";
 import {
-  DATABASE_PATHS, DOMAIN_PATHS, EXTENSION_PATHS, FDW_PATHS, FOREIGN_SERVER_PATHS, FOREIGN_TABLE_PATHS, FORM_PATHS, USER_MAPPING_PATHS, PARTITION_PATHS, POLICY_PATHS, TABLESPACE_PATHS, ROLE_PATHS, ROUTINE_PATHS, TRIGGER_PATHS, TYPE_PATHS, INDEX_PATHS, SCHEMA_PATHS, SEQUENCE_PATHS, TABLE_PATHS, VIEW_PATHS, MATVIEW_PATHS, asExtension, asIndex, asSchema, asSequence, btreeOnlyFields,
+  DATABASE_PATHS, DOMAIN_PATHS, EXTENSION_PATHS, FDW_PATHS, FOREIGN_SERVER_PATHS, FOREIGN_TABLE_PATHS, FORM_PATHS, PUBLICATION_PATHS, USER_MAPPING_PATHS, PARTITION_PATHS, POLICY_PATHS, TABLESPACE_PATHS, ROLE_PATHS, ROUTINE_PATHS, TRIGGER_PATHS, TYPE_PATHS, INDEX_PATHS, SCHEMA_PATHS, SEQUENCE_PATHS, TABLE_PATHS, VIEW_PATHS, MATVIEW_PATHS, asExtension, asIndex, asSchema, asSequence, btreeOnlyFields,
   columnKeyLabel, exactIssues, extensionEditPatch, extensionOptionLabel, extensionVersionNote, fillfactorEnabled,
   fillfactorFromInput, findExtension, incrementEditPatch, incrementSign, indexEditPatch, indexMethodPatch, indexReadOnlyReason,
   newIndexColumn, normalizeEmpty, normalizeTablespaceEdit, nullsFirstToSelect, orphanRowIssues, ownedByHint, restrictedControlDisabled, schemaEditPatch, sequenceSchemaPatch, tablespaceChoices,
@@ -384,8 +384,8 @@ describe("FORM_PATHS (tür → form eşlemesi)", () => {
   it("her ObjectKind için yol kümesi var", () => {
     const kinds = Object.keys(FORM_PATHS) as (keyof typeof FORM_PATHS)[];
     expect(kinds).toHaveLength(23);
-    // publication/subscription formları Plan 40b'de: o zamana kadar boş küme; diğer her tür boş olmayan küme.
-    const pending: ObjectKind[] = ["publication", "subscription"];
+    // subscription formu Plan 40b Task 5'te: o zamana kadar boş küme; diğer her tür boş olmayan küme.
+    const pending: ObjectKind[] = ["subscription"];
     expect(kinds.filter((k) => !pending.includes(k)).every((k) => FORM_PATHS[k].size > 0)).toBe(true);
     expect(pending.every((k) => FORM_PATHS[k].size === 0)).toBe(true);
     expect(FORM_PATHS.partition).toBe(PARTITION_PATHS);
@@ -592,8 +592,8 @@ describe("FORM_PATHS tam eşleme (Plan 19 Task 6: Partial yok)", () => {
     const kinds = Object.keys(all) as ObjectKind[];
     expect(kinds).toHaveLength(23);
     expect(Object.keys(FORM_PATHS).sort()).toEqual([...kinds].sort());
-    // publication/subscription formları Plan 40b'de: o zamana kadar boş küme; diğer her tür boş olmayan küme.
-    const pending: ObjectKind[] = ["publication", "subscription"];
+    // subscription formu Plan 40b Task 5'te: o zamana kadar boş küme; diğer her tür boş olmayan küme.
+    const pending: ObjectKind[] = ["subscription"];
     expect(kinds.filter((k) => !pending.includes(k)).every((k) => FORM_PATHS[k].size > 0)).toBe(true);
     expect(pending.every((k) => FORM_PATHS[k].size === 0)).toBe(true);
   });
@@ -702,5 +702,29 @@ describe("FOREIGN_TABLE_PATHS (Plan 40a Task 6)", () => {
     expect(issuesFor(g, "columns")).toEqual(["o", "t"]);
     expect(issuesFor(g, "server")).toEqual(["s"]);
     expect(g.general).toEqual(["c", "x", "p"]);
+  });
+});
+
+describe("PUBLICATION_PATHS (Plan 40b Task 4)", () => {
+  it("spec §15.2 kök anahtarları; FORM_PATHS eşlemesi", () => {
+    expect(FORM_PATHS.publication).toBe(PUBLICATION_PATHS);
+    expect([...PUBLICATION_PATHS].sort()).toEqual([
+      "allTables", "comment", "name", "object", "owner", "publish", "publishGeneratedColumns", "schemas", "tables", "viaPartitionRoot",
+    ]);
+  });
+  it("groupIssues: tables[i].*, schemas[k], publish.truncate alana; old.* ve cascade genel", () => {
+    const g = groupIssues(
+      [
+        { path: "tables[2].columns", message: "c" }, { path: "tables[0].where", message: "w" }, { path: "schemas[1]", message: "s" },
+        { path: "publish.truncate", message: "t" }, { path: "old.tables[0].name", message: "o" }, { path: "cascade", message: "x" },
+      ] as never,
+      PUBLICATION_PATHS,
+    );
+    expect(g.byPath.get("tables[2].columns")).toEqual(["c"]);
+    expect(g.byPath.get("tables[0].where")).toEqual(["w"]);
+    expect(issuesFor(g, "tables")).toEqual(["c", "w"]);
+    expect(issuesFor(g, "schemas")).toEqual(["s"]);
+    expect(issuesFor(g, "publish")).toEqual(["t"]);
+    expect(g.general).toEqual(["o", "x"]);
   });
 });

@@ -117,8 +117,14 @@ export const USER_MAPPING_PATHS: ReadonlySet<string> = new Set(["server", "role"
 export const FOREIGN_TABLE_PATHS: ReadonlySet<string> = new Set([
   "schema", "name", "owner", "server", "columns", "options", "comment", "object",
 ]);
-/** Publication / Subscription (Plan 39b): formlar Plan 40'ta; o zamana kadar boş küme. */
-export const PUBLICATION_PATHS: ReadonlySet<string> = new Set();
+/**
+ * Publication (Plan 40b Task 4; spec §15.2): kök anahtarlar; `tables` kökü `tables[i].name|columns|columns[k]|where`,
+ * `publish` kökü `publish.truncate`, `schemas` kökü `schemas[k]` alt yollarını kapsar. `old.*` genel şeride düşer.
+ */
+export const PUBLICATION_PATHS: ReadonlySet<string> = new Set([
+  "name", "owner", "allTables", "tables", "schemas", "publish", "viaPartitionRoot", "publishGeneratedColumns", "comment", "object",
+]);
+/** Subscription (Plan 39b): form Plan 40b Task 5'te; o zamana kadar boş küme. */
 export const SUBSCRIPTION_PATHS: ReadonlySet<string> = new Set();
 /** Tür → bilinen yollar (testte denetlenir; her `ObjectKind` için tanımlı). */
 export const FORM_PATHS: Record<ObjectKind, ReadonlySet<string>> = {
