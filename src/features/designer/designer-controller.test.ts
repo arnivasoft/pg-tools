@@ -23,6 +23,8 @@ import type { UserMappingDef } from "../../ipc/bindings/UserMappingDef";
 import type { Risk } from "../../ipc/bindings/Risk";
 import { createDesignerController, inspectorShouldRefresh, planRequest, type AppliedInfo, type DesignerControllerDeps } from "./designer-controller";
 import { failedText } from "./errors";
+import { secretKindOf } from "./designer-model";
+import { asSubscription, subscriptionConnectPatch, subscriptionNoSlotPatch, subscriptionRefreshPatch } from "./subscription-model";
 
 // Solid sinyalleri tarayıcı yapısından (Global Constraints: tepkisellik dersleri).
 vi.mock("solid-js", async () => await import("solid-js/dist/solid.js" as string));
@@ -1821,6 +1823,150 @@ describe("designer-controller Plan 40b: abonelik bağlantı dizgesi", () => {
     noLeak40b(s.api.ddlApply.mock.calls[0]![2]);
     for (const c of s.api.ddlPreview.mock.calls) noLeak40b(c);
     noLeak40b(s.notify.mock.calls);
+  });
+});
+
+// ---- Plan 40b Task 5: abonelik formu yamaları ve REFRESH PUBLICATION niyeti (denetleyici üzerinden)
+const asSub = (d: ObjectDef) => asSubscription(d)!;
+const refreshEdit = (on: boolean, copyData?: boolean) => (d: ObjectDef) => {
+  const x = asSubscription(d);
+  return x ? subscriptionRefreshPatch(x, on, copyData) : d;
+};
+const lastPreviewReq = (s: S) => s.api.ddlPreview.mock.calls[s.api.ddlPreview.mock.calls.length - 1]![2];
+
+describe("designer-controller Plan 40b Task 5: abonelik formu", () => {
+  it("(a) REFRESH açılınca alter isteğinin new'inde { copyData: true }, old'da yok; kapatınca anahtar yok ve dirty false", async () => {
+    const s = setup();
+    const id = await openSecretTab(s, subDef(), SUB, null, view());
+    s.ctl.edit(id, refreshEdit(true));
+    await settle();
+    const req = lastPreviewReq(s);
+    if (req.op !== "alter") throw new Error("alter bekleniyordu");
+    expect(asSub(req.new).refreshPublication).toEqual({ copyData: true });
+    expect("refreshPublication" in req.old).toBe(false);
+    expect(s.ctl.model(id)!.dirty).toBe(true);
+    s.ctl.edit(id, refreshEdit(false));
+    await settle();
+    expect(s.ctl.model(id)!.dirty).toBe(false);
+    expect("refreshPublication" in s.ctl.model(id)!.draft!).toBe(false);
+    expect(JSON.stringify(planRequest(s.ctl.model(id)!))).not.toContain("refreshPublication");
+    for (const c of s.api.ddlPreview.mock.calls) {
+      if (c[2].op === "alter") expect("refreshPublication" in c[2].old).toBe(false);
+    }
+  });
+
+  it("(b) başarılı uygulama sonrası yeniden yüklenen tanımda (ddlLoad anahtarsız) taslakta refreshPublication yok", async () => {
+    const s = setup();
+    const id = await openSecretTab(s, subDef(), SUB, null, view({ hash: "hrf" }));
+    s.ctl.edit(id, refreshEdit(true));
+    await settle();
+    expect(s.ctl.peekApplyGate(id)).toEqual({ kind: "ready" });
+    s.api.ddlApply.mockResolvedValueOnce(applied());
+    await s.ctl.apply(id);
+    await flush();
+    expect(s.api.ddlApply).toHaveBeenCalledOnce();
+    const sent = s.api.ddlApply.mock.calls[0]![2];
+    if (sent.op !== "alter") throw new Error("alter bekleniyordu");
+    expect(asSub(sent.new).refreshPublication).toEqual({ copyData: true });
+    const m = s.ctl.model(id)!;
+    expect(m.status).toBe("ready");
+    expect(m.dirty).toBe(false);
+    expect("refreshPublication" in m.draft!).toBe(false);
+    expect("refreshPublication" in m.original!).toBe(false);
+  });
+
+  it("(c) transaction dışı REFRESH ifadeli planda failed + committed: 2 → bildirim, partialChanged, needsReload", async () => {
+    const s = setup();
+    const nonTx = view({
+      statements: [
+        { sql: "ALTER SUBSCRIPTION sub DISABLE", risk: "destructive", transactional: true, note: null, redacted: false },
+        { sql: "ALTER SUBSCRIPTION sub SET (binary = true)", risk: "safe", transactional: true, note: null, redacted: false },
+        { sql: "ALTER SUBSCRIPTION sub REFRESH PUBLICATION WITH (copy_data = true)", risk: "destructive", transactional: false, note: null, redacted: false },
+      ],
+      risk: "destructive",
+      hash: "hntx",
+    });
+    const id = await openSecretTab(s, subDef(), SUB, null, nonTx);
+    s.ctl.edit(id, (d) => {
+      const x = asSubscription(d);
+      return x ? { ...subscriptionRefreshPatch(x, true), enabled: false, binary: true } : d;
+    });
+    await settle();
+    s.ctl.setConfirm(id, { checked: true });
+    const failed: ApplyOutcome = {
+      outcome: "failed", failedIndex: 2, committed: 2, sqlstate: "55000", position: null, error: err("query", "refresh failed"),
+    };
+    s.api.ddlApply.mockResolvedValueOnce(failed);
+    await s.ctl.apply(id);
+    await flush();
+    expect(s.api.ddlApply).toHaveBeenCalledOnce();
+    expect(s.notify).toHaveBeenCalledWith(tdes.apply.committed(2), "error");
+    expect(s.ctl.model(id)).toMatchObject({ gateError: tdes.gate.partialChanged, needsReload: true });
+  });
+
+  it("(d) create: ddlDefaults connection=set, secretKindOf connection; reload(force) set'i korur; kısmi create → partial, secretReady false", async () => {
+    const s = setup();
+    s.api.ddlDefaults.mockResolvedValue(subDef({ name: "yeni", connection: "set", connectionMasked: null, passwordSet: null }));
+    s.api.ddlPreview.mockResolvedValue(view({
+      statements: [{ sql: "CREATE SUBSCRIPTION yeni CONNECTION '********' PUBLICATION p", risk: "safe", transactional: false, note: null, redacted: true }],
+      hash: "hcsub2",
+    }));
+    await s.ctl.openCreate({
+      tabId: "C2", serverId: "S1", databaseOid: 5, create: { kind: "subscription", context: { schemaOid: null, tableOid: null }, preset: null },
+      refreshNodeId: "N-coll",
+    });
+    const m0 = s.ctl.model("C2")!;
+    expect(asSub(m0.draft as ObjectDef).connection).toBe("set");
+    expect(secretKindOf(m0.draft)).toBe("connection");
+    // Create niyet koruması: yeniden yükleme (varsayılanlar) niyeti yine set getirir; bağımlı alan yamaları niyete dokunmaz.
+    await s.ctl.reload("C2", { force: true });
+    expect(asSub(s.ctl.model("C2")!.draft as ObjectDef).connection).toBe("set");
+    s.ctl.edit("C2", (d) => {
+      const x = asSubscription(d);
+      return x ? { ...x, ...subscriptionConnectPatch(x, false), ...subscriptionNoSlotPatch(x, true, "create") } : d;
+    });
+    expect(asSub(s.ctl.model("C2")!.draft as ObjectDef).connection).toBe("set");
+    expect(secretKindOf(s.ctl.model("C2")!.draft)).toBe("connection");
+    s.ctl.previewNow("C2");
+    await flush();
+    s.ctl.setSecret("C2", MARK40B);
+    expect(s.ctl.secretReady("C2")).toBe(true);
+    expect(s.ctl.peekApplyGate("C2")).toEqual({ kind: "ready" });
+    s.api.ddlApply.mockResolvedValueOnce({
+      outcome: "failed", failedIndex: 1, committed: 1, sqlstate: "42501", position: null, error: err("query", "denied"), created: SUB,
+    });
+    await s.ctl.apply("C2");
+    await flush();
+    expect(s.ctl.model("C2")).toMatchObject({ mode: "create", partialCreated: SUB });
+    expect(s.ctl.peekApplyGate("C2")).toEqual({ kind: "blocked", reason: "partial" });
+    expect(s.ctl.secretReady("C2")).toBe(false);
+    noLeak40b(s.ctl.model("C2"));
+    noLeak40b(s.notify.mock.calls);
+  });
+
+  it("(e) connectionMasked / passwordSet yüklenen değerle aynen kalır; form yamaları ve gizli değer bu alanlara dokunmaz", async () => {
+    const s = setup();
+    const id = await openSecretTab(s, subDef(), SUB, "set", subRedacted());
+    const loaded = asSub(subDef());
+    s.ctl.setSecret(id, MARK40B);
+    s.ctl.edit(id, (d) => {
+      const x = asSubscription(d);
+      return x ? { ...x, ...subscriptionNoSlotPatch(x, true, "alter") } : d;
+    });
+    s.ctl.edit(id, refreshEdit(true, false));
+    s.ctl.edit(id, refreshEdit(false));
+    s.ctl.edit(id, (d) => {
+      const x = asSubscription(d);
+      return x ? { ...x, ...subscriptionNoSlotPatch(x, false, "alter") } : d;
+    });
+    await settle();
+    const draft = asSub(s.ctl.model(id)!.draft as ObjectDef);
+    expect(draft.connectionMasked).toBe(loaded.connectionMasked);
+    expect(draft.passwordSet).toBe(loaded.passwordSet);
+    expect(draft.connection).toBe("set");
+    expect(s.ctl.secretReady(id)).toBe(true);
+    noLeak40b(s.ctl.model(id));
+    for (const c of s.api.ddlPreview.mock.calls) noLeak40b(c);
   });
 });
 

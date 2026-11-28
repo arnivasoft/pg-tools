@@ -124,8 +124,15 @@ export const FOREIGN_TABLE_PATHS: ReadonlySet<string> = new Set([
 export const PUBLICATION_PATHS: ReadonlySet<string> = new Set([
   "name", "owner", "allTables", "tables", "schemas", "publish", "viaPartitionRoot", "publishGeneratedColumns", "comment", "object",
 ]);
-/** Subscription (Plan 39b): form Plan 40b Task 5'te; o zamana kadar boş küme. */
-export const SUBSCRIPTION_PATHS: ReadonlySet<string> = new Set();
+/**
+ * Subscription (Plan 40b Task 5; spec §15.2): kök anahtarlar; `publications` kökü `publications[i]` alt yollarını kapsar
+ * (çipin altında). `cascade` / `keepSlot` yalnız silme diyaloğunda (formda genel şerit); `old.*` genel şeride düşer.
+ */
+export const SUBSCRIPTION_PATHS: ReadonlySet<string> = new Set([
+  "name", "owner", "connection", "publications", "enabled", "slotName", "noSlot", "createSlot", "copyData", "connect",
+  "synchronousCommit", "binary", "streaming", "twoPhase", "disableOnError", "origin", "passwordRequired", "runAsOwner",
+  "failover", "refreshPublication", "comment", "object",
+]);
 /** Tür → bilinen yollar (testte denetlenir; her `ObjectKind` için tanımlı). */
 export const FORM_PATHS: Record<ObjectKind, ReadonlySet<string>> = {
   schema: SCHEMA_PATHS, extension: EXTENSION_PATHS, sequence: SEQUENCE_PATHS, index: INDEX_PATHS, table: TABLE_PATHS,

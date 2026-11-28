@@ -21,7 +21,7 @@ import SqlPreview from "./SqlPreview";
 const viewForm = lazy(() => import("./ViewForm"));
 // Function ve Procedure aynı parçayı paylaşır (RoutineForm-*.js; `model.kind`'e göre).
 const routineForm = lazy(() => import("./RoutineForm"));
-// Geçici koruma: Subscription formu Plan 40b Task 5'te gelir (Plan 40b'de kalkar).
+// Geçici koruma: artık hiçbir girdide kullanılmaz (Subscription formu Plan 40b Task 5'te geldi); Task 6'da silinir.
 const formMissing: Component = () => <p class="p-3 text-muted">{tdes.view.formMissing}</p>;
 const FORMS: Record<ObjectKind, FormEntry> = {
   schema: { view: lazy(() => import("./SchemaForm")), paths: FORM_PATHS.schema },
@@ -46,8 +46,7 @@ const FORMS: Record<ObjectKind, FormEntry> = {
   user_mapping: { view: lazy(() => import("./UserMappingForm")), paths: FORM_PATHS.user_mapping },
   foreign_table: { view: lazy(() => import("./ForeignTableForm")), paths: FORM_PATHS.foreign_table },
   publication: { view: lazy(() => import("./PublicationForm")), paths: FORM_PATHS.publication },
-  // Plan 39b: Subscription formu Plan 40b Task 5'te.
-  subscription: { view: formMissing, paths: FORM_PATHS.subscription },
+  subscription: { view: lazy(() => import("./SubscriptionForm")), paths: FORM_PATHS.subscription },
 };
 
 // Plan 22: yetki sekmelerinin formları (`variant !== "object"`; ayrı tembel parçalar, kendi prop tipleriyle). Hata yolları
