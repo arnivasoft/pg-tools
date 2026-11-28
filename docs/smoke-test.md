@@ -1047,7 +1047,7 @@ Elle kontrol (arayüz Plan 37 bölümünde):
 
 ## Nesne diyalogları: FDW / Server / User Mapping / Foreign Table arka ucu (Plan 39a)
 
-Bu planda yalnız arka uç vardır; diyalog ve menü Plan 40'tadır. GUI maddeleri bu yüzden `[—]` işaretlidir. Arka uç davranışı Docker matrisiyle (PG 10–18) doğrulanır (`crates/pgt-ddl/tests/fdw_roundtrip.rs`); ayrıntı `docs/testing.md` ve spec §14.
+Bu planda yalnız arka uç vardır; diyalog ve menü Plan 40a bölümündedir. GUI maddeleri bu yüzden `[—]` işaretlidir. Arka uç davranışı Docker matrisiyle (PG 10–18) doğrulanır (`crates/pgt-ddl/tests/fdw_roundtrip.rs`); ayrıntı `docs/testing.md` ve spec §14.
 
 Ön koşul (Plan 40 sonrası): Docker PG (tercihen 10, 13 ve 16+); `postgres_fdw` eklentisi; kendi FDW'niz (`NO HANDLER`) ve loopback bir server; USAGE yetkisi olmayan süper kullanıcı dışı bir rol.
 
@@ -1074,9 +1074,9 @@ Bu planda yalnız arka uç vardır; diyalog ve menü Plan 40'tadır. GUI maddele
 
 ## Nesne diyalogları: Publication / Subscription arka ucu (Plan 39b)
 
-Bu planda yalnız arka uç vardır; diyalog ve menü Plan 40'tadır. GUI maddeleri bu yüzden `[—]` işaretlidir. Arka uç davranışı Docker matrisiyle (PG 10–18) doğrulanır (`crates/pgt-ddl/tests/pub_sub_roundtrip.rs`); ayrıntı `docs/testing.md` ve spec §15.
+Bu planda yalnız arka uç vardır; diyalog ve menü Plan 40b'dedir. GUI maddeleri bu yüzden `[—]` işaretlidir. Arka uç davranışı Docker matrisiyle (PG 10–18) doğrulanır (`crates/pgt-ddl/tests/pub_sub_roundtrip.rs`); ayrıntı `docs/testing.md` ve spec §15.
 
-Ön koşul (Plan 40 sonrası): `wal_level = logical` olan iki Docker PG (yayıncı ve abone; tercihen 10, 13, 16 ve 17+); yayıncıda tablo ve yayın; süper kullanıcı olmayan bir rol.
+Ön koşul (Plan 40b sonrası): `wal_level = logical` olan iki Docker PG (yayıncı ve abone; tercihen 10, 13, 16 ve 17+); yayıncıda tablo ve yayın; süper kullanıcı olmayan bir rol.
 
 - [ ] Publication: tablo (kolon listesi ve satır süzgeci `WHERE`, PG 15+), şema (`TABLES IN SCHEMA`), `publish` işlemleri, via root ve `publish_generated_columns` (PG 18) ile oluştur; tablo ekle/çıkar, yeniden adlandır, sil. Tablolar her zaman `ONLY` ile yazılır. **[—]**
 - [ ] Publication riskleri: tablo ya da şema çıkarma, bir `publish` işlemini kapatma ve DROP Destructive onayı ister; işlem açma Safe'tir. Kolon listesi + `TABLES IN SCHEMA` birlikte ve eski sürümde (PG < 15) kolon/WHERE alan hatasıdır. **[—]**
@@ -1097,3 +1097,78 @@ Bu planda yalnız arka uç vardır; diyalog ve menü Plan 40'tadır. GUI maddele
 - Tablo eşitleme (tablesync) slotları yayıncıda kalabilir; `keepSlot` ile silmede uzak slot elle silinmelidir.
 
 Ölçümler (Plan 39b sonu): index-*.js = 126132 B, başlangıç kümesi 153805 B (değişmedi). Tam matris (PG 10–18, `-SkipPerf`, port tabanı 55600 kopyasıyla) Görev 7'de `a335f7d` üzerinde 2075 geçti / 0 başarısız; Görev 8 yalnız belge içerdiğinden yeniden koşulmadı.
+
+
+## Nesne diyalogları: FDW / Server / User Mapping / Foreign Table arayüzü (Plan 40a)
+
+Ön koşul: Docker PG 10, 13 ve 16+; `CREATE EXTENSION postgres_fdw`; kendi FDW'niz (`CREATE FOREIGN DATA WRAPPER my_fdw`, NO HANDLER); loopback server (`host 127.0.0.1`, aynı konteyner); bir süper kullanıcı ve USAGE yetkisi olmayan süper kullanıcı dışı bir rol; üretim etiketli bir sunucu bağlantısı; INHERITS'li ve CHECK'li bir foreign table. Publication/Subscription arayüzü Plan 40b'dedir. Bileşen DOM testi altyapısı yoktur (jsdom/happy-dom yok): odak, vurgu ve geri al davranışları yalnız elle doğrulanır.
+
+**Menü ve silme onayı:**
+
+- [ ] Menü: FDWs / Foreign Servers / User Mappings / Foreign Tables koleksiyonlarında "Oluştur…"; FDW, server ve foreign table düğümünde Düzenle / Yeniden adlandır / Sil; Yetkiler, Bakım ve Yedekle yok. User mapping'de Yeniden adlandır **yok**. Foreign table kolonunda yalnız Düzenle. Publications / Subscriptions'ta henüz designer eylemi yok. Kilitli sunucuda eylemler gerekçeli kapalı. **[—]**
+- [ ] Sunucu silme onayı (telafi A ile taşınan metinler): başlık "Sunucu silinsin mi?", ileti sunucu adını içerir, "Sil" kırmızı, odak "Vazgeç"te; Vazgeç/Esc silmez, Sil siler. **[—]**
+
+**FDW:**
+
+- [ ] Oluştur: NO HANDLER, `pg_catalog.postgresql_fdw_validator` seçilebilir, seçenek ekle; süper kullanıcı olmayan rolle 42501 ipucu. Lookup hatasında yalnız "(yok)" ve mevcut değer görünür. **[—]**
+- [ ] Düzenle: handler/validator değişince iki Yıkıcı not ve onay; seçenek SET/ADD/DROP tek ifade olarak planda; yeniden adlandırma sonrası sekme başlığı ve ağaç güncellenir; Explorer'dan "Yeniden adlandır" ile açılışta ad alanı odaklanır. **[—]**
+- [ ] `postgres_fdw` (eklentiye ait): gerekçe şeridi, tüm denetimler kapalı; altındaki server düzenlenebilir. **[—]**
+- [ ] Sil: CASCADE kutusu; işaretlenince önizleme yenilenir, onay sıfırlanır, DataLoss olur ve üretim sunucusunda ad yazma kapısı çıkar; bağlı server varken CASCADE'siz silme → 2BP01 Türkçe ipucu. **[—]**
+
+**Foreign Server:**
+
+- [ ] FDW altında oluştur: FDW salt okunur (`parentOid` bağlamı), tür düzenlenebilir; alter'da tür salt okunur + ipucu; sürüm boşaltma → `VERSION NULL`. **[—]**
+- [ ] Seçenekler: `password` yazınca "Parola için parola alanını kullanın." uyarısı (engellemez) ve arka uç alan hatası; `sslpassword`'lü server salt okunur gerekçeli. **[—]**
+- [ ] postgres_fdw server'ında parola: HV00D ipucu ve sabit gizli hata iletisi. Sil: CASCADE kutusu. **[—]**
+
+**User Mapping:**
+
+- [ ] PUBLIC ve rol için oluştur: rol listesinde ilk "PUBLIC (tüm roller)"; PUBLIC seçiliyken önizleme `FOR PUBLIC`, rol seçilince `FOR "rol"`; server alanı salt okunur. `user` seçeneği + parola. **[—]**
+- [ ] Alter'da rol salt okunur + ipucu; parola tanımlıyken "Parolayı kaldır" sunulur, değilken sunulmaz. **[—]**
+- [ ] Seçenekleri okunamayan eşleme (başka rolün eşlemesi, server sahibi olmayan bağlantı): salt okunur notlu, tüm denetimler kapalı; silme reddi diyalog şeridinde. **[—]**
+- [ ] Sil: CASCADE kutusu **yok**; diyalogdaki ad düğüm etiketi (`PUBLIC`/rol). **[—]**
+- [ ] Loopback eşleme ile foreign table'dan `SELECT` çalışır (parola doğru gitti). **[—]**
+
+**Gizli değer (server ve user mapping parolası):**
+
+- [ ] Parola alanı noktalıdır (`type=password`, `autocomplete=new-password`); tek alan (rol düzenleyicisindeki iki alan değişmedi, kapı "Parolayı iki alana aynı girin."). **[—]**
+- [ ] Önizlemede `********`; Kopyala ve "Query Tool'da aç" kapalı; düz metin uyarısı (`log_statement`) planda görünür. **[—]**
+- [ ] Değer girilmeden Uygula kapalı, gerekçe "Parolayı girin."; boşa silince "Değer boş olamaz."; 8192 bayt üstü "Değer çok uzun."; alan açılışta ileti göstermez. **[—]**
+- [ ] Niyet "Değiştirme"ye dönünce alan boşalır ve Uygula yeniden kapanır; yeniden "Parola ayarla" seçince alan boş gelir. **[—]**
+- [ ] Başarılı uygulama, Yeniden yükle, sekme kapatma ve sunucu bağlantısı kesilmesi sonrası alan boş; **başarısız** uygulamada değer yeniden deneme için korunur. **[—]**
+- [ ] DevTools (geliştirici yapısı) Application sekmesinde `localStorage`/`sessionStorage`'da değer yok; konsolda ve hata toast'unda/sekme hata alanında değer yok (sabit ileti). **[—]**
+- [ ] Alter'da durum satırı ("Parola tanımlı" / "Parola tanımlı değil"); "Parolayı kaldır" yalnız parola tanımlıyken ve seçilince "Kaydedilen parola sunucudan kaldırılır." notu. **[—]**
+- [ ] Ekran okuyucu: fieldset legend, radio grubu ("Parola yok/ayarla/kaldır"), alanın `aria-describedby` gizlilik notu. **[—]**
+
+**Seçenek düzenleyicisi (OptionsEditor):**
+
+- [ ] Seçenek ekle: yeni satır sona eklenir, ad alanı odaklanır. Yüklü satırın adı değişince "Ad değişince seçenek kaldırılıp yeniden eklenir." notu görünür ve Kaldırılacaklar'a düşmez. Yüklü satırı sil → Kaldırılacaklar'da görünür, Geri al özgün ad/değerle sona döner. **[—]**
+- [ ] Uyarılar Uygula'yı **engellemez**: boş ad, `a=b`, yinelenen ad (yalnız ikinci satırda; `A`/`a` uyarısız), gizli anahtar (`password`, `sslpassword`: Server/User Mapping'de "Parola için parola alanını kullanın.", diğerlerinde "Gizli seçenekler buradan düzenlenemez."), NUL, 8192 bayt. **[—]**
+- [ ] Gizli anahtarlı satırın değer alanı `type=password` ile maskelidir (ekranda düz görünmez). **[—]**
+- [ ] Arka uç `options[i].name` hatası doğru satırda; ekle/sil sonrası kayma yok; liste düzeyi `options` hatası listenin altında. Salt okunur formda tüm denetimler kapalı. **[—]**
+
+**Foreign Table:**
+
+- [ ] Oluştur: şema varsayılanı bağlamdan; server listesi `ad (fdw)` biçiminde; server seçilmezse arka uç alan hatası; kolon ekle/tip/NOT NULL/DEFAULT/COLLATE; kolon seçeneği `column_name`, tablo seçeneği `table_name`; kolonsuz foreign table oluşturulabilir. **[—]**
+- [ ] Kolon ekle yalnız sona ekler; yukarı/aşağı düğmesi yoktur, ipucu görünür. **[—]**
+- [ ] Yüklü kolonu sil → "Kaldırılacak kolonlar"da not; Geri al kolonu **özgün konuma** (yeni kolonlardan önce) ve özgün değerleriyle döndürür; ad alanı odaklanır. **[—]**
+- [ ] Tip ya da collation değişince "Uzak veri dönüştürülmez…" notu; yalnız ad değişiminde not yok. a↔b ad takası alan hatası verir; kolon sırası hatası genel şeritte görünür. **[—]**
+- [ ] Kolon seçenekleri: ekle/sil/geri al; `columns[i].options[j]` hataları doğru satırda. **[—]**
+- [ ] Kolon düğümünden Düzenle: sekme başlığı foreign table adı; doğru satır (`attnum`) kaydırılır, odaklanır ve vurgulanır; düzenleme yapınca vurgu kalkar; aynı tablonun açık sekmesi varsa etkinleşir ve odak taşınır. Taslakta olmayan kolonda "Bu kolon tanımda bulunamadı (yeniden yükleyin)." **[—]**
+- [ ] Alter: server alanı salt okunur + ipucu; `SET SCHEMA` sonrası yeni şemanın (yüklüyse) Foreign Tables koleksiyonu yenilenir; uygulamadan sonra Columns koleksiyonu ve üst koleksiyon yenilenir; yeniden adlandırmada sekme başlığı güncellenir. **[—]**
+- [ ] INHERITS / PARTITION OF / üretilmiş kolon / CHECK'li foreign table: gerekçeler listelenir, tüm denetimler (kolon seçenekleri dahil) kapalı; kolon odağı yine satırı vurgular. **[—]**
+- [ ] Sil: CASCADE kutusu (yerel veri yok notu). **[—]**
+
+**Klavye, erişilebilirlik ve tema:**
+
+- [ ] Seçenek ve kolon satırlarında Sil/Geri al klavyeyle erişilir ve anlamlı `aria-label` taşır; parola radio grubu klavyeyle çalışır. **[—]**
+- [ ] Açık ve koyu temada vurgu halkası, notlar, uyarı ve salt okunur şeritler doğru görünür; dar pencere (≈1100 px) bozulmaz. **[—]**
+
+**Bilinen sınırlar:**
+
+- Yalnız `password` anahtarı gizli düzenlenir; diğer `*password` anahtarlı nesneler salt okunurdur. Seçenek düzenleyicisinin gizli anahtar kuralı arka uçtakinden biraz geniştir (güvenli yönde).
+- Foreign table kolonları yeniden sıralanamaz; yeni kolonlar sona eklenir, silinen kolon geri alınca özgün konumuna döner.
+- Bileşen DOM testi yoktur; `SecretField` yaşam döngüsü DOM'suz `secret-input.ts` ile test edildi.
+- Son düzeltme turunda ele alınacak: user mapping rol listesi yalnız tam `public`/`none`'ı elemeli (büyük harfli `"PUBLIC"` rolü şimdilik gizli); `strings-designer.ts` içindeki eski `formMissing` yorumu.
+
+Ölçümler (Plan 40a sonu): index-*.js = 126006 B (önceki 126132 B), başlangıç kümesi 153679 B (önceki 153805 B); pay sıfır (tavanlar 126,006 / 153,679); `__vite__mapDeps` 44 girdi, açılış `modulepreload` yalnız `solid` + `web`. Telafi A: sunucu silme onayı metinleri `ServerDeleteConfirmView` / `server-delete-text.ts`'e taşındı (net −126 B). Telafi B (menü etiketleri → `menu-labels.ts`, ≈ −800 B) Plan 40b'ye kaldı. Testler: `npm run test` 2334 geçti (2203'ten Plan 40a boyunca); `cargo test --workspace` (Docker'sız) 2078 geçti / 0 başarısız / 2 yok sayıldı; `typecheck`, `build`, `bundle:check`, `clippy -D warnings` temiz. Rust kodu değişmedi.

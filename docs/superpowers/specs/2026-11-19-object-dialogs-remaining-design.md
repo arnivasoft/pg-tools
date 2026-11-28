@@ -1,7 +1,7 @@
 # pg-tools — Alt Proje 5c: Kalan Nesne Diyalogları Tasarımı (Policy, Tablespace, Bölümler, FDW, Publication, Subscription)
 
 - **Tarih:** 2026-11-19
-- **Durum:** Plan 34–38, 39a ve 39b uygulandı; Plan 40 (ön yüz) kalan
+- **Durum:** Plan 34–39b ve 40a uygulandı; Plan 40b (Publication/Subscription formları) kalan
 - **Kapsam:** Explorer'da bulunup diyaloğu olmayan **RLS politikası** ve **tablespace**; bölümlü tabloya **bölüm oluşturma / bağlama / ayırma**; ağaçta henüz bulunmayan **Foreign Data Wrapper, Foreign Server, User Mapping, Foreign Table, Publication, Subscription** (önce Explorer düğümleri, sonra diyaloglar).
 - **Temel:** `docs/superpowers/specs/2026-10-06-object-dialogs-design.md` (mimari §2, risk modeli §3, arayüz §4, güvenlik §6, test §7 ve tüm sözleşme notları) ile `docs/superpowers/specs/2026-10-16-object-dialogs-routines-types-design.md` (R5 salt okunur kuralı, `editable`/`unsupported`, eklentiye ait nesneler, `OWNER TO` en sonda) **aynen geçerlidir**. Bu belge yalnızca yeni türleri, kurallarını ve kararlarını ekler; ana spec'in §1.3 "kapsam dışı" listesinden RLS politikaları, FDW/publication/subscription diyalogları, partition oluşturma/bağlama ve tablespace oluşturma çıkarılır.
 - **Kullanıcı kararı (2026-11-19):** dört grubun tamamı kapsamda. Plan 33 CSV içe aktarmaya ayrılmıştır; bu alt proje Plan 34'ten başlar.
@@ -592,3 +592,54 @@ Aşağıdaki maddeler **gönderilen** davranışı anlatır (kod ve Docker PG 10
   - ~~`XX000` ipucu metni yalnız bağlantıyı söyler~~ → **yapıldı**: "Yayıncıya bağlanılamadı ya da uzak slot silinemedi; …" (eylem önerisi aynı).
   - ~~`42501` + `FOR ALL TABLES` eşleşmesi metin aramasıdır~~ → **yapıldı**: ifade başı eşleşmesi (§15.7).
 - **Diğer bilinen sınırlar:** `find_created` PG 10–13'te kısıtlı rol için `None` döner (en iyi çaba); REFRESH-devre-dışı ipucu Docker'da **ulaşılamaz** (üretici alan hatası ve nesne denetimi yönetici yolunu önce kapatır; yalnız birim düzeyinde sabit); tablo eşitleme (tablesync) slotları yayıncıda kalabilir; aynı kümede `createSlot = true` askıda kalır (uyarı vardır); bağlantı dizgesi kısmi düzenlenemez; `two_phase` yalnız create'te; `ALTER SUBSCRIPTION … SKIP` ve `ADD/DROP PUBLICATION` yoktur; yetkiler (`GRANT`) Plan 20 matrisinde yoktur; çoğaltma izleme backlog'dadır.
+
+
+---
+
+## 16. Plan 40a notları (Plan 40b için)
+
+Aşağıdaki maddeler **gönderilen** ön yüz davranışını anlatır; plan taslağından ayrıldığı yerde bu bölüm geçerlidir. Kapsam: FDW, Foreign Server, User Mapping ve Foreign Table formları, menü, gizli değer altyapısı ve ortak seçenek düzenleyicisi. Publication ve Subscription formları Plan 40b'dedir.
+
+### 16.1 Ana paket telafisi ve rolldown dersi
+
+- **Telafi A kullanıldı:** sunucu silme onayı dizgeleri `ServerDeleteConfirmView` / `src/ui/server-delete-text.ts`'e taşındı (net −126 B). Tavanlar 126,132 → **126,006** ve 153,805 → **153,679**; `__vite__mapDeps` **44** girdi, açılış `modulepreload` yalnız `solid` + `web`. Pay artık **sıfırdır**; ana pakete dokunan her bayt telafi ister.
+- **Telafi B 40b'ye kaldı:** menü etiketlerinin `menu-labels.ts`'e taşınması (≈ −800 B).
+- **Rolldown dersi:** tembel bir denetleyici ile tembel bir görünüm aynı yeni modülü içe aktarırsa rolldown o modülü kendi ortak parçasına ayırır ve bu, ana paketin `__vite__mapDeps` dizisine bir girdi ekler (+37 B). Bu yüzden gizli değer modeli `designer-model.ts` içinde yaşar (`secret-model.ts` yalnız yeniden dışa aktarır) ve formlar `options-model`'i yalnız `OptionsEditor` üzerinden kullanır. Plan 40b'de yeni ortak modül eklerken aynı kural geçerlidir.
+
+### 16.2 Gizli değer
+
+- Tek alanlı `SecretField` (rol düzenleyicisi iki alanlı kalır). Kapı metni türe göre değişir (`secretKindOf` tek karar noktasıdır).
+- "Kaldır" yalnız `passwordSet` doğruysa sunulur.
+- Değer yalnız `createSecretInput` yerel sinyalinde ve denetleyicinin `secrets` haritasında yaşar. Başarılı uygulama, yeniden yükleme, kapatma, `markDown`, niyet değişimi ve `onCleanup`'ta temizlenir; **başarısız** uygulamada yeniden deneme için korunur. Alan `autocomplete=new-password`'tür.
+- Redakte ifadeli planlarda "Query Tool'da aç" kapalıdır.
+- Subscription `connection === "set"` kolu hazırdır (sınır 8192 bayt).
+- **40b için:** ret iletisi (`role_password_missing`) ve seçim etiketleri ("Parola yok/ayarla/kaldır") bağlantı dizgesine uygun değildir; türe özgü metin gerekir.
+
+### 16.3 OptionsEditor
+
+- Uyarılar engellemez: boş ad, `=`, yinelenen ad, gizli anahtar, NUL, 8192 bayt. Gizli anahtarlı satırların değeri `type=password` ile maskelenir; ad gizli anahtar olunca model değeri boşaltır (`updateOption`) ve değer alanı kapanır, böylece gizli değer taslağa ve önizleme/uygulama isteğine hiç girmez (ara ad, örn. `pass`, gizli değildir; değeri normal gider).
+- Modelin gizli kuralı (`password[^\p{L}\p{N}_]*$`, `iu`) arka uçtakinden biraz geniştir; güvenli yönde yanılır.
+
+### 16.4 Formlar
+
+- Handler/validator lookup'ları `ProcRef`'e eşlenir (`pg_catalog` yerleşik validator seçilebilir).
+- Server: `fdw` salt okunur; `serverType` alter'da salt okunur.
+- User Mapping: PUBLIC `null`'dır; rol alter'da salt okunur; açıcı yeniden adlandırmayı reddeder; CASCADE yoktur.
+- Foreign Table: odak `attnum` ile (`data-attnum` sorgusu form köküne sınırlı); silinen kolon özgün konumuna döner; yeni kolonlar sona eklenir; yeniden sıralama yoktur; server alter'da salt okunur.
+- Eklentiye ait, okunamayan, INHERITS, PARTITION OF, üretilmiş kolon ve CHECK içeren nesneler gerekçeli salt okunur olur.
+- FDW/server/foreign table menüsünde Yetkiler yoktur (Plan 20 matrisi bunları kapsamaz).
+
+### 16.5 Test sınırı ve son düzeltme turu
+
+- jsdom/happy-dom olmadığından bileşen DOM testi yoktur. `SecretField` yaşam döngüsü DOM'suz `secret-input.ts` ile test edildi; odak, vurgu ve geri al elle doğrulanır (`docs/smoke-test.md`, Plan 40a).
+- **Son düzeltme turunda (yapıldı):** user mapping rol listesi yalnız tam `public`/`none`'ı eler (büyük harfli `"PUBLIC"`/`"None"` rolleri seçilebilir); `strings-designer.ts`'teki `formMissing` yorumu yalnız Publication/Subscription'ı anlatır; gizli adlı seçenek satırının değeri taslağa/önizlemeye girmez (§16.3).
+- Backlog: seçenek adı öneri listesi, foreign table veri menüsü, FDW/server/foreign table yetkileri, foreign table kolon yorumları.
+
+### 16.6 Plan 40b kapsamı (Publication ve Subscription ön yüzü, ~6 görev)
+
+1. **Ana paket:** `DDL_OBJECT_KINDS`'e `publication`, `subscription`; adı konmuş telafi B (menü etiketleri → tembel `ExplorerMenuPopup`/`menu-labels.ts`, ≈ −800 B); tavanlar ölçülene indirilir.
+2. **Publication formu:** `allTables` yalnız create; tablo listesi (kolon listesi, `WHERE`), şemalar, `publish` onay kutuları, `viaPartitionRoot`, `publishGeneratedColumns`, sahip, yorum; Yıkıcı ve DROP+ADD notları; `PUBLICATION_PATHS` (§15.2); eklentiye ait yayın salt okunur.
+3. **Subscription formu:** bağlantı dizgesi `SecretField kind="connection"` (create'te `set` zorunlu, alter'da `keep`/`set`, `clear` yok); yayın listesi, slot, create-yalnız seçenekler, `connect = false` kuralları, sürüm ipuçları, `refreshPublication`; `errors.ts`'te abonelik için ret metni.
+4. **Silme `keepSlot`:** `dropOptionsFor` + denetleyici + istek + "Slotu bırakarak sil" kutusu ve ipucu.
+5. **Okuma izni ve hatalar:** PG 10–13 kısıtlı rolde satır içi hata; `formMissing` korumasının kaldırılması (her `ObjectKind` için `FORM_PATHS` boş olmayan küme testi).
+6. **Elle kontrol (`wal_level=logical` iki konteyner), spec §17 notları, bütünleşik doğrulama.**

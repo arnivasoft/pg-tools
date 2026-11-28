@@ -14,6 +14,9 @@ const role = (): ObjectDef => ({
   replication: false, bypassrls: false, connectionLimit: -1, validUntil: null, password: "keep", memberOf: [], settings: [],
   comment: null, unsupported: [],
 });
+const umap = (): ObjectDef => ({
+  kind: "user_mapping", server: "s", role: "alice", options: [], password: "keep", passwordSet: false, editable: true, unsupported: [],
+});
 
 async function setup() {
   const solid = await import("solid-js");
@@ -103,6 +106,61 @@ describe("designer-controller tepkisellik (tarayıcı yapısı)", () => {
       expect(ready()).toBe(false);
       dispose();
     });
+  });
+
+  it("Plan 40a: user mapping sekmesinde secretReady ve kapı memo'su setSecret / edit(keep) / close sonrası güncellenir", async () => {
+    const { solid, ctl, api } = await setup();
+    api.ddlLoad.mockImplementation(async () => umap());
+    api.ddlPreview.mockImplementation(async () => ({
+      statements: [
+        { sql: "ALTER USER MAPPING FOR alice SERVER s OPTIONS (ADD password ********)", risk: "safe", transactional: true, note: null, redacted: true },
+      ],
+      warnings: [], errors: [], hash: "hum", risk: "safe", empty: false,
+    }));
+    vi.useFakeTimers();
+    try {
+      await solid.createRoot(async (dispose) => {
+        const ready = solid.createMemo(() => ctl.secretReady("U1"));
+        const gate = solid.createMemo(() => ctl.peekApplyGate("U1").kind);
+        let runs = 0;
+        solid.createComputed(() => {
+          ctl.secretReady("U1");
+          runs++;
+        });
+        await ctl.openAlter({ tabId: "U1", serverId: "S1", databaseOid: 5, object: { kind: "user_mapping", oid: 7002 }, refreshNodeId: null });
+        ctl.edit("U1", (d) => {
+          if (d.kind === "user_mapping") d.password = "set";
+        });
+        await vi.advanceTimersByTimeAsync(150);
+        expect(ready()).toBe(false);
+        expect(gate()).toBe("blocked");
+        const base = runs;
+        ctl.setSecret("U1", "pgt_gizli_parola_7f3");
+        expect(ready()).toBe(true);
+        expect(gate()).toBe("ready");
+        expect(runs).toBe(base + 1);
+        ctl.setSecret("U1", "pgt_gizli_parola_7f3"); // aynı değer: memo yeniden çalışmaz
+        expect(runs).toBe(base + 1);
+        ctl.edit("U1", (d) => {
+          if (d.kind === "user_mapping") d.password = "keep";
+        });
+        expect(ready()).toBe(false);
+        expect(runs).toBe(base + 2);
+        ctl.edit("U1", (d) => {
+          if (d.kind === "user_mapping") d.password = "set";
+        });
+        await vi.advanceTimersByTimeAsync(150);
+        ctl.setSecret("U1", "pgt_gizli_parola_7f3");
+        expect(ready()).toBe(true);
+        expect(gate()).toBe("ready");
+        ctl.close("U1");
+        expect(ready()).toBe(false);
+        expect(gate()).toBe("blocked");
+        dispose();
+      });
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("focusRequest okuyucusu girdi sonradan kurulsa da güncellenir", async () => {

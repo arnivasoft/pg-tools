@@ -10,6 +10,8 @@ export const DDL_OBJECT_KINDS: NodeKind[] = [
   "function", "procedure", "triggerFunction", "type", "domain", "trigger",
   // Plan 35: RLS politikası ve tablespace.
   "policy", "tablespace",
+  // Plan 40a: FDW ailesi (yetki/bakım/yedek yok).
+  "foreignDataWrapper", "foreignServer", "userMapping", "foreignTable",
 ];
 /** …Collection: yukarıdaki her tür (ör. functionCollection, triggerFunctionCollection, triggerCollection). */
 // Plan 37: bölüm oluştur/bağla (`partition` bir NodeKind değildir; düğüm türü tablodur).

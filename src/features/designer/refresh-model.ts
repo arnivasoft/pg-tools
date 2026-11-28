@@ -10,7 +10,10 @@ import { kindLabel } from "./designer-model";
 export interface OpenContext {
   /** Sekmenin açıldığı ağaçtaki veritabanı düğümü (yoksa null). */
   databaseNodeId: string | null;
-  /** Table alter: tablo düğümü (tablo düğümünden ya da kolon/kısıt düğümünün tablo atasından); diğerleri null. */
+  /**
+   * Table / Foreign Table alter: tablo düğümü (tablo ya da foreign table düğümünden ya da kolon/kısıt düğümünün tablo /
+   * foreign table atasından — Plan 40a Karar 18); diğerleri null.
+   */
   tableNodeId: string | null;
   /** Create sekmesi: oluşturulacak nesnenin koleksiyon düğümü (uygulama sonrası tablo düğümü etiketle bulunur); diğerleri null. */
   collectionNodeId?: string | null;
@@ -51,6 +54,7 @@ const SCHEMA_MOVE_COLLECTION: Partial<Record<ObjectKind, NodeKind>> = {
   procedure: "procedureCollection",
   type: "typeCollection",
   domain: "domainCollection",
+  foreign_table: "foreignTableCollection",
 };
 
 function moveCollection(info: AppliedInfo): NodeKind | undefined {
@@ -60,8 +64,9 @@ function moveCollection(info: AppliedInfo): NodeKind | undefined {
 
 /**
  * `refreshNodeId` dışındaki yenilemeler (yalnızca yüklü — `tree.children.has(id)` — düğümler, tekrarsız, `primary` hariç):
- * (1) table: tablo düğümünün yüklü columnCollection/constraintCollection/indexCollection çocukları;
- * (2) sequence/table/view/materialized_view/function/procedure/type/domain şema değişimi: veritabanı düğümünün
+ * (1) table: tablo düğümünün yüklü columnCollection/constraintCollection/indexCollection çocukları; foreign_table: yalnız
+ *     columnCollection (indeks/kısıt koleksiyonu yoktur — Plan 40a Karar 18);
+ * (2) sequence/table/view/materialized_view/function/procedure/type/domain/foreign_table şema değişimi: veritabanı düğümünün
  *     schemaCollection'ındaki `after.schema` etiketli şemanın `moveCollection(info)` çocuğu. Düğüm bulunamazsa hiçbir şey
  *     eklenmez.
  */
@@ -73,17 +78,19 @@ export function extraRefreshIds(tree: TreeState, ctx: OpenContext | null, info: 
   const kids = (id: string): string[] => tree.children.get(id) ?? [];
   const kindOf = (id: string): NodeKind | undefined => tree.nodes.get(id)?.kind;
 
-  if (info.kind === "table" && ctx) {
+  const foreign = info.kind === "foreign_table";
+  if ((info.kind === "table" || foreign) && ctx) {
+    const nodeKind: NodeKind = foreign ? "foreignTable" : "table";
     let tableId = ctx.tableNodeId && tree.nodes.has(ctx.tableNodeId) ? ctx.tableNodeId : null;
     if (tableId === null && ctx.collectionNodeId) {
       // Create'ten dönüşen sekme: tablo düğümü koleksiyon çocukları arasında etiketle bulunur (kimlik ayrıştırılmaz).
       const names = [nameOf(info.after) ?? undefined, nameOf(info.before) ?? undefined];
-      tableId = kids(ctx.collectionNodeId).find((c) => kindOf(c) === "table" && names.includes(tree.nodes.get(c)?.label)) ?? null;
+      tableId = kids(ctx.collectionNodeId).find((c) => kindOf(c) === nodeKind && names.includes(tree.nodes.get(c)?.label)) ?? null;
     }
     if (tableId !== null) {
-      // Kolon/kısıt düğümünden açılan sekmenin birincil yenilemesi tablonun kendisidir: üst koleksiyon (Tables/Partitions) da yenilenir.
+      // Kolon/kısıt düğümünden açılan sekmenin birincil yenilemesi tablonun kendisidir: üst koleksiyon (Tables/Partitions/Foreign Tables) da yenilenir.
       add(tree.parent.get(tableId));
-      const wanted: NodeKind[] = ["columnCollection", "constraintCollection", "indexCollection"];
+      const wanted: NodeKind[] = foreign ? ["columnCollection"] : ["columnCollection", "constraintCollection", "indexCollection"];
       for (const c of kids(tableId)) if (wanted.includes(kindOf(c) as NodeKind)) add(c);
     }
   }

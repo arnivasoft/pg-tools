@@ -528,3 +528,61 @@ describe("drop-controller: Bölümü ayır (partition)", () => {
     expect(s.drop.state()).toBeNull();
   });
 });
+
+describe("drop-controller: FDW ailesi (Plan 40a Task 5; Karar 17)", () => {
+  const UM_INPUT: DropInput = {
+    serverId: "S1", databaseOid: 5, object: { kind: "user_mapping", oid: 30 }, refreshNodeId: "umaps", name: "PUBLIC",
+  };
+  const FDW_INPUT: DropInput = {
+    serverId: "S1", databaseOid: 5, object: { kind: "foreign_data_wrapper", oid: 10 }, refreshNodeId: "fdws", name: "postgres_fdw",
+  };
+  const umDef = (): ObjectDef =>
+    ({ kind: "user_mapping", server: "uzak", role: null, options: [], password: "keep", passwordSet: false, editable: true, unsupported: [] });
+  const fdwDef = (): ObjectDef =>
+    ({ kind: "foreign_data_wrapper", name: "postgres_fdw", owner: null, handler: null, validator: null, options: [], comment: null, editable: true, unsupported: [] });
+
+  it("user mapping: setCascade(true) no-op (sürüm ve istek değişmez)", async () => {
+    const s = setup();
+    s.api.ddlLoad.mockResolvedValue(umDef());
+    const st0 = await ready(s, UM_INPUT);
+    expect(s.drop.options()).toEqual({ cascade: false, force: false, concurrently: false });
+    s.drop.setConfirm({ checked: true });
+    s.drop.setCascade(true);
+    await flush();
+    expect(s.drop.state()).toMatchObject({ cascade: false, version: st0.version, confirm: { checked: true } });
+    expect(s.api.ddlPreview).toHaveBeenCalledOnce();
+    expect(s.api.ddlPreview.mock.calls[0]![2]).toMatchObject({ op: "drop", object: UM_INPUT.object, cascade: false });
+  });
+
+  it("FDW: setCascade(true) önizlemeyi cascade: true ile yeniden ister ve onayı sıfırlar", async () => {
+    const s = setup();
+    s.api.ddlLoad.mockResolvedValue(fdwDef());
+    const st0 = await ready(s, FDW_INPUT);
+    expect(s.drop.options()).toEqual({ cascade: true, force: false, concurrently: false });
+    s.drop.setConfirm({ checked: true });
+    s.drop.setCascade(true);
+    expect(s.drop.state()).toMatchObject({ cascade: true, version: st0.version + 1, confirm: { checked: false } });
+    await flush();
+    expect(s.api.ddlPreview).toHaveBeenCalledTimes(2);
+    expect(s.api.ddlPreview.mock.calls[1]![2]).toMatchObject({ op: "drop", object: FDW_INPUT.object, def: fdwDef(), cascade: true });
+  });
+
+  it("FDW + üretim + cascade (data_loss): sunucu adı yazma kapısı", async () => {
+    const s = setup();
+    s.servers.S1!.production = true;
+    s.api.ddlLoad.mockResolvedValue(fdwDef());
+    await ready(s, FDW_INPUT);
+    expect(s.drop.gate()).toEqual({ kind: "needsConfirm" });
+    s.drop.setCascade(true);
+    await flush();
+    expect(s.drop.gate()).toEqual({ kind: "needsProductionName", expected: "prod-1" });
+    s.drop.setConfirm({ checked: true });
+    await s.drop.apply();
+    expect(s.api.ddlApply).not.toHaveBeenCalled();
+    s.drop.setConfirm({ typedName: "prod-1" });
+    await s.drop.apply();
+    expect(s.api.ddlApply).toHaveBeenCalledOnce();
+    expect(s.api.ddlApply.mock.calls[0]![2]).toMatchObject({ op: "drop", object: FDW_INPUT.object, cascade: true });
+    expect(s.api.ddlApply.mock.calls[0]![3]).toMatchObject({ expectedHash: "hc", confirmed: true, confirmedProduction: true });
+  });
+});

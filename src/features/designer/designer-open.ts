@@ -80,8 +80,10 @@ export function createDesignerOpener(deps: DesignerOpenDeps) {
       // Plan 22: varsayılan yetkiler yalnız veritabanı ve şema düğümünde; kolon/kısıt odak hedefi (tabloya çözülür)
       // yetki sekmesi açmaz (menü göstermez; savunma).
       const defAcl = mode === "defaultPrivileges";
+      // Plan 40a Karar 2: User Mapping'in adı yoktur; menü yeniden adlandırma sunmaz, açıcı da reddeder (savunma).
       if (
-        kind === undefined || (target.databaseOid === null && !isServerScoped(kind))
+        kind === undefined || (mode === "rename" && kind === "user_mapping")
+        || (target.databaseOid === null && !isServerScoped(kind))
         || (defAcl && kind !== "database" && kind !== "schema") || ((defAcl || mode === "privileges") && target.focus)
       ) {
         notify(tdes.open.none, "info");
@@ -154,7 +156,10 @@ export function createDesignerOpener(deps: DesignerOpenDeps) {
         if (mode === "rename") designer.requestFocus(id, "name");
         else if (target.focus) designer.requestFocus(id, focusFieldOf(target.focus));
       };
-      const tableNode = object.kind === "table" ? (node.kind === "table" ? node : ancestorOfKind(deps.tree(), nodeId, ["table"])) : null;
+      // Tablo / foreign table (Plan 40a Karar 18): düğümün kendisi o türdense kendisi, değilse (kolon/kısıt düğümü) o türdeki
+      // atası. Sekme başlığı ve `OpenContext.tableNodeId` bu düğümden kurulur (kolon etiketi değil).
+      const tableKind = object.kind === "table" ? "table" : object.kind === "foreign_table" ? "foreignTable" : null;
+      const tableNode = tableKind === null ? null : node.kind === tableKind ? node : ancestorOfKind(deps.tree(), nodeId, [tableKind]);
       const ctx: OpenContext = {
         databaseNodeId: ancestorOfKind(deps.tree(), nodeId, ["database"])?.id ?? null, tableNodeId: tableNode?.id ?? null,
         ...(target.tablesRefreshNodeId && { tablesNodeId: target.tablesRefreshNodeId }),
