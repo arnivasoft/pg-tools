@@ -108,8 +108,9 @@ export const FDW_PATHS: ReadonlySet<string> = new Set(["name", "owner", "handler
 export const FOREIGN_SERVER_PATHS: ReadonlySet<string> = new Set([
   "name", "fdw", "serverType", "version", "owner", "options", "password", "comment", "object",
 ]);
-/** User Mapping / Foreign Table: formlar Plan 40a Task 5–6'da; o zamana kadar boş küme (tüm hatalar genel şeride). */
-export const USER_MAPPING_PATHS: ReadonlySet<string> = new Set();
+/** User Mapping (Plan 40a Task 5; spec §14.2): ad/sahip/yorum yok; `cascade` yalnız silme diyaloğunda (genel şerit). */
+export const USER_MAPPING_PATHS: ReadonlySet<string> = new Set(["server", "role", "options", "password", "object"]);
+/** Foreign Table: form Plan 40a Task 6'da; o zamana kadar boş küme (tüm hatalar genel şeride). */
 export const FOREIGN_TABLE_PATHS: ReadonlySet<string> = new Set();
 /** Publication / Subscription (Plan 39b): formlar Plan 40'ta; o zamana kadar boş küme. */
 export const PUBLICATION_PATHS: ReadonlySet<string> = new Set();

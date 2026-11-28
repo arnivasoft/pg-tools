@@ -80,8 +80,10 @@ export function createDesignerOpener(deps: DesignerOpenDeps) {
       // Plan 22: varsayılan yetkiler yalnız veritabanı ve şema düğümünde; kolon/kısıt odak hedefi (tabloya çözülür)
       // yetki sekmesi açmaz (menü göstermez; savunma).
       const defAcl = mode === "defaultPrivileges";
+      // Plan 40a Karar 2: User Mapping'in adı yoktur; menü yeniden adlandırma sunmaz, açıcı da reddeder (savunma).
       if (
-        kind === undefined || (target.databaseOid === null && !isServerScoped(kind))
+        kind === undefined || (mode === "rename" && kind === "user_mapping")
+        || (target.databaseOid === null && !isServerScoped(kind))
         || (defAcl && kind !== "database" && kind !== "schema") || ((defAcl || mode === "privileges") && target.focus)
       ) {
         notify(tdes.open.none, "info");

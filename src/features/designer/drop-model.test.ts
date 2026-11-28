@@ -132,3 +132,31 @@ describe("matchesObject", () => {
     expect(matchesObject({ ...tab, databaseOid: 5 }, r)).toBe(false);
   });
 });
+
+describe("FDW ailesi silme seçenekleri (Plan 40a Task 5; Karar 17 — kod değişmez, testle sabitlenir)", () => {
+  const fdwKinds = ["foreign_data_wrapper", "foreign_server", "foreign_table"] as const;
+  const umDef = { kind: "user_mapping", server: "s", role: null, options: [], password: "keep", passwordSet: false, editable: true, unsupported: [] } as ObjectDef;
+
+  it("dropOptionsFor: FDW/Server/Foreign Table → yalnız CASCADE; User Mapping → hiçbiri", () => {
+    for (const k of fdwKinds) expect(dropOptionsFor(k)).toEqual({ cascade: true, force: false, concurrently: false });
+    expect(dropOptionsFor("user_mapping")).toEqual({ cascade: false, force: false, concurrently: false });
+  });
+
+  it("dropRequest: dört türde concurrently ve keepSlot alanı yazılmaz", () => {
+    for (const kind of [...fdwKinds, "user_mapping"] as const) {
+      const r = dropRequest({ kind, oid: 3 }, kind === "user_mapping" ? umDef : def(), kind !== "user_mapping", false, true);
+      expect("concurrently" in r).toBe(false);
+      expect("keepSlot" in r).toBe(false);
+      expect(JSON.stringify(r)).not.toMatch(/concurrently|keepSlot/);
+      expect(r).toMatchObject({ op: "drop", object: { kind, oid: 3 }, cascade: kind !== "user_mapping", force: false });
+    }
+  });
+
+  it("dropStatusText: user mapping (cascadable=false) 2BP01 → dependentsNoCascade", () => {
+    const out = failed({ sqlstate: "2BP01", error: err("query", "cannot drop user mapping", "x depends on y") });
+    expect(dropStatusText(null, out, dropOptionsFor("user_mapping").cascade)).toEqual({
+      kind: "dependents", text: tdes.drop.dependentsNoCascade, detail: "x depends on y",
+    });
+    expect(dropStatusText(null, out, dropOptionsFor("foreign_server").cascade)!.text).toBe(tdes.drop.dependents);
+  });
+});

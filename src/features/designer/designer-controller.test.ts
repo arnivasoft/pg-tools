@@ -2325,3 +2325,29 @@ describe("designer-controller Plan 35 Task 4: tablo alter sonrası politika sekm
     expect(policyLoads(s)).toBe(before);
   });
 });
+
+describe("designer-controller: FDW ailesi oluşturma bağlamı (Plan 40a Task 5; Karar 4)", () => {
+  it("Server create: parentOid (FDW) ddlDefaults'ın dördüncü argümanına ve createContext'e olduğu gibi gider", async () => {
+    const s = setup();
+    s.api.ddlDefaults.mockResolvedValue(fserver({ name: "", passwordSet: false }));
+    await s.ctl.openCreate({
+      tabId: "FS1", serverId: "S1", databaseOid: 5,
+      create: { kind: "foreign_server", context: { schemaOid: null, tableOid: null, parentOid: 10 }, preset: null }, refreshNodeId: "fservers",
+    });
+    expect(s.api.ddlDefaults).toHaveBeenCalledWith("S1", 5, "foreign_server", { schemaOid: null, tableOid: null, parentOid: 10 }, null);
+    expect(s.ctl.model("FS1")!.createContext).toEqual({ schemaOid: null, tableOid: null, parentOid: 10 });
+    await s.ctl.reload("FS1", { force: true });
+    expect(s.api.ddlDefaults).toHaveBeenLastCalledWith("S1", 5, "foreign_server", { schemaOid: null, tableOid: null, parentOid: 10 }, null);
+  });
+
+  it("User Mapping create: parentOid (server) aynı yoldan", async () => {
+    const s = setup();
+    s.api.ddlDefaults.mockResolvedValue(umap({ role: null }));
+    await s.ctl.openCreate({
+      tabId: "UM1", serverId: "S1", databaseOid: 5,
+      create: { kind: "user_mapping", context: { schemaOid: null, tableOid: null, parentOid: 20 }, preset: null }, refreshNodeId: "umaps",
+    });
+    expect(s.api.ddlDefaults.mock.calls[0]![3]).toEqual({ schemaOid: null, tableOid: null, parentOid: 20 });
+    expect(s.ctl.model("UM1")!.createContext).toEqual({ schemaOid: null, tableOid: null, parentOid: 20 });
+  });
+});

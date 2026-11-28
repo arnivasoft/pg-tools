@@ -59,6 +59,19 @@ export const tfdw = {
     /** Karar 12: postgres_fdw ipucu. */
     passwordHint: "postgres_fdw server'ında parola user mapping'de tutulur; server'da password geçersiz seçenektir (HV00D).",
   },
-  userMapping: {},
+  userMapping: {
+    sections: { general: "Genel", options: "Seçenekler (OPTIONS)", password: "Parola" },
+    server: "Server",
+    role: "Rol",
+    /** Karar 13: select'in ilk seçeneği (taslakta `role: null`); alter'da salt okunur metin "PUBLIC". */
+    publicChoice: "PUBLIC (tüm roller)",
+    publicLabel: "PUBLIC",
+    roleAlterHint: "Eşlemenin rolü değiştirilemez; yeniden oluşturun.",
+    roleLookupFailed: "Rol listesi alınamadı; yalnız PUBLIC ve mevcut değer seçilebilir.",
+    optionsHint: "postgres_fdw için tipik seçenekler: user, password (parola alanından)",
+    /** Karar 13 / spec §14.1: seçenekleri okunamayan eşleme için ek not. */
+    optionsUnreadable:
+      "Seçenekleri görmek için server sahibi ya da eşlemenin kendi kullanıcısı olmalısınız; bu eşleme buradan silinemez de.",
+  },
   table: {},
 } as const;

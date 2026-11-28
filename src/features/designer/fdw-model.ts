@@ -1,7 +1,7 @@
 // FDW / Foreign Server / User Mapping / Foreign Table formlarının saf modeli (Plan 40a; tembel parça; Solid içe
 // aktarmaz): dört türün daraltıcıları ve yamaları, FDW HANDLER/VALIDATOR seçicisinin `ProcRef` yardımcıları ve alter
 // notları. SQL üretmez; `ProcRef` ad ve şema ayrı taşınır, birleşik metin ayrıştırılmaz (spec §14.1, Karar 11).
-// Metin içermez (metinler formlarda `tfdw.*`).
+// Arayüz metni içermez (metinler formlarda `tfdw.*`; yalnız arka ucun sabit gerekçe metni karşılaştırılır).
 import type { ForeignDataWrapperDef } from "../../ipc/bindings/ForeignDataWrapperDef";
 import type { ForeignServerDef } from "../../ipc/bindings/ForeignServerDef";
 import type { ForeignTableDef } from "../../ipc/bindings/ForeignTableDef";
@@ -93,4 +93,36 @@ export function fdwNotes(original: ForeignDataWrapperDef | null, d: ForeignDataW
   if (procRefKey(original.handler) !== procRefKey(d.handler)) out.push("handlerChanged");
   if (procRefKey(original.validator) !== procRefKey(d.validator)) out.push("validatorChanged");
   return out;
+}
+
+/** User Mapping rol seçicisinde PUBLIC'in select değeri; taslakta `role: null` (Karar 13). */
+export const PUBLIC_ROLE_KEY = "";
+
+/**
+ * Karar 13: rol lookup'ı (ad sırası korunur, `public` adı büyük/küçük harf duyarsız çıkarılır — PUBLIC ayrı seçenektir,
+ * arka uç `public` adını reddeder) + listede olmayan mevcut rol (başa; yüklü değer kaybolmaz). Yinelenen ad bir kez.
+ */
+export function userMappingRoleChoices(lookup: readonly string[], current: string | null): string[] {
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const r of lookup) {
+    if (r.toLowerCase() === "public" || seen.has(r)) continue;
+    seen.add(r);
+    out.push(r);
+  }
+  if (current !== null && !seen.has(current)) out.unshift(current);
+  return out;
+}
+
+/** Seçici anahtarından rol yaması: `PUBLIC_ROLE_KEY` ("") → `null` (PUBLIC), aksi ad olduğu gibi. Girdi değişmez. */
+export function userMappingRolePatch<T extends UserMappingDef>(d: T, key: string): T {
+  return { ...d, role: key === PUBLIC_ROLE_KEY ? null : key };
+}
+
+/** Arka ucun sabit gerekçe metni (spec §14.1; `load.rs` `OPTIONS_UNREADABLE_REASON`). Arayüz metni değildir. */
+const OPTIONS_UNREADABLE_REASON = "seçenekler okunamadı (yetki)";
+
+/** Seçenekleri okunamayan eşleme (spec §14.1 gerekçesi; sabit metin `seçenekler okunamadı (yetki)` ile başlar). */
+export function userMappingOptionsUnreadable(d: UserMappingDef): boolean {
+  return d.unsupported.some((u) => u.startsWith(OPTIONS_UNREADABLE_REASON));
 }

@@ -37,6 +37,13 @@ function tree(): TreeState {
   add("tbl", "coll-tbl", "table", "orders");
   add("coll-col", "tbl", "columnCollection", "Columns");
   add("col", "coll-col", "column", "id");
+  // Plan 40a Task 5: FDW ailesi (kimlikler ayrıştırılmaz; hedef sahte `ddlTargetOf`'tan gelir).
+  add("db:1/fdws", "db", "foreignDataWrapperCollection", "Foreign Data Wrappers");
+  add("db:1/fdw:10", "db:1/fdws", "foreignDataWrapper", "postgres_fdw");
+  add("db:1/fdw:10/fservers", "db:1/fdw:10", "foreignServerCollection", "Foreign Servers");
+  add("db:1/fdw:10/fsrv:20", "db:1/fdw:10/fservers", "foreignServer", "uzak");
+  add("db:1/fdw:10/fsrv:20/umaps", "db:1/fdw:10/fsrv:20", "userMappingCollection", "User Mappings");
+  add("db:1/fdw:10/fsrv:20/um:30", "db:1/fdw:10/fsrv:20/umaps", "userMapping", "PUBLIC");
   return s;
 }
 
@@ -517,5 +524,62 @@ describe("designer-open: bölüm (Plan 37)", () => {
     await opener.open("coll-seq", "create");
     expect(designer.openCreate).toHaveBeenCalledOnce();
     expect(opener.context(store.state.designers[0]!.id)).toMatchObject({ collectionNodeId: "coll-tbl", tablesNodeId: "coll-tbl2" });
+  });
+
+  describe("FDW ailesi (Plan 40a Task 5)", () => {
+    const fdwCreate = (kind: "foreign_server" | "user_mapping", parentOid: number, refreshNodeId: string): DdlTarget => ({
+      serverId: "S1", databaseOid: 5, object: null, create: { kind, context: { schemaOid: null, tableOid: null, parentOid }, preset: null },
+      focus: null, refreshNodeId,
+    });
+    const umTarget: DdlTarget = {
+      serverId: "S1", databaseOid: 5, object: { kind: "user_mapping", oid: 30 }, create: null, focus: null,
+      refreshNodeId: "db:1/fdw:10/fsrv:20/umaps",
+    };
+
+    it("fservers create: bağlamdaki parentOid (FDW) openCreate'e olduğu gibi gider", async () => {
+      const target = fdwCreate("foreign_server", 10, "db:1/fdw:10/fservers");
+      const { opener, designer } = setup(target);
+      await opener.open("db:1/fdw:10/fservers", "create");
+      expect(designer.openCreate).toHaveBeenCalledOnce();
+      const arg = designer.openCreate.mock.calls[0]![0] as unknown as { create: { kind: string; context: { parentOid?: number } } };
+      expect(arg.create.kind).toBe("foreign_server");
+      expect(arg.create.context.parentOid).toBe(10);
+      expect(arg.create).toEqual(target.create);
+    });
+
+    it("umaps create: bağlamdaki parentOid (server) openCreate'e olduğu gibi gider", async () => {
+      const target = fdwCreate("user_mapping", 20, "db:1/fdw:10/fsrv:20/umaps");
+      const { opener, designer } = setup(target);
+      await opener.open("db:1/fdw:10/fsrv:20/umaps", "create");
+      const arg = designer.openCreate.mock.calls[0]![0] as unknown as { create: { kind: string; context: { parentOid?: number } } };
+      expect(arg.create.kind).toBe("user_mapping");
+      expect(arg.create.context.parentOid).toBe(20);
+    });
+
+    it("user mapping rename: savunma olarak tdes.open.none; sekme açılmaz, bağlanılmaz", async () => {
+      const { opener, deps, designer, store } = setup(umTarget);
+      await opener.open("db:1/fdw:10/fsrv:20/um:30", "rename");
+      expect(deps.notify).toHaveBeenCalledWith(tdes.open.none, "info");
+      expect(deps.connect).not.toHaveBeenCalled();
+      expect(store.state.designers).toHaveLength(0);
+      expect(designer.openAlter).not.toHaveBeenCalled();
+      expect(designer.requestFocus).not.toHaveBeenCalled();
+    });
+
+    it("user mapping edit açılır (yalnız rename reddedilir)", async () => {
+      const { opener, designer } = setup(umTarget);
+      await opener.open("db:1/fdw:10/fsrv:20/um:30", "edit");
+      expect(designer.openAlter).toHaveBeenCalledOnce();
+    });
+
+    it("user mapping drop: openDrop adı düğüm etiketi (PUBLIC), nesne türü user_mapping", async () => {
+      const { opener, deps, store } = setup(umTarget);
+      await opener.open("db:1/fdw:10/fsrv:20/um:30", "drop");
+      expect(deps.openDrop).toHaveBeenCalledOnce();
+      const input = deps.openDrop.mock.calls[0]![0] as { name: string; object: { kind: string; oid: number } };
+      expect(input.name).toBe("PUBLIC");
+      expect(input.object).toEqual({ kind: "user_mapping", oid: 30 });
+      expect(store.state.designers).toHaveLength(0);
+    });
   });
 });

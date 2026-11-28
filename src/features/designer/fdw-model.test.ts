@@ -1,9 +1,11 @@
 import { describe, expect, it } from "vitest";
 import type { ForeignDataWrapperDef } from "../../ipc/bindings/ForeignDataWrapperDef";
 import type { ObjectDef } from "../../ipc/bindings/ObjectDef";
+import type { UserMappingDef } from "../../ipc/bindings/UserMappingDef";
 import {
   asFdw, asForeignServer, asForeignTable, asUserMapping, fdwNotes, fdwPatch, foreignServerPatch, foreignTablePatch,
-  procChoices, procFromKey, procRefKey, procRefLabel, userMappingPatch,
+  procChoices, procFromKey, procRefKey, procRefLabel, userMappingOptionsUnreadable, userMappingPatch, userMappingRoleChoices,
+  userMappingRolePatch, PUBLIC_ROLE_KEY,
 } from "./fdw-model";
 
 const fdw = (p: Partial<ForeignDataWrapperDef> = {}): ForeignDataWrapperDef & { kind: "foreign_data_wrapper" } => ({
@@ -115,5 +117,53 @@ describe("fdwNotes", () => {
   it("validator ayrı; ikisi birden", () => {
     expect(fdwNotes(fdw(), fdw({ validator: v }))).toEqual(["validatorChanged"]);
     expect(fdwNotes(fdw({ handler: h }), fdw({ validator: v }))).toEqual(["handlerChanged", "validatorChanged"]);
+  });
+});
+
+describe("userMappingRoleChoices", () => {
+  it("public/PUBLIC/Public çıkar; lookup sırası korunur", () => {
+    expect(userMappingRoleChoices(["alice", "public", "bob", "PUBLIC", "Public", "carol"], null)).toEqual(["alice", "bob", "carol"]);
+  });
+  it("listede olmayan mevcut rol başa eklenir; listedeyse yinelenmez", () => {
+    expect(userMappingRoleChoices(["alice", "bob"], "gone")).toEqual(["gone", "alice", "bob"]);
+    expect(userMappingRoleChoices(["alice", "bob"], "bob")).toEqual(["alice", "bob"]);
+  });
+  it("null mevcut (PUBLIC) eklenmez; boş lookup → []; yinelenen ad bir kez", () => {
+    expect(userMappingRoleChoices(["alice"], null)).toEqual(["alice"]);
+    expect(userMappingRoleChoices([], null)).toEqual([]);
+    expect(userMappingRoleChoices(["a", "a"], null)).toEqual(["a"]);
+  });
+});
+
+describe("userMappingRolePatch", () => {
+  const um = (role: string | null): UserMappingDef => ({
+    server: "s", role, options: [], password: "keep", passwordSet: false, editable: true, unsupported: [],
+  });
+  it("PUBLIC_ROLE_KEY (\"\") → null; ad → ad; girdi değişmez", () => {
+    expect(PUBLIC_ROLE_KEY).toBe("");
+    const d = um("alice");
+    const p = userMappingRolePatch(d, "");
+    expect(p.role).toBeNull();
+    expect(p).not.toBe(d);
+    expect(d.role).toBe("alice");
+    expect(userMappingRolePatch(um(null), "bob").role).toBe("bob");
+    expect(userMappingRolePatch(um(null), " Bob ").role).toBe(" Bob ");
+  });
+  it("kind ve diğer alanlar korunur", () => {
+    const d = { ...um(null), kind: "user_mapping" as const, passwordSet: true };
+    expect(userMappingRolePatch(d, "x")).toEqual({ ...d, role: "x" });
+  });
+});
+
+describe("userMappingOptionsUnreadable", () => {
+  const um = (unsupported: string[]): UserMappingDef => ({
+    server: "s", role: null, options: [], password: "keep", passwordSet: false, editable: unsupported.length === 0, unsupported,
+  });
+  it("gerekçe var → true (önek eşleşmesi); yok → false; başka gerekçe → false", () => {
+    expect(userMappingOptionsUnreadable(um(["seçenekler okunamadı (yetki)"]))).toBe(true);
+    expect(userMappingOptionsUnreadable(um(["geçersiz UTF-8", "seçenekler okunamadı (yetki): ek"]))).toBe(true);
+    expect(userMappingOptionsUnreadable(um([]))).toBe(false);
+    expect(userMappingOptionsUnreadable(um(["gizli seçenek token"]))).toBe(false);
+    expect(userMappingOptionsUnreadable(um(["abonelik seçenekleri okunamadı (yetki)"]))).toBe(false);
   });
 });
