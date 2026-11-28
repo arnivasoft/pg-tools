@@ -2,7 +2,7 @@
 import { describe, expect, it } from "vitest";
 import type { GenericOption } from "../../ipc/bindings/GenericOption";
 import {
-  addOption, isRenamedOption, isSecretOptionName, optionWarnings, removeOption, removedOptions, restoreOption, updateOption,
+  addOption, isRenamedOption, isSecretOptionName, optionValueInputType, optionWarnings, removeOption, removedOptions, restoreOption, updateOption,
 } from "./options-model";
 
 const loaded = (name: string, value: string): GenericOption => ({ name, value, original: name });
@@ -94,6 +94,17 @@ describe("isSecretOptionName", () => {
     ["", false],
   ])("%j → %s", (name, want) => {
     expect(isSecretOptionName(name)).toBe(want);
+  });
+});
+
+describe("optionValueInputType (gizli anahtar satırının değeri maskelenir)", () => {
+  it("password / *password → password; diğerleri text", () => {
+    expect(optionValueInputType("password")).toBe("password");
+    expect(optionValueInputType("sslpassword")).toBe("password");
+    expect(optionValueInputType("PASSWORD ")).toBe("password");
+    expect(optionValueInputType("password_required")).toBe("text");
+    expect(optionValueInputType("host")).toBe("text");
+    expect(optionValueInputType("")).toBe("text");
   });
 });
 

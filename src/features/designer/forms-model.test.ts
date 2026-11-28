@@ -9,7 +9,7 @@ import type { SchemaDef } from "../../ipc/bindings/SchemaDef";
 import type { SequenceDef } from "../../ipc/bindings/SequenceDef";
 import { addColumn, groupIssues, issuesFor, moveColumn, removeColumn, updateColumn } from "./designer-model";
 import {
-  DATABASE_PATHS, DOMAIN_PATHS, EXTENSION_PATHS, FORM_PATHS, PARTITION_PATHS, POLICY_PATHS, TABLESPACE_PATHS, ROLE_PATHS, ROUTINE_PATHS, TRIGGER_PATHS, TYPE_PATHS, INDEX_PATHS, SCHEMA_PATHS, SEQUENCE_PATHS, TABLE_PATHS, VIEW_PATHS, MATVIEW_PATHS, asExtension, asIndex, asSchema, asSequence, btreeOnlyFields,
+  DATABASE_PATHS, DOMAIN_PATHS, EXTENSION_PATHS, FDW_PATHS, FOREIGN_SERVER_PATHS, FORM_PATHS, PARTITION_PATHS, POLICY_PATHS, TABLESPACE_PATHS, ROLE_PATHS, ROUTINE_PATHS, TRIGGER_PATHS, TYPE_PATHS, INDEX_PATHS, SCHEMA_PATHS, SEQUENCE_PATHS, TABLE_PATHS, VIEW_PATHS, MATVIEW_PATHS, asExtension, asIndex, asSchema, asSequence, btreeOnlyFields,
   columnKeyLabel, exactIssues, extensionEditPatch, extensionOptionLabel, extensionVersionNote, fillfactorEnabled,
   fillfactorFromInput, findExtension, incrementEditPatch, incrementSign, indexEditPatch, indexMethodPatch, indexReadOnlyReason,
   newIndexColumn, normalizeEmpty, normalizeTablespaceEdit, nullsFirstToSelect, orphanRowIssues, ownedByHint, restrictedControlDisabled, schemaEditPatch, sequenceSchemaPatch, tablespaceChoices,
@@ -384,10 +384,8 @@ describe("FORM_PATHS (tür → form eşlemesi)", () => {
   it("her ObjectKind için yol kümesi var", () => {
     const kinds = Object.keys(FORM_PATHS) as (keyof typeof FORM_PATHS)[];
     expect(kinds).toHaveLength(23);
-    // FDW ailesi ve publication/subscription formları Plan 40'ta: o zamana kadar boş küme.
-    const pending: ObjectKind[] = [
-      "foreign_data_wrapper", "foreign_server", "user_mapping", "foreign_table", "publication", "subscription",
-    ];
+    // User Mapping / Foreign Table (Plan 40a Task 5–6) ve publication/subscription (Plan 40b) formları: o zamana kadar boş küme.
+    const pending: ObjectKind[] = ["user_mapping", "foreign_table", "publication", "subscription"];
     expect(kinds.filter((k) => !pending.includes(k)).every((k) => FORM_PATHS[k].size > 0)).toBe(true);
     expect(pending.every((k) => FORM_PATHS[k].size === 0)).toBe(true);
     expect(FORM_PATHS.partition).toBe(PARTITION_PATHS);
@@ -594,10 +592,8 @@ describe("FORM_PATHS tam eşleme (Plan 19 Task 6: Partial yok)", () => {
     const kinds = Object.keys(all) as ObjectKind[];
     expect(kinds).toHaveLength(23);
     expect(Object.keys(FORM_PATHS).sort()).toEqual([...kinds].sort());
-    // FDW ailesi ve publication/subscription formları Plan 40'ta: o zamana kadar boş küme.
-    const pending: ObjectKind[] = [
-      "foreign_data_wrapper", "foreign_server", "user_mapping", "foreign_table", "publication", "subscription",
-    ];
+    // User Mapping / Foreign Table (Plan 40a Task 5–6) ve publication/subscription (Plan 40b) formları: o zamana kadar boş küme.
+    const pending: ObjectKind[] = ["user_mapping", "foreign_table", "publication", "subscription"];
     expect(kinds.filter((k) => !pending.includes(k)).every((k) => FORM_PATHS[k].size > 0)).toBe(true);
     expect(pending.every((k) => FORM_PATHS[k].size === 0)).toBe(true);
   });
@@ -630,5 +626,42 @@ describe("TABLESPACE_PATHS", () => {
     expect(g.byPath.get("options.maintenanceIoConcurrency")).toEqual(["a"]);
     expect(g.byPath.get("location")).toEqual(["c"]);
     expect(g.general).toEqual(["b"]);
+  });
+});
+
+describe("FDW_PATHS / FOREIGN_SERVER_PATHS (Plan 40a Task 4)", () => {
+  it("spec §14.2 kök anahtarları; FORM_PATHS eşlemesi", () => {
+    expect(FORM_PATHS.foreign_data_wrapper).toBe(FDW_PATHS);
+    expect(FORM_PATHS.foreign_server).toBe(FOREIGN_SERVER_PATHS);
+    expect([...FDW_PATHS].sort()).toEqual(["comment", "handler", "name", "object", "options", "owner", "validator"]);
+    expect([...FOREIGN_SERVER_PATHS].sort()).toEqual(
+      ["comment", "fdw", "name", "object", "options", "owner", "password", "serverType", "version"],
+    );
+  });
+  it("groupIssues: handler.schema ve options[2].name alana, old.options genel (FDW)", () => {
+    const g = groupIssues(
+      [
+        { path: "handler.schema", message: "h" }, { path: "options[2].name", message: "o" }, { path: "old.options", message: "x" },
+        { path: "validator.name", message: "v" },
+      ] as never,
+      FDW_PATHS,
+    );
+    expect(issuesFor(g, "handler")).toEqual(["h"]);
+    expect(issuesFor(g, "validator")).toEqual(["v"]);
+    expect(g.byPath.get("options[2].name")).toEqual(["o"]);
+    expect(g.general).toEqual(["x"]);
+  });
+  it("groupIssues: password ve options[2].name alana, old.options genel (Server)", () => {
+    const g = groupIssues(
+      [
+        { path: "password", message: "p" }, { path: "options[2].name", message: "o" }, { path: "old.options", message: "x" },
+        { path: "serverType", message: "t" }, { path: "handler.schema", message: "h" },
+      ] as never,
+      FOREIGN_SERVER_PATHS,
+    );
+    expect(g.byPath.get("password")).toEqual(["p"]);
+    expect(g.byPath.get("options[2].name")).toEqual(["o"]);
+    expect(g.byPath.get("serverType")).toEqual(["t"]);
+    expect(g.general).toEqual(["x", "h"]);
   });
 });

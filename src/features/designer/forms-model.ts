@@ -102,9 +102,13 @@ export const PARTITION_PATHS: ReadonlySet<string> = new Set([
   "parentSchema", "parentTable", "schema", "name", "bound", "partitionBy", "tablespace", "owner", "comment", "object",
 ]);
 export const TABLESPACE_PATHS: ReadonlySet<string> = new Set(["name", "owner", "location", "options", "comment", "object"]);
-/** FDW / Server / User Mapping / Foreign Table: formlar Plan 40'ta; o zamana kadar boş küme (tüm hatalar genel şeride). */
-export const FDW_PATHS: ReadonlySet<string> = new Set();
-export const FOREIGN_SERVER_PATHS: ReadonlySet<string> = new Set();
+/** FDW (Plan 40a Task 4; spec §14.2): kök anahtarlar; `handler.schema|name`, `options[i].name|value` alt yollar. */
+export const FDW_PATHS: ReadonlySet<string> = new Set(["name", "owner", "handler", "validator", "options", "comment", "object"]);
+/** Foreign Server (Plan 40a Task 4; spec §14.2). */
+export const FOREIGN_SERVER_PATHS: ReadonlySet<string> = new Set([
+  "name", "fdw", "serverType", "version", "owner", "options", "password", "comment", "object",
+]);
+/** User Mapping / Foreign Table: formlar Plan 40a Task 5–6'da; o zamana kadar boş küme (tüm hatalar genel şeride). */
 export const USER_MAPPING_PATHS: ReadonlySet<string> = new Set();
 export const FOREIGN_TABLE_PATHS: ReadonlySet<string> = new Set();
 /** Publication / Subscription (Plan 39b): formlar Plan 40'ta; o zamana kadar boş küme. */

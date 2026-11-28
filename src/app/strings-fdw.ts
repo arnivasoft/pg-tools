@@ -23,8 +23,42 @@ export const tfdw = {
       valueTooLong: "Değer 8192 baytı aşıyor.",
     },
   },
-  fdw: {},
-  server: {},
+  fdw: {
+    sections: { general: "Genel", functions: "HANDLER / VALIDATOR", options: "Seçenekler (OPTIONS)" },
+    /** Karar 11: create/alter üstünde bilgi notu (42501 ipucu arka uçtan da gelir). */
+    superuserNote: "FDW oluşturmak ve değiştirmek süper kullanıcı yetkisi ister.",
+    name: "Ad",
+    rename: "Yeniden adlandır",
+    namePlaceholder: "fdw_adi",
+    handler: "HANDLER",
+    validator: "VALIDATOR",
+    none: "(yok)",
+    handlerHint: "HANDLER yoksa FDW yalnız seçenek doğrulaması için kullanılır; foreign table sorgulanamaz.",
+    validatorHint: "pg_catalog.postgresql_fdw_validator yerleşik doğrulayıcıdır.",
+    lookupFailed: "Fonksiyon listesi alınamadı; yalnız mevcut değer seçilebilir.",
+    /** spec §14.3 not metinleri (ikisi de Yıkıcı). */
+    notes: {
+      handlerChanged: "Bu FDW'yi kullanan foreign table'ların davranışı değişir (Yıkıcı).",
+      validatorChanged: "Mevcut seçenekler yeni doğrulayıcıyla yeniden denetlenmez; geçersiz kalabilir (Yıkıcı).",
+    },
+  },
+  server: {
+    sections: { general: "Genel", options: "Seçenekler (OPTIONS)", password: "Parola" },
+    fdw: "Foreign Data Wrapper",
+    name: "Ad",
+    rename: "Yeniden adlandır",
+    namePlaceholder: "server_adi",
+    serverType: "Tür (TYPE)",
+    serverTypePlaceholder: "(yok)",
+    /** Karar 12: alter'da salt okunur; boşsa —. */
+    serverTypeEmpty: "—",
+    serverTypeAlterHint: "Tür değiştirilemez; yeniden oluşturun.",
+    version: "Sürüm (VERSION)",
+    versionPlaceholder: "(yok)",
+    versionHint: "Boş bırakılırsa sürüm kaldırılır (VERSION NULL).",
+    /** Karar 12: postgres_fdw ipucu. */
+    passwordHint: "postgres_fdw server'ında parola user mapping'de tutulur; server'da password geçersiz seçenektir (HV00D).",
+  },
   userMapping: {},
   table: {},
 } as const;

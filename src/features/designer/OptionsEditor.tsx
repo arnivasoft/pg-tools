@@ -13,7 +13,7 @@ import { issuesFor } from "./designer-model";
 import { invalidClass, type FormProps } from "./FormParts";
 import { exactIssues, orphanRowIssues } from "./forms-model";
 import {
-  addOption, isRenamedOption, optionWarnings, removeOption, removedOptions, restoreOption, updateOption,
+  addOption, isRenamedOption, optionValueInputType, optionWarnings, removeOption, removedOptions, restoreOption, updateOption,
   type OptionScope, type OptionWarning,
 } from "./options-model";
 
@@ -97,9 +97,11 @@ export function OptionsEditor(
                     value={o().name}
                     onInput={(ev) => props.onChange(updateOption(props.list, i, { name: ev.currentTarget.value }))}
                   />
+                  {/* Gizli anahtar adlı satırın değeri maskelenir (açık metin gösterilmez). */}
                   <input
+                    type={optionValueInputType(o().name)}
                     class={`${inputClass} min-w-0 flex-1 font-mono${invalidClass(valueErrors().length > 0)}`}
-                    autocomplete="off"
+                    autocomplete={optionValueInputType(o().name) === "password" ? "new-password" : "off"}
                     spellcheck={false}
                     aria-label={t.valueLabel(rowName())}
                     aria-describedby={valueDesc()}

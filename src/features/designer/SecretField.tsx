@@ -1,14 +1,15 @@
 // Tek alanlı gizli değer girdisi (tembel parça; Plan 40a Karar 6–8): Server/User Mapping `password` seçeneği ve (40b)
 // abonelik bağlantı dizgesi. Rol parolasının iki alanlı biçimi (`RoleForm` `PasswordInputs`) değişmez.
-// Değer YALNIZCA bu bileşenin yerel sinyalinde ve denetleyicinin `secrets` haritasında (`setSecret`) bulunur; taslağa
+// Değer YALNIZCA bu bileşenin yerel sinyalinde (`secret-input.ts`) ve denetleyicinin `secrets` haritasında (`setSecret`) bulunur; taslağa
 // yalnızca niyet (`intent`) girer. Değer hiçbir metne, `title`'a, `aria-*`'a ya da iletiye konmaz (yalnız `input.value`
 // özelliği); depolamaya ve günlüğe yazılmaz. Geçersiz değer denetleyiciye verilmez (kapı `password` nedeniyle kapalı kalır).
-import { For, Show, createEffect, createSignal, createUniqueId, on, onCleanup } from "solid-js";
+import { For, Show, createUniqueId } from "solid-js";
 import { tdes } from "../../app/strings-designer";
 import type { PasswordChange } from "../../ipc/bindings/PasswordChange";
 import { inputClass } from "../../ui/Field";
 import { issuesFor } from "./designer-model";
 import { invalidClass, type FormProps } from "./FormParts";
+import { createSecretInput } from "./secret-input";
 import { secretChoices, secretValueIssue } from "./secret-model";
 
 const join = (...ids: (string | false | null | undefined)[]) => ids.filter(Boolean).join(" ") || undefined;
@@ -27,63 +28,10 @@ export function SecretField(
 ) {
   const id = createUniqueId();
   const s = tdes.secret;
-  const [value, setValue] = createSignal("");
-  // Yerel ileti yalnız alan bir kez değiştikten sonra gösterilir (boş alan açılışta hata göstermez).
-  const [touched, setTouched] = createSignal(false);
-  // Denetleyicide bu alandan saklanan değer var mı (yalnızca bayrak; değerin kopyası tutulmaz).
-  let sentReady = false;
-  const clearInput = () => {
-    setValue("");
-    setTouched(false);
-  };
-  const forget = () => {
-    if (sentReady) {
-      sentReady = false;
-      props.designer.setSecret(props.tabId, null);
-    }
-  };
-  // Geçerli değer her girdide denetleyiciye yeniden verilir (değişmeyen değer dürtme yapmaz); geçersizleşince, daha
-  // önce verilmişse silinir.
-  const sync = () => {
-    if (props.intent !== "set") return;
-    const v = value();
-    if (secretValueIssue(props.kind, v) === null) {
-      props.designer.setSecret(props.tabId, v);
-      sentReady = props.designer.secretReady(props.tabId);
-    } else {
-      forget();
-    }
-  };
-  // (1) Denetleyici değeri kendisi sildiyse (başarılı uygulama, yeniden yükleme, bağlantı kaybı): alan temizlenir.
-  createEffect(
-    on(
-      () => props.designer.secretReady(props.tabId),
-      (ready) => {
-        if (!ready && sentReady) {
-          sentReady = false;
-          clearInput();
-        }
-      },
-      { defer: true },
-    ),
-  );
-  // (2) Niyet `set` dışına çıktı ya da sekme düzenlenemez duruma (yükleniyor/kesik/yok) geçti: alan temizlenir.
-  createEffect(
-    on(
-      () => props.intent !== "set" || props.model.status !== "ready",
-      (leave) => {
-        if (!leave) return;
-        clearInput();
-        forget();
-      },
-    ),
-  );
-  // (3) Bileşen kalkınca (sekme kapanışı, form değişimi): alan temizlenir, değer silinir.
-  onCleanup(() => {
-    clearInput();
-    forget();
-  });
-
+  // Yaşam döngüsü (girdi, denetleyiciye verme, silinme koşulları) `createSecretInput`'ta (DOM'suz test edilir).
+  const secret = createSecretInput(props);
+  const value = secret.value;
+  const touched = secret.touched;
   const errors = () => issuesFor(props.issues, props.path);
   const local = () => (props.intent === "set" && touched() ? secretValueIssue(props.kind, value()) : null);
   const choices = () => secretChoices(props.mode, props.passwordSet);
@@ -130,11 +78,7 @@ export function SecretField(
             aria-invalid={local() !== null || errors().length > 0}
             disabled={props.disabled}
             value={value()}
-            onInput={(ev) => {
-              setValue(ev.currentTarget.value);
-              setTouched(true);
-              sync();
-            }}
+            onInput={(ev) => secret.input(ev.currentTarget.value)}
           />
         </div>
         <Show when={local()}>

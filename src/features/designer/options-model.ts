@@ -61,6 +61,14 @@ export function isSecretOptionName(name: string): boolean {
   return SECRET_NAME.test(name);
 }
 
+/**
+ * Değer girdisinin türü: gizli anahtar adlı satırın (`password`, `*password`) değeri hiçbir zaman açık metin gösterilmez
+ * (`password`); uyarı yine parola alanına yönlendirir. Diğer satırlar düz metin.
+ */
+export function optionValueInputType(name: string): "password" | "text" {
+  return isSecretOptionName(name) ? "password" : "text";
+}
+
 export type OptionWarning = "emptyName" | "hasEquals" | "duplicate" | "secretKey" | "nul" | "valueTooLong";
 
 /**
