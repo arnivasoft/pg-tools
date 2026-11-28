@@ -181,3 +181,62 @@ describe("refresh-model: partition tablesNodeId", () => {
     expect(extraRefreshIds(tree(["oth-t"]), { ...CTX, tablesNodeId: "oth-t" }, info({ before: seq(), after: seq({ comment: "c" }) }), null)).toEqual([]);
   });
 });
+
+describe("refresh-model: foreign table (Plan 40a Karar 18)", () => {
+  const ft = (p: Record<string, unknown> = {}): ObjectDef =>
+    ({ kind: "foreign_table", schema: "public", name: "remote_orders", owner: null, server: "srv", columns: [], options: [], comment: null, editable: true, unsupported: [], ...p }) as ObjectDef;
+  /** `tree()` + public/other altında Foreign Tables; foreign table → Columns → kolon. */
+  function ftTree(loaded: string[] = []): TreeState {
+    const s = tree();
+    const add = (id: string, parent: string, kind: NodeKind, label: string) => {
+      s.nodes.set(id, { id, kind, label, detail: null, hasChildren: false, serverId: null, flags, color: null, tag: null } as TreeNode);
+      s.parent.set(id, parent);
+      s.children.set(parent, [...(s.children.get(parent) ?? []), id]);
+    };
+    add("pub-ft", "pub", "foreignTableCollection", "Foreign Tables");
+    add("oth-ft", "oth", "foreignTableCollection", "Foreign Tables");
+    add("ftbl", "pub-ft", "foreignTable", "remote_orders");
+    add("ft-cols", "ftbl", "columnCollection", "Columns");
+    add("ft-col2", "ft-cols", "column", "amount");
+    // `ftbl` çocukları ve `ft-cols` çocukları add() ile yüklü sayılır; testler yüklü olmayanı ayrıca siler.
+    for (const id of loaded) if (!s.children.has(id)) s.children.set(id, []);
+    return s;
+  }
+  const FCTX: OpenContext = { databaseNodeId: "db", tableNodeId: "ftbl" };
+
+  it("alter (kolon düğümünden açılmış ctx.tableNodeId): yüklü columnCollection + üst Foreign Tables koleksiyonu", () => {
+    const a = info({ before: ft(), after: ft({ comment: "c" }) });
+    expect(extraRefreshIds(ftTree(), FCTX, a, "ftbl")).toEqual(["pub-ft", "ft-cols"]);
+  });
+
+  it("columnCollection yüklü değilse eklenmez", () => {
+    const t = ftTree();
+    t.children.delete("ft-cols");
+    expect(extraRefreshIds(t, FCTX, info({ before: ft(), after: ft({ comment: "c" }) }), "ftbl")).toEqual(["pub-ft"]);
+  });
+
+  it("şema değişiminde yeni şemanın yüklü foreignTableCollection'ı; yüklü değilse eklenmez", () => {
+    const move = info({ before: ft(), after: ft({ schema: "other" }) });
+    expect(extraRefreshIds(ftTree(["oth-ft"]), FCTX, move, "ftbl")).toEqual(["pub-ft", "ft-cols", "oth-ft"]);
+    expect(extraRefreshIds(ftTree(), FCTX, move, "ftbl")).toEqual(["pub-ft", "ft-cols"]);
+  });
+
+  it("create'ten dönüşte etiketle bulunan foreignTable düğümünün kolonları; aynı etiketli tablo düğümü seçilmez", () => {
+    const ctx: OpenContext = { databaseNodeId: "db", tableNodeId: null, collectionNodeId: "pub-ft" };
+    const created = info({ mode: "create", before: null, after: ft() });
+    expect(extraRefreshIds(ftTree(), ctx, created, "pub-ft")).toEqual(["ft-cols"]);
+    // Tables koleksiyonundaki "orders" tablosu foreign table olarak eşlenmez.
+    const tctx: OpenContext = { databaseNodeId: "db", tableNodeId: null, collectionNodeId: "pub-t" };
+    expect(extraRefreshIds(ftTree(["cols"]), tctx, info({ mode: "create", before: null, after: ft({ name: "orders" }) }), "pub-t")).toEqual([]);
+  });
+
+  it("tablo davranışı aynı (gerileme): foreign table eklenmesi tablo sonuçlarını değiştirmez", () => {
+    const a = info({ before: tbl(), after: tbl({ comment: "c" }) });
+    expect(extraRefreshIds(ftTree(["cols", "cons", "idx", "trg"]), CTX, a, null)).toEqual(["pub-t", "cols", "cons", "idx"]);
+    expect(extraRefreshIds(ftTree(["oth-t"]), CTX, info({ before: tbl(), after: tbl({ schema: "other" }) }), null)).toEqual(["pub-t", "oth-t"]);
+  });
+
+  it("titleAfterApply: foreign table yeniden adlandırma → yeni ad", () => {
+    expect(titleAfterApply(info({ before: ft(), after: ft({ name: "r2" }) }))).toBe(tdes.tab.edit("Foreign Table", "r2"));
+  });
+});

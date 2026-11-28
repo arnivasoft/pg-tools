@@ -156,7 +156,10 @@ export function createDesignerOpener(deps: DesignerOpenDeps) {
         if (mode === "rename") designer.requestFocus(id, "name");
         else if (target.focus) designer.requestFocus(id, focusFieldOf(target.focus));
       };
-      const tableNode = object.kind === "table" ? (node.kind === "table" ? node : ancestorOfKind(deps.tree(), nodeId, ["table"])) : null;
+      // Tablo / foreign table (Plan 40a Karar 18): düğümün kendisi o türdense kendisi, değilse (kolon/kısıt düğümü) o türdeki
+      // atası. Sekme başlığı ve `OpenContext.tableNodeId` bu düğümden kurulur (kolon etiketi değil).
+      const tableKind = object.kind === "table" ? "table" : object.kind === "foreign_table" ? "foreignTable" : null;
+      const tableNode = tableKind === null ? null : node.kind === tableKind ? node : ancestorOfKind(deps.tree(), nodeId, [tableKind]);
       const ctx: OpenContext = {
         databaseNodeId: ancestorOfKind(deps.tree(), nodeId, ["database"])?.id ?? null, tableNodeId: tableNode?.id ?? null,
         ...(target.tablesRefreshNodeId && { tablesNodeId: target.tablesRefreshNodeId }),

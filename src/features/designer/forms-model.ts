@@ -110,8 +110,13 @@ export const FOREIGN_SERVER_PATHS: ReadonlySet<string> = new Set([
 ]);
 /** User Mapping (Plan 40a Task 5; spec §14.2): ad/sahip/yorum yok; `cascade` yalnız silme diyaloğunda (genel şerit). */
 export const USER_MAPPING_PATHS: ReadonlySet<string> = new Set(["server", "role", "options", "password", "object"]);
-/** Foreign Table: form Plan 40a Task 6'da; o zamana kadar boş küme (tüm hatalar genel şeride). */
-export const FOREIGN_TABLE_PATHS: ReadonlySet<string> = new Set();
+/**
+ * Foreign Table (Plan 40a Task 6; spec §14.2): kök anahtarlar; `columns[j].name|typeName|default|collation|original` ve
+ * `columns[j].options[i].name|value` alt yollar. Üst-düzey `columns` (sıra/döngüsel ad hatası) `groupIssues` gereği genel şeritte.
+ */
+export const FOREIGN_TABLE_PATHS: ReadonlySet<string> = new Set([
+  "schema", "name", "owner", "server", "columns", "options", "comment", "object",
+]);
 /** Publication / Subscription (Plan 39b): formlar Plan 40'ta; o zamana kadar boş küme. */
 export const PUBLICATION_PATHS: ReadonlySet<string> = new Set();
 export const SUBSCRIPTION_PATHS: ReadonlySet<string> = new Set();

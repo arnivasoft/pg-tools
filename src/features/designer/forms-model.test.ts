@@ -9,7 +9,7 @@ import type { SchemaDef } from "../../ipc/bindings/SchemaDef";
 import type { SequenceDef } from "../../ipc/bindings/SequenceDef";
 import { addColumn, groupIssues, issuesFor, moveColumn, removeColumn, updateColumn } from "./designer-model";
 import {
-  DATABASE_PATHS, DOMAIN_PATHS, EXTENSION_PATHS, FDW_PATHS, FOREIGN_SERVER_PATHS, FORM_PATHS, USER_MAPPING_PATHS, PARTITION_PATHS, POLICY_PATHS, TABLESPACE_PATHS, ROLE_PATHS, ROUTINE_PATHS, TRIGGER_PATHS, TYPE_PATHS, INDEX_PATHS, SCHEMA_PATHS, SEQUENCE_PATHS, TABLE_PATHS, VIEW_PATHS, MATVIEW_PATHS, asExtension, asIndex, asSchema, asSequence, btreeOnlyFields,
+  DATABASE_PATHS, DOMAIN_PATHS, EXTENSION_PATHS, FDW_PATHS, FOREIGN_SERVER_PATHS, FOREIGN_TABLE_PATHS, FORM_PATHS, USER_MAPPING_PATHS, PARTITION_PATHS, POLICY_PATHS, TABLESPACE_PATHS, ROLE_PATHS, ROUTINE_PATHS, TRIGGER_PATHS, TYPE_PATHS, INDEX_PATHS, SCHEMA_PATHS, SEQUENCE_PATHS, TABLE_PATHS, VIEW_PATHS, MATVIEW_PATHS, asExtension, asIndex, asSchema, asSequence, btreeOnlyFields,
   columnKeyLabel, exactIssues, extensionEditPatch, extensionOptionLabel, extensionVersionNote, fillfactorEnabled,
   fillfactorFromInput, findExtension, incrementEditPatch, incrementSign, indexEditPatch, indexMethodPatch, indexReadOnlyReason,
   newIndexColumn, normalizeEmpty, normalizeTablespaceEdit, nullsFirstToSelect, orphanRowIssues, ownedByHint, restrictedControlDisabled, schemaEditPatch, sequenceSchemaPatch, tablespaceChoices,
@@ -384,8 +384,8 @@ describe("FORM_PATHS (tür → form eşlemesi)", () => {
   it("her ObjectKind için yol kümesi var", () => {
     const kinds = Object.keys(FORM_PATHS) as (keyof typeof FORM_PATHS)[];
     expect(kinds).toHaveLength(23);
-    // Foreign Table (Plan 40a Task 6) ve publication/subscription (Plan 40b) formları: o zamana kadar boş küme.
-    const pending: ObjectKind[] = ["foreign_table", "publication", "subscription"];
+    // publication/subscription formları Plan 40b'de: o zamana kadar boş küme; diğer her tür boş olmayan küme.
+    const pending: ObjectKind[] = ["publication", "subscription"];
     expect(kinds.filter((k) => !pending.includes(k)).every((k) => FORM_PATHS[k].size > 0)).toBe(true);
     expect(pending.every((k) => FORM_PATHS[k].size === 0)).toBe(true);
     expect(FORM_PATHS.partition).toBe(PARTITION_PATHS);
@@ -592,8 +592,8 @@ describe("FORM_PATHS tam eşleme (Plan 19 Task 6: Partial yok)", () => {
     const kinds = Object.keys(all) as ObjectKind[];
     expect(kinds).toHaveLength(23);
     expect(Object.keys(FORM_PATHS).sort()).toEqual([...kinds].sort());
-    // Foreign Table (Plan 40a Task 6) ve publication/subscription (Plan 40b) formları: o zamana kadar boş küme.
-    const pending: ObjectKind[] = ["foreign_table", "publication", "subscription"];
+    // publication/subscription formları Plan 40b'de: o zamana kadar boş küme; diğer her tür boş olmayan küme.
+    const pending: ObjectKind[] = ["publication", "subscription"];
     expect(kinds.filter((k) => !pending.includes(k)).every((k) => FORM_PATHS[k].size > 0)).toBe(true);
     expect(pending.every((k) => FORM_PATHS[k].size === 0)).toBe(true);
   });
@@ -682,5 +682,25 @@ describe("USER_MAPPING_PATHS (Plan 40a Task 5)", () => {
     expect(issuesFor(g, "role")).toEqual(["r"]);
     expect(g.byPath.get("options[0].value")).toEqual(["v"]);
     expect(g.general).toEqual(["c", "x", "n"]);
+  });
+});
+
+describe("FOREIGN_TABLE_PATHS (Plan 40a Task 6)", () => {
+  it("spec §14.2 kök anahtarları; FORM_PATHS eşlemesi", () => {
+    expect(FORM_PATHS.foreign_table).toBe(FOREIGN_TABLE_PATHS);
+    expect([...FOREIGN_TABLE_PATHS].sort()).toEqual(["columns", "comment", "name", "object", "options", "owner", "schema", "server"]);
+  });
+  it("groupIssues: columns[1].options[0].name ve server alana; üst-düzey columns ve old.* genel", () => {
+    const g = groupIssues(
+      [
+        { path: "columns[1].options[0].name", message: "o" }, { path: "server", message: "s" }, { path: "columns", message: "c" },
+        { path: "columns[0].typeName", message: "t" }, { path: "old.columns", message: "x" }, { path: "password", message: "p" },
+      ] as never,
+      FOREIGN_TABLE_PATHS,
+    );
+    expect(g.byPath.get("columns[1].options[0].name")).toEqual(["o"]);
+    expect(issuesFor(g, "columns")).toEqual(["o", "t"]);
+    expect(issuesFor(g, "server")).toEqual(["s"]);
+    expect(g.general).toEqual(["c", "x", "p"]);
   });
 });

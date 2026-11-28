@@ -73,5 +73,38 @@ export const tfdw = {
     optionsUnreadable:
       "Seçenekleri görmek için server sahibi ya da eşlemenin kendi kullanıcısı olmalısınız; bu eşleme buradan silinemez de.",
   },
-  table: {},
+  table: {
+    sections: { general: "Genel", columns: "Kolonlar", options: "Seçenekler (OPTIONS)", columnOptions: "Kolon seçenekleri" },
+    schema: "Şema",
+    schemaAlterHint: "Şema değişirse foreign table SET SCHEMA ile taşınır.",
+    name: "Ad",
+    rename: "Yeniden adlandır",
+    namePlaceholder: "foreign_table_adi",
+    server: "Server",
+    serverPick: "(server seçin)",
+    /** Karar 14: alter'da salt okunur. */
+    serverAlterHint: "Foreign table başka bir server'a taşınamaz.",
+    serverLookupFailed: "Server listesi alınamadı; yalnız mevcut değer seçilebilir.",
+    columnsEmpty: "Kolon yok (foreign table kolonsuz olabilir).",
+    addColumn: "Kolon ekle",
+    /** Sürekli ipucu (Karar 14). */
+    orderHint: "Kolon sırası değiştirilemez; yeni kolonlar sona eklenir.",
+    columnName: "Ad",
+    columnNameLabel: (i: number) => `Kolon ${i} adı`,
+    columnNamePlaceholder: "kolon_adi",
+    typeName: "Tip",
+    notNull: "NOT NULL",
+    default: "DEFAULT",
+    defaultPlaceholder: "(yok)",
+    collation: "COLLATE",
+    collationPlaceholder: "(varsayılan)",
+    newBadge: "yeni",
+    /** spec §14.3 not metinleri (Safe ama notlu). */
+    notes: { typeChanged: "Uzak veri dönüştürülmez; yalnız yerel tanım değişir." },
+    removed: "Kaldırılacak kolonlar",
+    removedNote: "Yalnız yerel tanımdan çıkar; uzak veri etkilenmez.",
+    restore: (n: string) => `${n} kolonunu geri al`,
+    /** Karar 15: odak isteğindeki kolon taslakta yok. */
+    columnMissing: "Bu kolon tanımda bulunamadı (yeniden yükleyin).",
+  },
 } as const;
