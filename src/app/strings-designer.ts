@@ -1,6 +1,8 @@
 // Nesne diyaloğu (designer) metinleri. Yalnızca tembel designer parçası içe aktarır: ana pakette durmasın diye ayrı
 // modüldedir (ana paketin designer metinleri `t.menu.*`). PostgreSQL terimleri İngilizce kalır.
+import type { PasswordChange } from "../ipc/bindings/PasswordChange";
 import type { Risk } from "../ipc/bindings/Risk";
+import type { SecretKind } from "../features/designer/secret-model";
 
 export const tdes = {
   loading: "Yükleniyor…",
@@ -130,6 +132,10 @@ export const tdes = {
     confirmationRequired: "Bu değişiklik onay gerektiriyor; önizlemeyi kontrol edip onaylayın.",
     /** Uygula kapalıyken gerekçe (`ApplyGate.reason === "password"`). */
     password: "Parolayı iki alana aynı girin.",
+    /** Plan 40a: Server/User Mapping `password` seçeneği (`SecretKind = "optionPassword"`). */
+    secretOption: "Parolayı girin.",
+    /** Plan 40a (formu 40b): abonelik bağlantı dizgesi (`SecretKind = "connection"`). */
+    secretConnection: "Bağlantı dizgesini girin.",
     /** `role_password_missing` reddi (arka uç parolayı almadı). */
     passwordMissing: "Parola gönderilmedi; parolayı yeniden girip uygulayın.",
   },
@@ -318,4 +324,29 @@ export const tdes = {
     moveDown: (row: string) => `${row} aşağı taşı`,
     empty: "Satır yok.",
   },
+  /**
+   * Plan 40a: tek alanlı gizli değer (`SecretField`; Server/User Mapping parolası, 40b'de bağlantı dizgesi). Değer hiçbir
+   * metne konmaz; iletiler yalnız sorun türünü söyler.
+   */
+  secret: {
+    legend: { optionPassword: "Parola (password seçeneği)", connection: "Bağlantı dizgesi" },
+    choice: (c: PasswordChange, mode: "create" | "alter") =>
+      c === "keep" ? (mode === "create" ? "Parola yok" : "Değiştirme") : c === "set" ? (mode === "create" ? "Parola ayarla" : "Yeni parola") : "Parolayı kaldır",
+    /** Değer alanının etiketi. */
+    set: { optionPassword: "Parola", connection: "Bağlantı dizgesi (conninfo)" },
+    clearNote: "Kaydedilen parola sunucudan kaldırılır.",
+    privacy: {
+      optionPassword:
+        "Değer yalnız uygulamada gönderilir ve kaydedilmez; önizlemede ******** görünür. Sunucu günlüğüne düşebilir (log_statement, pg_stat_statements).",
+      connection:
+        "Değer yalnız uygulamada gönderilir ve kaydedilmez; önizlemede ******** görünür. Sunucu günlüğüne düşebilir (log_statement, pg_stat_statements).",
+    },
+    issue: { empty: "Değer boş olamaz.", nul: "Değer NUL karakteri içeremez.", tooLong: "Değer çok uzun." },
+    state: { set: "Parola tanımlı", unset: "Parola tanımlı değil", unknown: "Bilinmiyor (okunamadı)" },
+  },
 } as const;
+
+/** Plan 40a Karar 9: `blocked: "password"` kapı metni gizli değer türüne göre (rol ya da bilinmiyor → mevcut metin). */
+export function secretGateText(kind: SecretKind | null): string {
+  return kind === "optionPassword" ? tdes.gate.secretOption : kind === "connection" ? tdes.gate.secretConnection : tdes.gate.password;
+}

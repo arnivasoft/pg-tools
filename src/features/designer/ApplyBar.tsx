@@ -1,16 +1,17 @@
 // Designer uygulama çubuğu (tembel parça): risk özeti, lock_timeout, kapıya göre onay denetimleri ve düğmeler.
 // Kapı (`peekApplyGate`) yalnızca arayüz içindir; denetleyici `apply` anında kapıyı yeniden hesaplar (arayüze güvenmez).
 // Enter yıkıcı eylemi onaylamaz: onay kutusu ve Uygula ayrı denetimlerdir, ad alanında Enter gönderim yapmaz.
-// Gizlenmiş (parola) ifadeli planda "Query Tool'da aç" kapalıdır (`scriptActionsEnabled`; işleyici de erken döner).
+// Gizlenmiş (parola/bağlantı dizgesi) ifadeli planda "Query Tool'da aç" kapalıdır (`scriptActionsEnabled`; işleyici de erken döner).
 // Kısmi create (`partialCreated`): Uygula kapalı (kapı `partial`), şerit "Düzenle olarak aç" sunar (aynı sekme alter olur).
 import { Play, SquareTerminal, X } from "lucide-solid";
 import { For, Show, createUniqueId } from "solid-js";
-import { tdes } from "../../app/strings-designer";
+import { secretGateText, tdes } from "../../app/strings-designer";
 import { Button } from "../../ui/Button";
 import { inputClass } from "../../ui/Field";
 import type { DesignerController, DesignerModel } from "./designer-controller";
 import { canSubmit, scriptActionsEnabled, scriptWithRanges, type ApplyGate } from "./designer-model";
 import { RiskBadge } from "./RiskBadge";
+import { secretKindOf } from "./secret-model";
 
 /** lock_timeout seçenekleri (ms; 0 = sınırsız). */
 const LOCK_TIMEOUTS = [1000, 5000, 30000, 0];
@@ -46,7 +47,8 @@ export default function ApplyBar(props: {
   /** Uygula kapalıyken gerekçe. */
   const applyTitle = () => {
     const g = gate();
-    if (g.kind === "blocked") return g.reason === "password" ? tdes.gate.password : b.blocked[g.reason];
+    // Gizli değer kapısı: metin türe göre (rol / seçenek parolası / bağlantı dizgesi — Plan 40a Karar 9).
+    if (g.kind === "blocked") return g.reason === "password" ? secretGateText(secretKindOf(props.model.draft)) : b.blocked[g.reason];
     if (submittable()) return undefined;
     return g.kind === "needsProductionName" ? b.needsName : g.kind === "needsConfirm" ? b.needsConfirm : undefined;
   };

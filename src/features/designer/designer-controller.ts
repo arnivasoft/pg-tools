@@ -19,10 +19,11 @@
 //   Yetki sekmeleri her zaman `alter` kipindedir; yükleme/yeniden yükleme varyanta göre `ddl_load_acl` /
 //   `ddl_load_default_acl` ile yapılır. İstekler `privileges` / `default_privileges`; uygulama sonrası yalnız yeniden
 //   yüklenir (başlık değişimi, `onApplied`, ağaç yenilemesi yok).
-// - Parola (Plan 15): değer yalnızca tepkisiz `secrets` haritasında (sekme başına) ve tek `ddl_apply` çağrısının
+// - Gizli değer — rol parolası, gizli seçenek değeri ya da bağlantı dizgesi (Plan 40a): değer yalnızca tepkisiz `secrets` haritasında (sekme başına) ve tek `ddl_apply` çağrısının
 //   `options.password` alanında bulunur; modele, `PlanRequest`'e, kirli karşılaştırmasına, bildirime, günlüğe girmez.
 //   Başarılı uygulamada, yeniden yüklemede, kapanışta, sekme düşünce (bağlantı kaybı/oturumlar kapandı/nesne yok) ve
-//   taslağın parola niyeti `set` dışına çıkınca silinir. `secretReady` `registry` sinyaline bağlıdır.
+//   taslağın gizli değer niyeti `set` dışına çıkınca silinir (tür ve niyet: `secretKindOf`). `secretReady` `registry`
+//   sinyaline bağlıdır.
 import { createSignal, type Accessor, type Setter } from "solid-js";
 import { tdes } from "../../app/strings-designer";
 import type { ToastKind } from "../../app/toast-model";
@@ -51,6 +52,7 @@ import { createDropController } from "./drop-controller";
 import { dropRequest, matchesObject } from "./drop-model";
 import { classifyError, designerErrorText, failedText } from "./errors";
 import { PREVIEW_DELAY_MS, createPreviewer, type PreviewDeps, type Previewer } from "./preview";
+import { secretKindOf, secretValueIssue, type SecretKind } from "./secret-model";
 
 export { aclTabKey, defaultAclTabKey } from "./designer-model";
 
@@ -600,8 +602,8 @@ export function createDesignerController(deps: DesignerControllerDeps) {
     update(e, (cur) => ({
       ...cur, draft: next, version: cur.version + 1, dirty: dirtyOf(e, next, cur), outcome: null, applyError: null,
     }));
-    // Parola niyeti `set` değilse (keep/clear ya da rol dışı) girilmiş parola tutulmaz.
-    if (!(variant === "object" && isObjectDef(next) && next.kind === "role" && next.password === "set")) forgetSecret(tabId);
+    // Gizli değer niyeti `set` değilse (keep/clear ya da gizli değeri olmayan tür) girilmiş değer tutulmaz.
+    if (!(variant === "object" && secretKindOf(next) !== null)) forgetSecret(tabId);
     startPreview(e, false);
   };
   const edit = (tabId: string, f: (draft: ObjectDef) => ObjectDef | void) => editDef<ObjectDef>(tabId, "object", f);
@@ -935,17 +937,20 @@ export function createDesignerController(deps: DesignerControllerDeps) {
     return slot.promise;
   };
 
-  // ---- parola
+  // ---- gizli değer (rol parolası, gizli seçenek değeri, bağlantı dizgesi)
   /**
-   * Formun girdiği parola (iki alan eşleşince değer, aksi halde `null`). Yalnızca taslak rolün parola niyeti `set` ve
-   * sekme `ready` iken saklanır; aksi halde (`null`/boş, bilinmeyen sekme, başka tür/niyet, yükleniyor/kesik) silinir.
-   * `registry` yalnızca saklanan değer gerçekten değişince dürtülür (`secretReady` ve kapı tepkisel).
+   * Formun girdiği gizli değer (rol: iki alan eşleşince değer; Server/User Mapping/Subscription: yerel denetimden geçen
+   * değer; aksi halde `null`). Yalnızca taslağın gizli değer niyeti `set` (`secretKindOf`) ve sekme `ready` iken
+   * saklanır; seçenek parolası/bağlantı dizgesi ayrıca `secretValueIssue` denetiminden geçmelidir. Aksi halde (`null`/boş,
+   * bilinmeyen sekme, başka tür/niyet, geçersiz değer, yükleniyor/kesik) silinir. `registry` yalnızca saklanan değer
+   * gerçekten değişince dürtülür (`secretReady` ve kapı tepkisel).
    */
   const setSecret = (tabId: string, value: string | null): void => {
     const m = entries.get(tabId)?.model();
-    const d = m?.draft;
-    const accept = !!value && !!m && m.status === "ready" && m.variant === "object" && !!d && isObjectDef(d) && d.kind === "role"
-      && d.password === "set";
+    const d = m?.draft ?? null;
+    let k: SecretKind | null = null;
+    const accept = !!value && !!m && m.status === "ready" && m.variant === "object" && (k = secretKindOf(d)) !== null
+      && (k === "rolePassword" || secretValueIssue(k, value) === null);
     if (accept) {
       if (secrets.get(tabId) === value) return;
       secrets.set(tabId, value!);

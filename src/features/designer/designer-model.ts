@@ -11,6 +11,7 @@ import type { IndexDef } from "../../ipc/bindings/IndexDef";
 import type { ObjectDef } from "../../ipc/bindings/ObjectDef";
 import type { ObjectKind } from "../../ipc/bindings/ObjectKind";
 import type { ObjectRef } from "../../ipc/bindings/ObjectRef";
+import type { PasswordChange } from "../../ipc/bindings/PasswordChange";
 import type { PlanView } from "../../ipc/bindings/PlanView";
 import type { PolicyDef } from "../../ipc/bindings/PolicyDef";
 import type { Statement } from "../../ipc/bindings/Statement";
@@ -471,4 +472,57 @@ export function policyTabsForTable(
       return pol.schema === before.schema && pol.table === before.name;
     })
     .map((t) => t.tabId);
+}
+
+// ---- Gizli değer (Plan 40a Karar 5–7) ----
+// Saf işlevler; değer saklanmaz, yankılanmaz, günlüğe yazılmaz (yalnız tür/niyet/sorun kodu döner). Dış adres
+// `secret-model.ts`'tir (ince dışa aktarma). Kod bu modülde durur: ayrı modülde olsaydı denetleyici (`designer-open`
+// parçası) ve `ApplyBar` (`DesignerView` parçası) arasında yeni paylaşılan parça oluşur ve ana paketin
+// `__vite__mapDeps` listesine bir girdi (~37 B) eklenirdi; bu modül zaten iki tarafın paylaştığı parçadadır.
+
+/** Karar 5: taslağın gizli değer niyeti (yalnız `set` iken tür döner). Yetki tanımları ve diğer türler → null. */
+export type SecretKind = "rolePassword" | "optionPassword" | "connection";
+
+export function secretKindOf(def: DesignerDef | ObjectDef | null): SecretKind | null {
+  if (!def || !isObjectDef(def)) return null;
+  switch (def.kind) {
+    case "role":
+      return def.password === "set" ? "rolePassword" : null;
+    case "foreign_server":
+    case "user_mapping":
+      return def.password === "set" ? "optionPassword" : null;
+    case "subscription":
+      return def.connection === "set" ? "connection" : null;
+    default:
+      return null;
+  }
+}
+
+/** UTF-8 bayt sınırları (spec §14.4: 1024; §15.4: 8192). Rol parolası için sınır yok (mevcut `passwordIssue`). */
+export const SECRET_MAX_BYTES: { readonly optionPassword: 1024; readonly connection: 8192 } = {
+  optionPassword: 1024,
+  connection: 8192,
+};
+
+/** Karar 6 — yerel denetim; değer yankılanmaz. */
+export type SecretIssue = "empty" | "nul" | "tooLong";
+
+/**
+ * Yerel denetim: boş → `empty` (yalnız boşluktan oluşan değer geçerlidir; kırpılmaz), NUL → `nul`, UTF-8 bayt sınırı
+ * aşımı → `tooLong`. Geçersiz değer denetleyiciye verilmez (kapı `password` nedeniyle kapalı kalır).
+ */
+export function secretValueIssue(kind: Exclude<SecretKind, "rolePassword">, value: string): SecretIssue | null {
+  if (value === "") return "empty";
+  if (value.includes("\u0000")) return "nul";
+  if (new TextEncoder().encode(value).length > SECRET_MAX_BYTES[kind]) return "tooLong";
+  return null;
+}
+
+/**
+ * Karar 7 — sunulan niyetler (sıra: keep, set, clear). `clear` yalnız alter'da ve parola tanımlıyken (`passwordSet ===
+ * true`) sunulur; aksi halde arka uç "Tanımlı parola yok." alan hatası verirdi.
+ */
+export function secretChoices(mode: "create" | "alter", passwordSet: boolean | null): PasswordChange[] {
+  if (mode === "create") return ["keep", "set"];
+  return passwordSet === true ? ["keep", "set", "clear"] : ["keep", "set"];
 }

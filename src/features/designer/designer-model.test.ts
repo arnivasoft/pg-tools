@@ -623,6 +623,21 @@ describe("Plan 15: sunucu kapsamı, gizlenmiş plan, parola kapısı", () => {
     expect(scriptActionsEnabled(null)).toEqual({ copy: false, open: false });
   });
 
+  it("Plan 40a: server redacted planında Kopyala/Query Tool'da aç kapalı; applyOptionsFor değeri yalnız redacted planda yazar", () => {
+    const MARK = "pgt_gizli_parola_7f3";
+    const srvRedacted = view({
+      statements: [stmt("ALTER SERVER s OPTIONS (SET host 'db2')"), { ...stmt("ALTER SERVER s OPTIONS (ADD password ********)"), redacted: true }],
+    });
+    const srvPlain = view({ statements: [stmt("ALTER SERVER s OPTIONS (SET host 'db2')")] });
+    expect(scriptActionsEnabled(srvRedacted)).toEqual({ copy: false, open: false });
+    expect(scriptActionsEnabled(srvPlain)).toEqual({ copy: true, open: true });
+    const c = { checked: false, typedName: "" };
+    expect(applyOptionsFor("a", 5000, srvRedacted, { kind: "ready" }, c, MARK)).toMatchObject({ password: MARK });
+    const plain = applyOptionsFor("a", 5000, srvPlain, { kind: "ready" }, c, MARK);
+    expect(plain).toMatchObject({ password: null });
+    expect(JSON.stringify(plain)).not.toContain(MARK);
+  });
+
   it("designerTabKey: databaseOid null → alter:role:s1:null:16384; create anahtarında da null", () => {
     expect(designerTabKey([], { serverId: "s1", databaseOid: null, object: { kind: "role", oid: 16384 } })).toBe("alter:role:s1:null:16384");
     expect(designerTabKey([], { serverId: "s1", databaseOid: null, create: { kind: "database", context: { schemaOid: null, tableOid: null }, preset: null } }))

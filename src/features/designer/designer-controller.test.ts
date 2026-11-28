@@ -16,9 +16,16 @@ import type { CreateContext } from "../../ipc/bindings/CreateContext";
 import type { CreatePreset } from "../../ipc/bindings/CreatePreset";
 import type { TableDef } from "../../ipc/bindings/TableDef";
 import type { RoleDef } from "../../ipc/bindings/RoleDef";
+import type { ForeignServerDef } from "../../ipc/bindings/ForeignServerDef";
+import type { PasswordChange } from "../../ipc/bindings/PasswordChange";
+import type { SubscriptionDef } from "../../ipc/bindings/SubscriptionDef";
+import type { UserMappingDef } from "../../ipc/bindings/UserMappingDef";
 import type { Risk } from "../../ipc/bindings/Risk";
 import { createDesignerController, inspectorShouldRefresh, planRequest, type AppliedInfo, type DesignerControllerDeps } from "./designer-controller";
 import { failedText } from "./errors";
+
+// Solid sinyalleri tarayıcı yapısından (Global Constraints: tepkisellik dersleri).
+vi.mock("solid-js", async () => await import("solid-js/dist/solid.js" as string));
 
 const schema = (p: Partial<{ name: string; owner: string | null; comment: string | null }> = {}): ObjectDef =>
   ({ kind: "schema", name: "app", owner: "alice", comment: null, ...p });
@@ -1409,6 +1416,291 @@ describe("designer-controller Plan 15: parola", () => {
     await s.ctl.apply(id);
     expect(s.api.ddlApply).toHaveBeenCalledTimes(2);
     expect(s.api.ddlApply.mock.calls[1]![3].password).toBe(SECRET);
+  });
+});
+
+// ---- Plan 40a Task 2: gizli değer altyapısı (server/user mapping parolası, abonelik bağlantı dizgesi)
+// İşaret değeri iki işareti de içerir; yokluk denetimleri her işaret için AYRI yapılır (parçalı sızıntı da yakalanır).
+const MARK = "pgt_gizli_parola_7f3";
+const MARK40 = "Gizli-40a-ş";
+const SECRET40 = `${MARK}:${MARK40}`;
+const MARKS = [MARK, MARK40, SECRET40];
+const noLeak = (x: unknown) => {
+  const j = JSON.stringify(x) ?? "";
+  for (const m of MARKS) expect(j).not.toContain(m);
+};
+const fserver = (p: Partial<ForeignServerDef> = {}): ObjectDef => ({
+  kind: "foreign_server", name: "s", fdw: "postgres_fdw", serverType: null, version: null, owner: "alice", options: [],
+  password: "keep", passwordSet: true, comment: null, editable: true, unsupported: [], ...p,
+});
+const umap = (p: Partial<UserMappingDef> = {}): ObjectDef => ({
+  kind: "user_mapping", server: "s", role: "alice", options: [], password: "keep", passwordSet: false, editable: true,
+  unsupported: [], ...p,
+});
+const fdwDef = (): ObjectDef => ({
+  kind: "foreign_data_wrapper", name: "w", owner: "alice", handler: null, validator: null, options: [], comment: null,
+  editable: true, unsupported: [],
+});
+const ftableDef = (): ObjectDef => ({
+  kind: "foreign_table", schema: "public", name: "ft", owner: "alice", server: "s", columns: [], options: [], comment: null,
+  editable: true, unsupported: [],
+});
+const subDef = (p: Partial<SubscriptionDef> = {}): ObjectDef => ({
+  kind: "subscription", name: "sub", owner: "alice", connection: "keep", connectionMasked: "host=x password=********",
+  passwordSet: true, publications: ["p"], enabled: true, slotName: "sub", noSlot: false, createSlot: true, copyData: true,
+  connect: true, synchronousCommit: "off", binary: false, streaming: "off", twoPhase: false, disableOnError: false,
+  origin: "any", passwordRequired: true, runAsOwner: false, failover: false, comment: null, editable: true, unsupported: [], ...p,
+});
+const SRV: ObjectRef = { kind: "foreign_server", oid: 7001 };
+const UM: ObjectRef = { kind: "user_mapping", oid: 7002 };
+const SUB: ObjectRef = { kind: "subscription", oid: 7003 };
+const serverRedacted = (p: Partial<PlanView> = {}): PlanView => view({
+  statements: [{ sql: "ALTER SERVER s OPTIONS (ADD password ********)", risk: "safe", transactional: true, note: null, redacted: true }],
+  hash: "hsrv",
+  ...p,
+});
+const serverPlain = (p: Partial<PlanView> = {}): PlanView => view({
+  statements: [{ sql: "ALTER SERVER s OPTIONS (SET host 'db2')", risk: "safe", transactional: true, note: null, redacted: false }],
+  hash: "hplain",
+  ...p,
+});
+const setSecretIntent = (v: PasswordChange) => (d: ObjectDef) => {
+  if (d.kind === "foreign_server" || d.kind === "user_mapping") d.password = v;
+  else if (d.kind === "subscription") d.connection = v;
+};
+/** Alter sekmesi `def` ile yüklenir; ardından (varsa) niyet düzenlenir ve önizleme gelir. */
+async function openSecretTab(s: S, def: ObjectDef, object: ObjectRef, intent: PasswordChange | null, v: PlanView, tabId = "G1") {
+  s.api.ddlLoad.mockResolvedValue(def);
+  s.api.ddlPreview.mockResolvedValue(v);
+  await s.ctl.openAlter({ tabId, serverId: "S1", databaseOid: 5, object, refreshNodeId: "N" });
+  if (intent) s.ctl.edit(tabId, setSecretIntent(intent));
+  await settle();
+  return tabId;
+}
+
+describe("designer-controller Plan 40a: gizli değer (server / user mapping / subscription)", () => {
+  it("(a) server password=set + gizlenmiş plan: değer yalnız ddlApply options.password'da; önizlemede ve modelde yok", async () => {
+    const s = setup();
+    const id = await openSecretTab(s, fserver(), SRV, "set", serverRedacted());
+    expect(s.ctl.peekApplyGate(id)).toEqual({ kind: "blocked", reason: "password" });
+    s.ctl.setSecret(id, SECRET40);
+    expect(s.ctl.secretReady(id)).toBe(true);
+    expect(s.ctl.peekApplyGate(id)).toEqual({ kind: "ready" });
+    s.ctl.previewNow(id);
+    await flush();
+    noLeak(s.ctl.model(id));
+    s.api.ddlApply.mockResolvedValueOnce(applied(SRV));
+    await s.ctl.apply(id);
+    await flush();
+    expect(s.api.ddlApply).toHaveBeenCalledOnce();
+    expect(s.api.ddlApply.mock.calls[0]![3].password).toBe(SECRET40);
+    noLeak(s.api.ddlApply.mock.calls[0]![2]);
+    noLeak(s.api.ddlPreview.mock.calls);
+    noLeak(s.ctl.model(id));
+    noLeak(s.notify.mock.calls);
+  });
+
+  it("(b) setSecret kabul tablosu: keep/clear niyeti, FDW/foreign table, ready dışı, boş, NUL ve 1025 bayt reddedilir", async () => {
+    // keep / clear niyeti
+    for (const intent of ["keep", "clear"] as const) {
+      const s = setup();
+      const id = await openSecretTab(s, fserver(), SRV, intent === "keep" ? null : intent, serverPlain());
+      s.ctl.setSecret(id, SECRET40);
+      expect(s.ctl.secretReady(id)).toBe(false);
+    }
+    // FDW ve foreign table taslağı
+    for (const [def, kind] of [[fdwDef(), "foreign_data_wrapper"], [ftableDef(), "foreign_table"]] as const) {
+      const s = setup();
+      const id = await openSecretTab(s, def, { kind, oid: 9 }, null, view());
+      s.ctl.setSecret(id, SECRET40);
+      expect(s.ctl.secretReady(id)).toBe(false);
+    }
+    // yükleniyor (ready değil)
+    let s = setup();
+    s.api.ddlLoad.mockReturnValueOnce(new Promise(() => {}));
+    void s.ctl.openAlter({ tabId: "G1", serverId: "S1", databaseOid: 5, object: SRV, refreshNodeId: null });
+    s.ctl.setSecret("G1", SECRET40);
+    expect(s.ctl.secretReady("G1")).toBe(false);
+    // bağlantı kesik
+    s = setup();
+    let id = await openSecretTab(s, fserver(), SRV, "set", serverRedacted());
+    s.ctl.serverSessionsClosed("S1", false);
+    s.ctl.setSecret(id, SECRET40);
+    expect(s.ctl.secretReady(id)).toBe(false);
+    // boş, NUL ve sınır aşımı (geçerli değer verilmişken geçersiz değer onu siler)
+    s = setup();
+    id = await openSecretTab(s, fserver(), SRV, "set", serverRedacted());
+    for (const bad of ["", "a\u0000b", "x".repeat(1025), "ş".repeat(513)]) {
+      s.ctl.setSecret(id, SECRET40);
+      expect(s.ctl.secretReady(id)).toBe(true);
+      s.ctl.setSecret(id, bad);
+      expect(s.ctl.secretReady(id)).toBe(false);
+    }
+    s.ctl.setSecret(id, "x".repeat(1024));
+    expect(s.ctl.secretReady(id)).toBe(true);
+    s.ctl.setSecret(id, " "); // yalnız boşluk geçerli (kırpılmaz)
+    expect(s.ctl.secretReady(id)).toBe(true);
+  });
+
+  it("(c) user mapping set → değer saklanır; set'te kalan düzenleme korur; edit(keep) → secretReady false", async () => {
+    const s = setup();
+    const id = await openSecretTab(s, umap(), UM, "set", serverRedacted());
+    s.ctl.setSecret(id, SECRET40);
+    expect(s.ctl.secretReady(id)).toBe(true);
+    s.ctl.edit(id, (d) => {
+      if (d.kind === "user_mapping") d.options = [{ name: "user", value: "u", original: null }];
+    });
+    expect(s.ctl.secretReady(id)).toBe(true);
+    s.ctl.edit(id, setSecretIntent("keep"));
+    expect(s.ctl.secretReady(id)).toBe(false);
+    noLeak(s.ctl.model(id));
+  });
+
+  it("(d) başarılı uygulama, reload, close, bağlantı kaybı ve nesne silinmesi değeri siler", async () => {
+    // başarılı uygulama
+    let s = setup();
+    let id = await openSecretTab(s, umap(), UM, "set", serverRedacted());
+    s.ctl.setSecret(id, SECRET40);
+    expect(s.ctl.secretReady(id)).toBe(true);
+    s.api.ddlApply.mockResolvedValueOnce(applied(UM));
+    await s.ctl.apply(id);
+    await flush();
+    expect(s.ctl.secretReady(id)).toBe(false);
+    // reload
+    s = setup();
+    id = await openSecretTab(s, fserver(), SRV, "set", serverRedacted());
+    s.ctl.setSecret(id, SECRET40);
+    expect(s.ctl.secretReady(id)).toBe(true);
+    await s.ctl.reload(id, { force: true });
+    expect(s.ctl.secretReady(id)).toBe(false);
+    // close + aynı kimlikle yeniden açılış değeri görmez
+    s = setup();
+    id = await openSecretTab(s, fserver(), SRV, "set", serverRedacted());
+    s.ctl.setSecret(id, SECRET40);
+    expect(s.ctl.secretReady(id)).toBe(true);
+    s.ctl.close(id);
+    expect(s.ctl.secretReady(id)).toBe(false);
+    id = await openSecretTab(s, fserver(), SRV, "set", serverRedacted());
+    expect(s.ctl.secretReady(id)).toBe(false);
+    // bağlantı kaybı (markDown: oturumlar kapandı)
+    s = setup();
+    id = await openSecretTab(s, umap(), UM, "set", serverRedacted());
+    s.ctl.setSecret(id, SECRET40);
+    expect(s.ctl.secretReady(id)).toBe(true);
+    s.ctl.serverSessionsClosed("S1", false);
+    expect(s.ctl.model(id)!.status).toBe("disconnected");
+    expect(s.ctl.secretReady(id)).toBe(false);
+    // nesne silindi (markDown: gone)
+    s = setup();
+    id = await openSecretTab(s, fserver(), SRV, "set", serverRedacted());
+    s.ctl.setSecret(id, SECRET40);
+    expect(s.ctl.secretReady(id)).toBe(true);
+    s.ctl.objectDropped("S1", 5, SRV);
+    expect(s.ctl.secretReady(id)).toBe(false);
+  });
+
+  it("(e) gizlenmiş planda değer yokken kapı blocked/password; değer girilince ready", async () => {
+    const s = setup();
+    const id = await openSecretTab(s, fserver(), SRV, "set", serverRedacted());
+    expect(s.ctl.peekApplyGate(id)).toEqual({ kind: "blocked", reason: "password" });
+    await s.ctl.apply(id);
+    expect(s.api.ddlApply).not.toHaveBeenCalled();
+    s.ctl.setSecret(id, "x".repeat(1025)); // geçersiz: kapı kapalı kalır
+    expect(s.ctl.peekApplyGate(id)).toEqual({ kind: "blocked", reason: "password" });
+    s.ctl.setSecret(id, SECRET40);
+    expect(s.ctl.peekApplyGate(id)).toEqual({ kind: "ready" });
+  });
+
+  it("(f) gizli ifadesi olmayan planda (yalnız OPTIONS SET host) verilen değer options.password = null ile gider", async () => {
+    const s = setup();
+    const id = await openSecretTab(s, fserver(), SRV, "set", serverPlain());
+    s.ctl.setSecret(id, SECRET40);
+    expect(s.ctl.peekApplyGate(id)).toEqual({ kind: "ready" });
+    await s.ctl.apply(id);
+    expect(s.api.ddlApply).toHaveBeenCalledOnce();
+    expect(s.api.ddlApply.mock.calls[0]![3].password).toBeNull();
+    noLeak(s.api.ddlApply.mock.calls);
+  });
+
+  describe("(g) depolama", () => {
+    afterEach(() => vi.unstubAllGlobals());
+
+    it("(a)–(d) akışı localStorage/sessionStorage'a hiç yazmaz; konsola değer düşmez", async () => {
+      const mk = () => ({ getItem: vi.fn(() => null), setItem: vi.fn(), removeItem: vi.fn(), clear: vi.fn(), key: vi.fn(() => null), length: 0 });
+      const local = mk();
+      const session = mk();
+      vi.stubGlobal("localStorage", local);
+      vi.stubGlobal("sessionStorage", session);
+      const logs = (["log", "info", "warn", "error", "debug"] as const).map((k) => vi.spyOn(console, k).mockImplementation(() => {}));
+      try {
+        // (a) server: önizleme + uygulama
+        let s = setup();
+        let id = await openSecretTab(s, fserver(), SRV, "set", serverRedacted());
+        s.ctl.setSecret(id, SECRET40);
+        expect(s.ctl.secretReady(id)).toBe(true);
+        s.ctl.previewNow(id);
+        await flush();
+        s.api.ddlApply.mockResolvedValueOnce(applied(SRV));
+        await s.ctl.apply(id);
+        await flush();
+        // (b) ret dalları
+        s = setup();
+        id = await openSecretTab(s, fserver(), SRV, "set", serverRedacted());
+        s.ctl.setSecret(id, SECRET40);
+        expect(s.ctl.secretReady(id)).toBe(true);
+        s.ctl.setSecret(id, "x".repeat(1025));
+        s.ctl.setSecret(id, "");
+        // (c) user mapping set → keep
+        s = setup();
+        id = await openSecretTab(s, umap(), UM, "set", serverRedacted());
+        s.ctl.setSecret(id, SECRET40);
+        expect(s.ctl.secretReady(id)).toBe(true);
+        s.ctl.edit(id, setSecretIntent("keep"));
+        // (d) reload, bağlantı kaybı, close
+        s = setup();
+        id = await openSecretTab(s, fserver(), SRV, "set", serverRedacted());
+        s.ctl.setSecret(id, SECRET40);
+        expect(s.ctl.secretReady(id)).toBe(true);
+        await s.ctl.reload(id, { force: true });
+        s.ctl.edit(id, setSecretIntent("set"));
+        await settle();
+        s.ctl.setSecret(id, SECRET40);
+        expect(s.ctl.secretReady(id)).toBe(true);
+        s.ctl.serverSessionsClosed("S1", false);
+        s.ctl.close(id);
+        for (const st of [local, session]) {
+          expect(st.setItem).not.toHaveBeenCalled();
+          noLeak(st.setItem.mock.calls);
+        }
+        for (const l of logs) noLeak(l.mock.calls);
+      } finally {
+        for (const l of logs) l.mockRestore();
+      }
+    });
+  });
+
+  it("(h) subscription connection=set: 8192 bayt kabul, 8193 ret; keep niyetinde ret", async () => {
+    const s = setup();
+    const id = await openSecretTab(s, subDef(), SUB, null, view());
+    s.ctl.setSecret(id, "x".repeat(8192));
+    expect(s.ctl.secretReady(id)).toBe(false); // keep
+    s.ctl.edit(id, setSecretIntent("set"));
+    await settle();
+    s.ctl.setSecret(id, "x".repeat(8192));
+    expect(s.ctl.secretReady(id)).toBe(true);
+    s.ctl.setSecret(id, "x".repeat(8193));
+    expect(s.ctl.secretReady(id)).toBe(false);
+    s.ctl.setSecret(id, SECRET40);
+    expect(s.ctl.secretReady(id)).toBe(true);
+    s.ctl.edit(id, setSecretIntent("keep"));
+    expect(s.ctl.secretReady(id)).toBe(false);
+  });
+
+  it("rol parolası davranışı değişmez: bayt sınırı yok (9000 bayt kabul)", async () => {
+    const s = setup();
+    const id = await roleWithPasswordPlan(s);
+    s.ctl.setSecret(id, "x".repeat(9000));
+    expect(s.ctl.secretReady(id)).toBe(true);
   });
 });
 
