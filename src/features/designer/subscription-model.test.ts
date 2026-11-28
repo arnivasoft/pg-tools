@@ -77,19 +77,27 @@ describe("subscriptionNoSlotPatch (Karar 14)", () => {
     expect(subscriptionNoSlotPatch(sub({ noSlot: true, connect: true }), false, "create")).toEqual({ noSlot: false, enabled: true, createSlot: true });
   });
   it("alter false, original yok → { noSlot: false, slotName: null }", () => {
-    expect(subscriptionNoSlotPatch(sub({ noSlot: true, slotName: null }), false, "alter")).toEqual({ noSlot: false, slotName: null });
+    expect(subscriptionNoSlotPatch(sub({ noSlot: true, slotName: null }), false, "alter")).toEqual({ noSlot: false, slotName: null, enabled: false });
+  });
+  it("alter: etkin abonelikte Slot yok açılıp kapatılınca enabled ve slotName özgün değere döner", () => {
+    const original = sub({ enabled: true, slotName: "sub_slot" });
+    const off = { ...original, ...subscriptionNoSlotPatch(original, true, "alter", original) };
+    expect(off.enabled).toBe(false);
+    expect(off.slotName).toBeNull();
+    const on = { ...off, ...subscriptionNoSlotPatch(off, false, "alter", original) };
+    expect(on.enabled).toBe(true);
+    expect(on.slotName).toBe("sub_slot");
   });
   it("M2: alter'da Slot yok kapatılınca slot adı yüklü özgün değere döner; özgün null ise boş kalır", () => {
     const original = sub({ slotName: "sub_slot" });
     const off = { ...original, ...subscriptionNoSlotPatch(original, true, "alter", original) };
     expect(off.slotName).toBeNull();
     const back = subscriptionNoSlotPatch(off, false, "alter", original);
-    expect(back).toEqual({ noSlot: false, slotName: "sub_slot" });
-    expect("enabled" in back).toBe(false);
+    expect(back).toEqual({ noSlot: false, slotName: "sub_slot", enabled: true });
     expect("createSlot" in back).toBe(false);
     // Özgün yüklemede slot yoktu (NONE → slotName null): boş kalır
     const none = sub({ noSlot: true, slotName: null, enabled: false });
-    expect(subscriptionNoSlotPatch(none, false, "alter", none)).toEqual({ noSlot: false, slotName: null });
+    expect(subscriptionNoSlotPatch(none, false, "alter", none)).toEqual({ noSlot: false, slotName: null, enabled: false });
     // Create'te original yok sayılır (mevcut davranış)
     expect(subscriptionNoSlotPatch(sub({ noSlot: true, connect: true }), false, "create", original)).toEqual({ noSlot: false, enabled: true, createSlot: true });
     // Geri dönüş sabit nokta: slot uyarısı/notu kalmaz

@@ -679,7 +679,7 @@ Aşağıdaki maddeler **gönderilen** davranışı anlatır. Kapsam: Publication
 
 ### 17.5 Subscription formu
 
-- **connect / noSlot yan etkileri:** `connect` kapanınca `enabled`, `createSlot`, `copyData` kapanır; `noSlot` açılınca `slotName` boşalır, `enabled` kapanır (create'te `createSlot` da). **`noSlot` kapatılınca özgün slot adı geri gelir** (`subscriptionNoSlotPatch(d, noSlot, mode, original)`); slot adı beklemedeyken (`subSlotPending`: `!noSlot && slotName === null`) `disableFirst` ve `slotLeft` uyarıları gizlenir.
+- **connect / noSlot yan etkileri:** `connect` kapanınca `enabled`, `createSlot`, `copyData` kapanır; `noSlot` açılınca `slotName` boşalır, `enabled` kapanır (create'te `createSlot` da). **`noSlot` kapatılınca özgün slot adı ve `enabled` geri gelir (alter)** (`subscriptionNoSlotPatch(d, noSlot, mode, original)`); slot adı beklemedeyken (`subSlotPending`: `!noSlot && slotName === null`) `disableFirst` ve `slotLeft` uyarıları gizlenir.
 - Alter'da `createSlot`, `copyData` ve `connect` çizilmez (create-yalnız alanlar `fieldset` içinde yalnız create'te); `twoPhase` alter'da **salt okunur**.
 - **REFRESH PUBLICATION** menü öğesi değil form alanıdır (§15.1 niyet sözleşmesi): bir onay kutusudur; alt kutu `copyData` varsayılanı `!twoPhase`'tir; kapatılınca `refreshPublication` anahtarı yapısal olarak silinir ve sekme kirli sayılmaz. Devre dışı abonelikte ve `copy_data` + `two_phase` birlikteliğinde uyarı çıkar.
 - Etkin abonelikte slot adı değişimi "önce devre dışı bırakın" uyarısı verir ve aynı alter'da DISABLE ile geçer (Destructive not); eski slotun yayıncıda kaldığı notu çıkar.
@@ -688,6 +688,7 @@ Aşağıdaki maddeler **gönderilen** davranışı anlatır. Kapsam: Publication
 ### 17.6 Silme
 
 - `keepSlot` yalnız **subscription** silme isteğinde yazılır (`dropRequest(..., keepSlot)`; diğer türlerde alan yoktur). "Slotu bırakarak sil" kutusu ve ipucu uzak (yayıncı) slot ve tablesync slotları için not taşır; işaretlenince plan DISABLE → `SET (slot_name = NONE)` → DROP üçlüsüdür. Slotlu `DROP SUBSCRIPTION` satırında önizlemede **"transaction dışı"** rozeti görünür. Publication silmede hiçbir kutu yoktur; **CASCADE kutusu iki türde de yoktur**.
+- DropDialog önizlemesindeki "transaction dışı" rozeti tüm türlerde gösterilir: tüm türlerde transaction dışı ifadeler işaretlenir (DROP DATABASE, DETACH CONCURRENTLY, slotlu DROP SUBSCRIPTION).
 - Yayıncıya bağlanılamadığında hata şeridindeki arka uç ipucu kutuyu önerir (istemci hata kodu ayrıştırmaz).
 
 ### 17.7 Okuma izni
@@ -702,7 +703,7 @@ Aşağıdaki maddeler **gönderilen** davranışı anlatır. Kapsam: Publication
 
 - `keepSlot` kutusu `noSlot` aboneliğinde de görünür ama etkisizdir (silinecek slot yok); gizlenmedi.
 - Yalnız boşluktan oluşan `WHERE` metni `null`'a çevrilir (süzgeç temizlenir). `addSubPublication` yalnız boşluktan oluşan adı "boş" sayar; ad kırpılmaz.
-- Alter'da slot adı alanı boşaltılırsa `slotName = null` gider ve bu slot değişimi sayılır; belirleyici arka uçtur.
+- Alter'da slot adı alanı boşaltılırsa `slotName = null` gider; bu durum beklemede sayılır (`subSlotPending`), `disableFirst`/`slotLeft` uyarısı çıkmaz; arka uç `slotName` alan hatası verir (§17.5).
 - Bileşen DOM testi yoktur (jsdom/happy-dom yok): form davranışı model/denetleyici testleri ve elle smoke ile doğrulanır (`docs/smoke-test.md`, Plan 40b).
 - **Durum:** dal `feat/pub-sub-forms` yerelde; `main`'e birleştirme ve push yapılmadı (kullanıcı onayı bekleniyor). Elle smoke bekliyor.
 - Backlog: çoğaltma izleme (`pg_stat_subscription`), `SKIP`, ayrı `ADD/DROP PUBLICATION` eylemleri, uzak yayın adı öneri listesi, publication/subscription yetkileri, `CURRENT_SCHEMA`.

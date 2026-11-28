@@ -37,7 +37,7 @@ export function subscriptionConnectPatch(d: SubscriptionDef, connect: boolean): 
  * Karar 14: `noSlot = true` → slot adı `null`, `enabled = false` (+ create'te `createSlot = false`); `false` → `noSlot`
  * (+ create'te `enabled`/`createSlot` = `connect`). Alter'da `createSlot` yazılmaz (katalogda yok).
  * Alter'da "Slot yok" yeniden kapatılınca slot adı yüklü tanımdaki özgün değere döner (`original.slotName`; Plan 40a
- * `restore*` kalıbı: özgün değer `original` argümanıyla gelir). Yüklü değer `null` ise (ya da `original` yoksa) boş kalır.
+ * `restore*` kalıbı: özgün değer `original` argümanıyla gelir). `enabled` de özgün değerine döner (yoksa `false`). Yüklü değer `null` ise (ya da `original` yoksa) boş kalır.
  */
 export function subscriptionNoSlotPatch(
   d: SubscriptionDef,
@@ -46,7 +46,7 @@ export function subscriptionNoSlotPatch(
   original: SubscriptionDef | null = null,
 ): Partial<SubscriptionDef> {
   if (noSlot) return mode === "create" ? { noSlot: true, slotName: null, enabled: false, createSlot: false } : { noSlot: true, slotName: null, enabled: false };
-  return mode === "create" ? { noSlot: false, enabled: d.connect, createSlot: d.connect } : { noSlot: false, slotName: original?.slotName ?? null };
+  return mode === "create" ? { noSlot: false, enabled: d.connect, createSlot: d.connect } : { noSlot: false, slotName: original?.slotName ?? null, enabled: original?.enabled ?? false };
 }
 
 /**
