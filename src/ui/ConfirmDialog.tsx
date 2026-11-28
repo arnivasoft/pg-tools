@@ -7,7 +7,8 @@ import { createLoader } from "./lazy-load";
 
 /** Görünüm yükleyicisi (tek tanım): `lazy` ve ileride önyükleme aynı içe aktarmayı paylaşır. */
 export const loadConfirmDialogView = () => import("./ConfirmDialogView");
-const ConfirmDialogView = lazy(loadConfirmDialogView);
+// Plan 40a: onay metinleri tembel parçada; ana paket yalnız sunucu adını geçirir.
+const ServerDeleteConfirmView = lazy(() => loadConfirmDialogView().then((m) => ({ default: m.ServerDeleteConfirmView })));
 
 /** Söz tabanlı onay: `ask(name)` kullanıcı yanıtlayınca çözülür; `View` bir kez bağlanır. */
 export function createDeleteConfirm() {
@@ -17,12 +18,9 @@ export function createDeleteConfirm() {
   const View = () => (
     <Show when={m.loaded()}>
       <Suspense>
-        <ConfirmDialogView
+        <ServerDeleteConfirmView
           open={m.request() !== null}
-          title={t.menu.confirmTitle}
-          message={t.menu.confirmMessage(m.request()?.name ?? "")}
-          confirmLabel={t.menu.confirmLabel}
-          danger
+          name={m.request()?.name ?? ""}
           onConfirm={() => m.finish(true)}
           onCancel={() => m.finish(false)}
         />

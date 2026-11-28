@@ -72,10 +72,6 @@ export const t = {
     deleted: (name: string) => `‘${name}’ silindi.`,
     copied: "Kopyalandı.",
     noDdl: "Bu nesne için DDL yok.",
-    confirmTitle: "Sunucu silinsin mi?",
-    confirmMessage: (name: string) =>
-      `‘${name}’ kaydı ve kayıtlı parolası silinir. PostgreSQL sunucusundaki hiçbir şey etkilenmez.`,
-    confirmLabel: "Sil",
   },
   error: {
     badge: "Hata ayrıntısı",

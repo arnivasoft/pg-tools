@@ -800,7 +800,10 @@ describe("Plan 38: FDW/replikasyon düğümleri", () => {
 
   it("foreign table: şema nitelikli ad", () => {
     expect(qualifiedParts(s, "ft-1")).toEqual({ parts: ["app", "remote_orders"], suffix: "" });
-    expect(actionsFor(s, node(s, "ft-1"))).toEqual(["searchObjects", "refresh", "copyName", "copyQualifiedName", "copyDdl"]);
+    // Plan 40a: designer eylemleri eklendi (yetki/bakım/yedek yok).
+    expect(actionsFor(s, node(s, "ft-1"))).toEqual([
+      "searchObjects", "editObject", "renameObject", "dropObject", "refresh", "copyName", "copyQualifiedName", "copyDdl",
+    ]);
   });
   it("FDW/server/publication/subscription: yalnız ad; user mapping'de nitelikli ad yok", () => {
     for (const [id, label] of [["fdw-1", "postgres_fdw"], ["fsrv-1", "remote"], ["pub-1", "pub_all"], ["sub-1", "sub_main"]]) {
@@ -808,17 +811,104 @@ describe("Plan 38: FDW/replikasyon düğümleri", () => {
       expect(actionsFor(s, node(s, id))).toContain("copyQualifiedName");
     }
     expect(qualifiedParts(s, "um-1")).toBeNull();
-    expect(actionsFor(s, node(s, "um-1"))).toEqual(["searchObjects", "copyName", "copyDdl"]);
+    // Plan 40a: user mapping'de Düzenle/Sil var, yeniden adlandırma yok.
+    expect(actionsFor(s, node(s, "um-1"))).toEqual(["searchObjects", "editObject", "dropObject", "copyName", "copyDdl"]);
   });
-  it("yeni düğüm ve koleksiyonlarda designer eylemi yok", () => {
-    for (const id of ["coll-fdw", "fdw-1", "coll-fsrv", "fsrv-1", "coll-um", "um-1", "coll-ft", "ft-1", "coll-ftcols", "coll-pub", "pub-1", "coll-sub", "sub-1"]) {
+  it("publication/subscription ve foreign table Columns koleksiyonunda designer eylemi yok", () => {
+    for (const id of ["coll-ftcols", "coll-pub", "pub-1", "coll-sub", "sub-1"]) {
       expect([id, actionsFor(s, node(s, id)).filter((x) => DES.includes(x))]).toEqual([id, []]);
     }
-    for (const id of ["coll-fdw", "coll-fsrv", "coll-um", "coll-ft", "coll-pub", "coll-sub"]) {
+    for (const id of ["coll-pub", "coll-sub"]) {
       expect(actionsFor(s, node(s, id))).toEqual(["searchObjects", "refresh", "copyName"]);
     }
   });
-  it("foreign table kolonu: mevcut kolon eylemleri, editObject yok (ownedByTable foreign table'da false)", () => {
-    expect(actionsFor(s, node(s, "ftcol-1"))).toEqual(["searchObjects", "copyName", "copyDdl"]);
+  it("foreign table kolonu: Plan 40a'dan beri yalnız editObject (foreign table diyaloğu)", () => {
+    expect(actionsFor(s, node(s, "ftcol-1"))).toEqual(["searchObjects", "editObject", "copyName", "copyDdl"]);
+  });
+});
+
+describe("Plan 40a: FDW/Server/User Mapping/Foreign Table menü kancası", () => {
+  function fdwTree(): TreeState {
+    const s = sampleTree();
+    const add = (id: string, parent: string, kind: NodeKind, label: string, extra: Partial<TreeNode> = {}) => {
+      s.nodes.set(id, { id, kind, label, detail: null, hasChildren: false, serverId: null, flags, color: null, tag: null, ...extra });
+      s.parent.set(id, parent);
+      s.children.set(parent, [...(s.children.get(parent) ?? []), id]);
+    };
+    // Düğüm kimlikleri spec §13 biçiminde; db:1 bağlı sunucu srv-up altında.
+    add("db:1", "srv-up", "database", "app", { hasChildren: true });
+    add("db:1/sch:2", "db:1", "schema", "app", { hasChildren: true });
+    add("db:1/fdws", "db:1", "foreignDataWrapperCollection", "Foreign Data Wrappers", { hasChildren: true });
+    add("db:1/fdw:10", "db:1/fdws", "foreignDataWrapper", "postgres_fdw", { hasChildren: true });
+    add("db:1/fdw:10/fservers", "db:1/fdw:10", "foreignServerCollection", "Foreign Servers", { hasChildren: true });
+    add("db:1/fdw:10/fsrv:20", "db:1/fdw:10/fservers", "foreignServer", "remote", { hasChildren: true });
+    add("db:1/fdw:10/fsrv:20/umaps", "db:1/fdw:10/fsrv:20", "userMappingCollection", "User Mappings", { hasChildren: true });
+    add("db:1/fdw:10/fsrv:20/um:30", "db:1/fdw:10/fsrv:20/umaps", "userMapping", "app");
+    add("db:1/sch:2/ftables", "db:1/sch:2", "foreignTableCollection", "Foreign Tables", { hasChildren: true });
+    add("db:1/sch:2/ftbl:40", "db:1/sch:2/ftables", "foreignTable", "remote_orders", { hasChildren: true });
+    add("db:1/sch:2/ftbl:40/columns", "db:1/sch:2/ftbl:40", "columnCollection", "Columns", { hasChildren: true });
+    add("db:1/sch:2/ftbl:40/columns/col:1", "db:1/sch:2/ftbl:40/columns", "column", "id");
+    add("db:1/sch:2/views", "db:1/sch:2", "viewCollection", "Views", { hasChildren: true });
+    add("db:1/sch:2/view:50", "db:1/sch:2/views", "view", "v", { hasChildren: true });
+    add("db:1/sch:2/view:50/columns", "db:1/sch:2/view:50", "columnCollection", "Columns", { hasChildren: true });
+    add("db:1/sch:2/view:50/columns/col:1", "db:1/sch:2/view:50/columns", "column", "id");
+    add("db:1/pubs", "db:1", "publicationCollection", "Publications", { hasChildren: true });
+    add("db:1/pub:60", "db:1/pubs", "publication", "pub_all");
+    add("db:1/subs", "db:1", "subscriptionCollection", "Subscriptions", { hasChildren: true });
+    add("db:1/sub:70", "db:1/subs", "subscription", "sub_main");
+    return s;
+  }
+  const s = fdwTree();
+  const all = (id: string) => actionsFor(s, node(s, id));
+  const DES: ActionId[] = ["createObject", "editObject", "renameObject", "dropObject", "privilegesObject", "defaultPrivilegesObject", "boundObject", "detachObject"];
+  const NONE: ActionId[] = ["privilegesObject", "defaultPrivilegesObject", "maintenance", "backup", "boundObject"];
+  const COLLS = ["db:1/fdws", "db:1/fdw:10/fservers", "db:1/fdw:10/fsrv:20/umaps", "db:1/sch:2/ftables"];
+  const OBJS = ["db:1/fdw:10", "db:1/fdw:10/fsrv:20", "db:1/sch:2/ftbl:40"];
+  const UM = "db:1/fdw:10/fsrv:20/um:30";
+  const FTCOL = "db:1/sch:2/ftbl:40/columns/col:1";
+
+  it("dört koleksiyonda createObject", () => {
+    for (const id of COLLS) expect(all(id), id).toEqual(["searchObjects", "createObject", "refresh", "copyName"]);
+  });
+  it("FDW, foreign server ve foreign table: edit/rename/drop; yetki, varsayılan yetki, bakım, yedek ve sınır yok", () => {
+    for (const id of OBJS) {
+      expect(all(id).filter((x) => DES.includes(x)), id).toEqual(["editObject", "renameObject", "dropObject"]);
+      for (const a of NONE) expect(all(id), `${id} ${a}`).not.toContain(a);
+    }
+  });
+  it("user mapping: edit/drop var, renameObject yok", () => {
+    expect(all(UM).filter((x) => DES.includes(x))).toEqual(["editObject", "dropObject"]);
+    expect(all(UM)).not.toContain("renameObject");
+    for (const a of NONE) expect(all(UM)).not.toContain(a);
+  });
+  it("foreign table kolonunda yalnız editObject; view kolonunda designer eylemi yok (gerileme)", () => {
+    expect(all(FTCOL).filter((x) => DES.includes(x))).toEqual(["editObject"]);
+    expect(all("db:1/sch:2/view:50/columns/col:1").filter((x) => DES.includes(x))).toEqual([]);
+    expect(all("db:1/sch:2/ftbl:40/columns").filter((x) => DES.includes(x))).toEqual([]);
+  });
+  it("publication/subscription koleksiyon ve düğümlerinde designer eylemi yok", () => {
+    for (const id of ["db:1/pubs", "db:1/pub:60", "db:1/subs", "db:1/sub:70"]) {
+      expect([id, all(id).filter((x) => DES.includes(x))]).toEqual([id, []]);
+    }
+  });
+  it("kilitli sunucuda dört türün designer eylemleri gerekçeli kapalı", () => {
+    const locked = fdwTree();
+    const srv = locked.nodes.get("srv-up")!;
+    locked.nodes.set("srv-up", { ...srv, flags: { ...srv.flags, locked: true } });
+    const viaTree = { state: () => locked } as unknown as ActionDeps;
+    for (const id of COLLS) expect(disabledReason("createObject", viaTree, id), id).toBe(t.query.hint.locked);
+    for (const id of OBJS) {
+      for (const a of ["editObject", "renameObject", "dropObject"] as ActionId[]) expect(disabledReason(a, viaTree, id), id).toBe(t.query.hint.locked);
+    }
+    for (const a of ["editObject", "dropObject"] as ActionId[]) expect(disabledReason(a, viaTree, UM)).toBe(t.query.hint.locked);
+    expect(disabledReason("editObject", viaTree, FTCOL)).toBe(t.query.hint.locked);
+  });
+});
+
+describe("Plan 40a telafisi: sunucu silme onayı metinleri tembel görünümde", () => {
+  it("t.menu onay metinlerini taşımaz (ana paket)", () => {
+    expect("confirmTitle" in t.menu).toBe(false);
+    expect("confirmMessage" in t.menu).toBe(false);
+    expect("confirmLabel" in t.menu).toBe(false);
   });
 });

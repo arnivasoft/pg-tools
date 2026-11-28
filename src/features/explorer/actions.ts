@@ -16,7 +16,8 @@ function ownedByTable(s: TreeState, id: string): boolean {
   while (cur !== undefined && cur !== ROOT) {
     const kind = s.nodes.get(cur)?.kind;
     if (!kind) return false;
-    if (!isCollection(kind)) return kind === "table";
+    // foreign table kolonu → foreign table diyaloğu, attnum odağı; Plan 40a.
+    if (!isCollection(kind)) return kind === "table" || kind === "foreignTable";
     cur = s.parent.get(cur);
   }
   return false;
@@ -122,7 +123,9 @@ export function actionsFor(s: TreeState, node: TreeNode): ActionId[] {
   // Önceden tanımlı pg_* rolleri arka uçta da reddedilir; menü göstermez.
   if (canEditObject(node.kind) && !(node.kind === "role" && node.flags.system)) {
     // Plan 22: yetkiler düzenlemenin yanında (spec §8 türleri; salt okunur kararını arka uç verir).
-    out.push("editObject", "renameObject");
+    out.push("editObject");
+    // User mapping'in adı yok.
+    if (node.kind !== "userMapping") out.push("renameObject");
     if (ACL_KINDS.includes(node.kind)) out.push("privilegesObject");
     // Plan 37: partitionCollection atası olan tablo = bölüm/alt bölüm (doğrudan üst denetimiyle eşdeğer; bayt için underPartitions); sınır ve ayırma.
     if (node.kind === "table" && underPartitions(s, node.id)) out.push("boundObject", "detachObject");
