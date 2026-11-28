@@ -1074,7 +1074,7 @@ Bu planda yalnız arka uç vardır; diyalog ve menü Plan 40a bölümündedir. G
 
 ## Nesne diyalogları: Publication / Subscription arka ucu (Plan 39b)
 
-Bu planda yalnız arka uç vardır; diyalog ve menü Plan 40b'dedir. GUI maddeleri bu yüzden `[—]` işaretlidir. Arka uç davranışı Docker matrisiyle (PG 10–18) doğrulanır (`crates/pgt-ddl/tests/pub_sub_roundtrip.rs`); ayrıntı `docs/testing.md` ve spec §15.
+Bu planda yalnız arka uç vardır; diyalog ve menü Plan 40b bölümündedir. GUI maddeleri bu yüzden `[—]` işaretlidir. Arka uç davranışı Docker matrisiyle (PG 10–18) doğrulanır (`crates/pgt-ddl/tests/pub_sub_roundtrip.rs`); ayrıntı `docs/testing.md` ve spec §15.
 
 Ön koşul (Plan 40b sonrası): `wal_level = logical` olan iki Docker PG (yayıncı ve abone; tercihen 10, 13, 16 ve 17+); yayıncıda tablo ve yayın; süper kullanıcı olmayan bir rol.
 
@@ -1101,7 +1101,7 @@ Bu planda yalnız arka uç vardır; diyalog ve menü Plan 40b'dedir. GUI maddele
 
 ## Nesne diyalogları: FDW / Server / User Mapping / Foreign Table arayüzü (Plan 40a)
 
-Ön koşul: Docker PG 10, 13 ve 16+; `CREATE EXTENSION postgres_fdw`; kendi FDW'niz (`CREATE FOREIGN DATA WRAPPER my_fdw`, NO HANDLER); loopback server (`host 127.0.0.1`, aynı konteyner); bir süper kullanıcı ve USAGE yetkisi olmayan süper kullanıcı dışı bir rol; üretim etiketli bir sunucu bağlantısı; INHERITS'li ve CHECK'li bir foreign table. Publication/Subscription arayüzü Plan 40b'dedir. Bileşen DOM testi altyapısı yoktur (jsdom/happy-dom yok): odak, vurgu ve geri al davranışları yalnız elle doğrulanır.
+Ön koşul: Docker PG 10, 13 ve 16+; `CREATE EXTENSION postgres_fdw`; kendi FDW'niz (`CREATE FOREIGN DATA WRAPPER my_fdw`, NO HANDLER); loopback server (`host 127.0.0.1`, aynı konteyner); bir süper kullanıcı ve USAGE yetkisi olmayan süper kullanıcı dışı bir rol; üretim etiketli bir sunucu bağlantısı; INHERITS'li ve CHECK'li bir foreign table. Publications/Subscriptions'da henüz designer eylemi yok (Plan 40b'de geldi). Bileşen DOM testi altyapısı yoktur (jsdom/happy-dom yok): odak, vurgu ve geri al davranışları yalnız elle doğrulanır.
 
 **Menü ve silme onayı:**
 
@@ -1172,3 +1172,32 @@ Bu planda yalnız arka uç vardır; diyalog ve menü Plan 40b'dedir. GUI maddele
 - Son düzeltme turunda ele alınacak: user mapping rol listesi yalnız tam `public`/`none`'ı elemeli (büyük harfli `"PUBLIC"` rolü şimdilik gizli); `strings-designer.ts` içindeki eski `formMissing` yorumu.
 
 Ölçümler (Plan 40a sonu): index-*.js = 126006 B (önceki 126132 B), başlangıç kümesi 153679 B (önceki 153805 B); pay sıfır (tavanlar 126,006 / 153,679); `__vite__mapDeps` 44 girdi, açılış `modulepreload` yalnız `solid` + `web`. Telafi A: sunucu silme onayı metinleri `ServerDeleteConfirmView` / `server-delete-text.ts`'e taşındı (net −126 B). Telafi B (menü etiketleri → `menu-labels.ts`, ≈ −800 B) Plan 40b'ye kaldı. Testler: `npm run test` 2334 geçti (2203'ten Plan 40a boyunca); `cargo test --workspace` (Docker'sız) 2078 geçti / 0 başarısız / 2 yok sayıldı; `typecheck`, `build`, `bundle:check`, `clippy -D warnings` temiz. Rust kodu değişmedi.
+
+
+## Nesne diyalogları: Publication / Subscription arayüzü (Plan 40b)
+
+Ön koşul: `wal_level = logical` ve `max_replication_slots` / `max_wal_senders` ≥ 10 olan **iki** Docker PG (yayıncı ve abone; tercihen 16+ ve 17+; sürüm kapıları için ayrıca PG 10, 13 ve 14); yayıncıda kolonlu tablo, bölümlü tablo, iki şema ve iki yayın; süper kullanıcı olmayan bir rol; üretim etiketli bir sunucu bağlantısı; varsa eklentiye ait bir yayın (salt okunur denemesi). Bileşen DOM testi altyapısı yoktur (jsdom/happy-dom yok): odak, geri al ve gizli alan davranışları yalnız elle doğrulanır.
+
+- [ ] Menü: Publications/Subscriptions koleksiyonlarında Oluştur; düğümlerde Düzenle / Yeniden adlandır / Sil; Yetkiler, Bakım, Yedekle ve REFRESH menü öğesi yok; kilitli sunucuda kapalı; diğer menü etiketleri ve `Ctrl+Alt+Q` kısayolu önceki gibi (telafi B gerilemesi; ilk sağ tıkta etiketler gecikmesiz ve tam görünür). **[—]**
+- [ ] Publication oluştur: FOR ALL TABLES (süper kullanıcı notu; süper kullanıcı olmayanla 42501 ipucu; işaretleyince tablo ve şema listeleri boşalır, bölümler gizlenir). **[—]**
+- [ ] Publication oluştur: seçili tablolar (seçicide ekli tablo kapalı), kolon listesi, WHERE süzgeci (serbest SQL notu), TABLES IN SCHEMA; kolon listesi + şema uyarısı ve arka uç alan hatası; `publish` kutuları; via root; `publish_generated_columns` (PG 18). **[—]**
+- [ ] Sürüm kapıları: PG 10'da TRUNCATE, PG 12'de via root, PG 14'te kolon listesi / WHERE / şema → ilgili alanda alan hatası; alanlar gizlenmez, etiketlerde "PG xx+" ipucu vardır. **[—]**
+- [ ] Publication düzenle: tablo çıkar + Geri al (özgün kolon/süzgeçle sona döner); kolon/süzgeç değişimi notu ve DROP + ADD çifti; şema çıkarma ve işlem kapatma Yıkıcı onay ister, işlem açma Safe; alter'da FOR ALL TABLES salt okunur ("Bu yayın tüm tabloları kapsar."); ad değişimi sonrası sekme başlığı ve ağaç; Sil Destructive (CASCADE kutusu yok). **[—]**
+- [ ] Subscription oluştur: bağlantı dizgesi tek satır ve noktalı, radio grubu yok; değer girilmeden Uygula kapalı ("Bağlantı dizgesini girin."); önizlemede `CONNECTION '********'`, Kopyala ve Query Tool'da aç kapalı; başarılı oluşturma sonrası alan boş. **[—]**
+- [ ] Subscription oluştur yan etkileri: `connect` kapatılınca etkin / slot oluştur / veri kopyala kapanır; "Slot yok" ile slot adı ve etkin kapanır; "Slot yok" kapatılınca özgün slot adı geri gelir ve slot beklemedeyken devre dışı/slot uyarıları görünmez; aynı küme yayıncıda uyarı; süper kullanıcı olmayanla 42501 ipucu; slot adı uyarıları (büyük harf/tire, 64 bayt). **[—]**
+- [ ] Subscription düzenle: maskeli mevcut bağlantı (yalnız parola gizli) ve altındaki ipucu; "Dizgede parola var/yok"; "Kaldır" seçeneği yok; yeni dizge ile CONNECTION; create-yalnız alanlar (createSlot, copyData, connect) çizilmez; `two_phase` salt okunur. **[—]**
+- [ ] Subscription düzenle: yayın çipi ekle/çıkar (Enter ve düğme, boş ve yinelenen eklenmez, `publications[i]` hatası doğru çipte) + REFRESH önerisi; "Yayınları yenile" kutusu ve `copy_data` alt kutusu (varsayılan `!twoPhase`), transaction dışı rozet; kutu kapanınca önizleme eski haline döner ve sekme kirli görünmez; devre dışı abonelikte yenileme uyarısı ve alan hatası; `two_phase` açık abonelikte copy_data uyarısı. **[—]**
+- [ ] Subscription düzenle: etkin abonelikte slot adı değişimi "devre dışı bırakın" uyarısı ve aynı alter'da DISABLE ile geçer; eski slotun kaldığı notu; PG 17+ failover (slotsuz → uyarı); PG 16+ `password_required` ipucu ve 2F003. **[—]**
+- [ ] Subscription sil: "Slotu bırakarak sil" kutusu ve uzak/tablesync slot ipucu; yayıncı kapalıyken normal silme başarısız + ipucu kutuyu önerir, kutuyla silme başarılı; slotlu silmede "transaction dışı" rozeti; CASCADE kutusu yok; diğer silme diyalogları (şema CASCADE, veritabanı FORCE, bölüm CONCURRENTLY) aynen. **[—]**
+- [ ] Okuma izni: PG 10–13 kısıtlı rolde Düzenle → satır içi "Aboneliği görüntülemek için yetki gerekir." (toast yok); Sil diyaloğunda da satır içi; Inspector nesneyi gösterir; PG 14+ kısıtlı rolde form açılır, maske yerine "görüntülenemiyor" notu. **[—]**
+- [ ] Gizli değer: DevTools'ta (geliştirici yapısı) `localStorage` / `sessionStorage`'da dizge yok; hata toast'unda ve sekme hata alanında dizge yok (sabit gizli ileti); sekme kapatma / yeniden yükleme sonrası alan boş. **[—]**
+- [ ] Salt okunur: eklentiye ait yayın ve kilitli/salt okunur sekmede tüm denetimler (SecretField, seçici, çipler) kapalı. **[—]**
+- [ ] Klavye / erişilebilirlik / tema: çip ve tablo satırı Sil / Geri al klavyeyle ve anlamlı `aria-label`; `publish` ve oluşturma seçenekleri `fieldset`; açık / koyu tema; dar pencere (≈1100 px) bozulmaz. **[—]**
+
+**Bilinen sınırlar:**
+
+- `keepSlot` kutusu `noSlot` aboneliğinde görünür ama etkisizdir.
+- Yalnız boşluktan oluşan WHERE metni süzgeç olarak temizlenir.
+- Bileşen DOM testi yoktur; davranış model/denetleyici testleri ve bu liste ile doğrulanır.
+
+Ölçümler (Plan 40b sonu): index-*.js = 125191 B (önceki 126006 B), başlangıç kümesi 152864 B (önceki 153679 B); pay sıfır (tavanlar 125,191 / 152,864); `__vite__mapDeps` 44 girdi, açılış `modulepreload` yalnız `solid` + `web`. Telafi B (menü etiketleri → `menu-labels.ts`) uygulandı (−815 B); Task 2–6 ana paketi değiştirmedi. Testler: `npm run test` 2443 geçti (121 dosya; Plan 40a sonunda 2334); `cargo test --workspace` (Docker'sız) 2078 geçti / 0 başarısız / 2 yok sayıldı; `typecheck`, `build`, `bundle:check`, `clippy -D warnings` temiz. Rust kodu değişmedi.
