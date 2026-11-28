@@ -12,6 +12,8 @@ export const DDL_OBJECT_KINDS: NodeKind[] = [
   "policy", "tablespace",
   // Plan 40a: FDW ailesi (yetki/bakım/yedek yok).
   "foreignDataWrapper", "foreignServer", "userMapping", "foreignTable",
+  // Plan 40b: Publication / Subscription (yetki/bakım/yedek yok).
+  "publication", "subscription",
 ];
 /** …Collection: yukarıdaki her tür (ör. functionCollection, triggerFunctionCollection, triggerCollection). */
 // Plan 37: bölüm oluştur/bağla (`partition` bir NodeKind değildir; düğüm türü tablodur).

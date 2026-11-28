@@ -97,9 +97,7 @@ export function ExplorerMenu(props: { explorer: Explorer; deps: ActionDeps; tree
                   anchor={a}
                   visible={node() !== null}
                   actions={items()}
-                  label={(action) => t.menu[action]}
                   reason={(action) => disabledReason(action, props.deps, a.nodeId)}
-                  shortcut={(action) => (action === "openQueryTool" ? t.menu.openQueryToolShortcut : null)}
                   separatorBefore={(i) => separatorBefore(items(), i, groupOf)}
                   onSelect={(action) => void executeAction(props.deps, action, a.nodeId)}
                   onClose={() => {

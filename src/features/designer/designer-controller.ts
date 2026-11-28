@@ -399,7 +399,7 @@ export function createDesignerController(deps: DesignerControllerDeps) {
     if (!e || !(x instanceof PreviewFailure) || !alive(tabId, e, x.gen)) return;
     const p = toPayload(x.error);
     if (markIfDown(e, p)) return;
-    update(e, (m) => (x.version === m.version ? { ...m, pending: false, previewError: designerErrorText(p) } : m));
+    update(e, (m) => (x.version === m.version ? { ...m, pending: false, previewError: designerErrorText(p, secretKindOf(m.draft)) } : m));
   };
 
   /** Mevcut taslağın önizlemesini ister (`now`: beklemeden). Yalnızca `ready` ve uygulama dışında. */
@@ -768,7 +768,8 @@ export function createDesignerController(deps: DesignerControllerDeps) {
         patch(e, { gateError: tdes.gate.locked, locked: true });
         return;
       default:
-        patch(e, { gateError: designerErrorText(p) });
+        // Plan 40b Karar 12: `role_password_missing` metni taslağın gizli değer türüne göre (bağlantı dizgesi / parola).
+        patch(e, { gateError: designerErrorText(p, secretKindOf(e.model().draft)) });
         startPreview(e, true);
     }
   };

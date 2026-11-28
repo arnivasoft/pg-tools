@@ -1,5 +1,5 @@
 // Dashboard metinleri (`strings.ts`'in `dashboard` bölümü). Yalnızca tembel dashboard parçası içe aktarır: ana pakette
-// durmasın diye ayrı modüldedir (ana paketin tek dashboard metni `t.menu.openDashboard`).
+// durmasın diye ayrı modüldedir (menü etiketi `openDashboard` tembel `menu-labels.ts`'te).
 export const td = {
   tabTitle: (server: string, db?: string | null) => `Dashboard · ${db ? `${server}/${db}` : server}`,
   loading: "Yükleniyor…",

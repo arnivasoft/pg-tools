@@ -1,7 +1,7 @@
 # pg-tools — Alt Proje 5c: Kalan Nesne Diyalogları Tasarımı (Policy, Tablespace, Bölümler, FDW, Publication, Subscription)
 
 - **Tarih:** 2026-11-19
-- **Durum:** Plan 34–39b ve 40a uygulandı; Plan 40b (Publication/Subscription formları) kalan
+- **Durum:** Alt Proje 5c tamamlandı (Plan 34–40b uygulandı; elle kontrol `docs/smoke-test.md` Plan 35/37/40a/40b bölümlerinde bekliyor)
 - **Kapsam:** Explorer'da bulunup diyaloğu olmayan **RLS politikası** ve **tablespace**; bölümlü tabloya **bölüm oluşturma / bağlama / ayırma**; ağaçta henüz bulunmayan **Foreign Data Wrapper, Foreign Server, User Mapping, Foreign Table, Publication, Subscription** (önce Explorer düğümleri, sonra diyaloglar).
 - **Temel:** `docs/superpowers/specs/2026-10-06-object-dialogs-design.md` (mimari §2, risk modeli §3, arayüz §4, güvenlik §6, test §7 ve tüm sözleşme notları) ile `docs/superpowers/specs/2026-10-16-object-dialogs-routines-types-design.md` (R5 salt okunur kuralı, `editable`/`unsupported`, eklentiye ait nesneler, `OWNER TO` en sonda) **aynen geçerlidir**. Bu belge yalnızca yeni türleri, kurallarını ve kararlarını ekler; ana spec'in §1.3 "kapsam dışı" listesinden RLS politikaları, FDW/publication/subscription diyalogları, partition oluşturma/bağlama ve tablespace oluşturma çıkarılır.
 - **Kullanıcı kararı (2026-11-19):** dört grubun tamamı kapsamda. Plan 33 CSV içe aktarmaya ayrılmıştır; bu alt proje Plan 34'ten başlar.
@@ -643,3 +643,79 @@ Aşağıdaki maddeler **gönderilen** ön yüz davranışını anlatır; plan ta
 4. **Silme `keepSlot`:** `dropOptionsFor` + denetleyici + istek + "Slotu bırakarak sil" kutusu ve ipucu.
 5. **Okuma izni ve hatalar:** PG 10–13 kısıtlı rolde satır içi hata; `formMissing` korumasının kaldırılması (her `ObjectKind` için `FORM_PATHS` boş olmayan küme testi).
 6. **Elle kontrol (`wal_level=logical` iki konteyner), spec §17 notları, bütünleşik doğrulama.**
+
+---
+
+## 17. Plan 40b notları (Grup C ön yüzü, Publication / Subscription)
+
+Aşağıdaki maddeler **gönderilen** davranışı anlatır. Kapsam: Publication ve Subscription formları, abonelik silmede `keepSlot`, okuma izni, `formMissing` korumasının kaldırılması ve ana paket telafi B. Bununla her `ObjectKind` için form vardır (23 tür) ve Alt Proje 5c tamamlanmıştır.
+
+### 17.1 Telafi B ve ölçümler
+
+- Menü etiketleri (24 eylem) ve `Ctrl+Alt+Q` kısayolu `src/features/explorer/menu-labels.ts`'e taşındı; yalnız tembel `ExplorerMenuPopup` içe aktarır, `strings.ts`'ten etiketler ve `openQueryToolShortcut` silindi. Ayrı bir parça oluşmaz (popup parçası ≈ +800 B, boşta yüklenir).
+- Ana paket 126,006 → **125,191 B** (−815 B); açılış kümesi 153,679 → **152,864 B**. Tavanlar aynı değerlere indirildi (`scripts/bundle-budget.json`); pay **0**. `__vite__mapDeps` **44**; açılış `modulepreload` yalnız `solid` + `web`. Sonraki görevlerin hiçbiri ana paketi değiştirmedi.
+- `DDL_OBJECT_KINDS`'e `publication` ve `subscription` eklendi; menüde koleksiyonlarda Oluştur, düğümlerde Düzenle / Yeniden adlandır / Sil vardır. Yetkiler, Bakım, Yedekle ve REFRESH menü öğesi yoktur.
+
+### 17.2 Rolldown yerleşimi
+
+- `publication-model` ve `strings-publication` yalnız `PublicationForm`; `subscription-model` ve `strings-subscription` yalnız `SubscriptionForm` tarafından içe aktarılır. Böylece her biri kendi tembel form parçasına girer; ortak parça (ve `mapDeps` artışı) oluşmaz.
+- Ortak seçimler (`secretChoices`) `designer-model.ts`'te kalır. Kapanış grep'i: bu modülleri yalnız ilgili form ve testler içe aktarır; `menu-labels` yalnız `ExplorerMenuPopup.tsx` ve testlerdedir.
+
+### 17.3 Gizli bağlantı dizgesi
+
+- `SecretField kind="connection"`: create'te tek seçim (`set`) olduğundan radio grubu çizilmez, girdi doğrudan görünür; alter'da `keep` / `set` vardır, **`clear` hiçbir zaman sunulmaz**. Girdi tek satırlık `type=password` alanıdır.
+- Türe özgü etiketler, durum satırı ("Dizgede parola var/yok", "Bağlantı dizgesi gönderilmedi"), ipucu ve ret metni (`connectionMissing`) vardır; §16.2'deki "ret iletisi bağlantı dizgesine uygun değil" açığı kapandı.
+- **Create niyet koruması:** `subscriptionCreateIntentFix(d, mode)` create'te `connection !== "set"` ise `{ connection: "set" }` döndürür; form her create yamasını bundan geçirir ve bir `createEffect` taslak `set` dışına düşerse düzeltir. Denetleyici testi `ddl_defaults` ve `reload` sonrası `set` kalmasını sabitler.
+- **Maskeli gösterim:** alter'da sunucunun `mask_conninfo` çıktısı (`connectionMasked`) salt okunur bir alanda gösterilir; sunucu **yalnız parolayı** gizler. Önizleme ise dizgenin **tamamını** gizler (`CONNECTION '********'`). Fark, alanın altındaki ipucuyla anlatılır: "Sunucu yalnız parolayı gizler; önizlemede dizgenin tamamı gizlidir."
+- Dizge okunamıyorsa (`None`; PG 10–13 kısıtlı rol, PG 14+ yetkisiz rol) maske yerine yetki notu gösterilir.
+- Ham değer yalnız `SecretField`'in yerel sinyalinde ve denetleyicinin `secrets` haritasında yaşar; `ApplyOptions.password` dışında hiçbir isteğe girmez. Hata toast'unda ve sekme hata alanında dizge yoktur (sabit gizli ileti). `localStorage` / `sessionStorage` / `console.` kullanımı yoktur.
+
+### 17.4 Publication formu
+
+- Arayüz **sunucu sürümünü bilmez** (Karar 4): sürüme bağlı alanlar (kolon listesi / WHERE / şema için "PG 15+", `publish_generated_columns` için "PG 18+" vb.) gizlenmez, etikette ipucu taşır; eski sürümde reddi arka uç verir ve alan hatası ilgili alanın yanında görünür.
+- `allTables` yalnız create'te vardır ve işaretlenince `tables` ve `schemas` listelerini boşaltır (arka uç birlikteliği reddeder); alter'da salt okunur kapsam satırıdır.
+- Tablo satırlarının kimliği sabittir (silme/ekleme sırayı kaydırmaz); yüklü satır silinince "Çıkarılacak tablolar"a girer ve **Geri al** özgün kolon/süzgeçle sona döndürür. Kolon listesi `null` (tüm kolonlar) / `[]` (uyarı) ayrımına sahiptir; `WHERE` serbest SQL notu taşır, boş metin `null` olur.
+- Uyarılar engellemez (boş kolon listesi, kolon listesi + `TABLES IN SCHEMA`, daralan `publish`, `viaRoot` değişimi, DROP + ADD çifti notu). `publish` onay kutuları `fieldset` içindedir. `FOR ALL TABLES` süper kullanıcı notu ve 42501 ipucu arka uçtandır.
+
+### 17.5 Subscription formu
+
+- **connect / noSlot yan etkileri:** `connect` kapanınca `enabled`, `createSlot`, `copyData` kapanır; `noSlot` açılınca `slotName` boşalır, `enabled` kapanır (create'te `createSlot` da). **`noSlot` kapatılınca özgün slot adı ve `enabled` geri gelir (alter)** (`subscriptionNoSlotPatch(d, noSlot, mode, original)`); slot adı beklemedeyken (`subSlotPending`: `!noSlot && slotName === null`) `disableFirst` ve `slotLeft` uyarıları gizlenir.
+- Alter'da `createSlot`, `copyData` ve `connect` çizilmez (create-yalnız alanlar `fieldset` içinde yalnız create'te); `twoPhase` alter'da **salt okunur**.
+- **REFRESH PUBLICATION** menü öğesi değil form alanıdır (§15.1 niyet sözleşmesi): bir onay kutusudur; alt kutu `copyData` varsayılanı `!twoPhase`'tir; kapatılınca `refreshPublication` anahtarı yapısal olarak silinir ve sekme kirli sayılmaz. Devre dışı abonelikte ve `copy_data` + `two_phase` birlikteliğinde uyarı çıkar.
+- Etkin abonelikte slot adı değişimi "önce devre dışı bırakın" uyarısı verir ve aynı alter'da DISABLE ile geçer (Destructive not); eski slotun yayıncıda kaldığı notu çıkar.
+- Yayın listesi çiplerdir (Enter / "Yayın ekle"; boş ve yinelenen eklenmez); çip başına `publications[i]` hatası görünür.
+
+### 17.6 Silme
+
+- `keepSlot` yalnız **subscription** silme isteğinde yazılır (`dropRequest(..., keepSlot)`; diğer türlerde alan yoktur). "Slotu bırakarak sil" kutusu ve ipucu uzak (yayıncı) slot ve tablesync slotları için not taşır; işaretlenince plan DISABLE → `SET (slot_name = NONE)` → DROP üçlüsüdür. Slotlu `DROP SUBSCRIPTION` satırında önizlemede **"transaction dışı"** rozeti görünür. Publication silmede hiçbir kutu yoktur; **CASCADE kutusu iki türde de yoktur**.
+- DropDialog önizlemesindeki "transaction dışı" rozeti tüm türlerde gösterilir: tüm türlerde transaction dışı ifadeler işaretlenir (DROP DATABASE, DETACH CONCURRENTLY, slotlu DROP SUBSCRIPTION).
+- Yayıncıya bağlanılamadığında hata şeridindeki arka uç ipucu kutuyu önerir (istemci hata kodu ayrıştırmaz).
+
+### 17.7 Okuma izni
+
+- PG 10–13'te `pg_subscription` okuma yetkisi olmayan rolde yükleme `Invalid` döner; bu mevcut `error` yoluyla **satır içi** gösterilir ("Aboneliği görüntülemek için yetki gerekir."), toast yoktur. Hem düzenleme sekmesi hem silme diyaloğu aynı yolu kullanır; denetleyici ve silme denetleyicisi testleri bunu sabitler (`invalid_def` reddi → `error`, ileti modelde, `notify` yok, `reload` → `ready`). PG 14+'ta form açılır; maske yerine "görüntülenemiyor" notu çıkar.
+
+### 17.8 formMissing kaldırıldı
+
+- `DesignerView.tsx`'teki geçici koruma ve `tdes.view.formMissing` silindi. `forms-model.test.ts` 23 türün hepsinin `FORM_PATHS` kümesinin boş olmadığını doğrular; `src` içinde `formMissing` yalnız "yok" testinde geçer.
+
+### 17.9 Bilinen sınırlar ve kalanlar
+
+- `keepSlot` kutusu `noSlot` aboneliğinde de görünür ama etkisizdir (silinecek slot yok); gizlenmedi.
+- Yalnız boşluktan oluşan `WHERE` metni `null`'a çevrilir (süzgeç temizlenir). `addSubPublication` yalnız boşluktan oluşan adı "boş" sayar; ad kırpılmaz.
+- Alter'da slot adı alanı boşaltılırsa `slotName = null` gider; bu durum beklemede sayılır (`subSlotPending`), `disableFirst`/`slotLeft` uyarısı çıkmaz; arka uç `slotName` alan hatası verir (§17.5).
+- Bileşen DOM testi yoktur (jsdom/happy-dom yok): form davranışı model/denetleyici testleri ve elle smoke ile doğrulanır (`docs/smoke-test.md`, Plan 40b).
+- **Durum:** dal `feat/pub-sub-forms` yerelde; `main`'e birleştirme ve push yapılmadı (kullanıcı onayı bekleniyor). Elle smoke bekliyor.
+- Backlog: çoğaltma izleme (`pg_stat_subscription`), `SKIP`, ayrı `ADD/DROP PUBLICATION` eylemleri, uzak yayın adı öneri listesi, publication/subscription yetkileri, `CURRENT_SCHEMA`.
+
+### 17.10 Alt Proje 5c özeti (Plan 34–40b)
+
+- **Plan 34:** Policy ve Tablespace arka ucu (RLS politikası, tablo RLS bayrakları, tablespace DDL).
+- **Plan 35:** Policy ve Tablespace formları ve menüsü.
+- **Plan 36:** Bölüm arka ucu (oluştur / bağla / ayır / sınır değiştir).
+- **Plan 37:** Bölüm arayüzü.
+- **Plan 38:** Explorer düğümleri: FDW, Foreign Server, User Mapping, Foreign Table, Publication, Subscription.
+- **Plan 39a:** FDW / Server / User Mapping / Foreign Table arka ucu.
+- **Plan 39b:** Publication / Subscription arka ucu (Docker matrisi PG 10–18).
+- **Plan 40a:** FDW / Server / User Mapping / Foreign Table formları, gizli değer altyapısı (`SecretField`), ortak seçenek düzenleyicisi.
+- **Plan 40b:** Publication / Subscription formları, abonelik `keepSlot` silmesi, okuma izni, `formMissing` kaldırma, ana paket telafi B.

@@ -1,5 +1,5 @@
 // Bakım diyaloğunun metinleri (Plan 25). Yalnızca tembel `MaintenanceDialog` parçası ve saf model içe aktarır; ana pakette
-// durmasın diye ayrı modüldedir (ana paketteki tek metin `t.menu.maintenance`).
+// durmasın diye ayrı modüldedir (menü etiketi `maintenance` tembel `menu-labels.ts`'te).
 export const tm = {
   title: "Bakım",
   preparing: "Hazırlanıyor…",

@@ -45,6 +45,18 @@ describe("designer errors", () => {
     expect(isGateCode("role_password_missing")).toBe(true);
   });
 
+  it("Plan 40b Karar 12: role_password_missing metni gizli değer türüne göre; diğer kodlar türden bağımsız", () => {
+    const rp = p("role_password_missing", "arka uç iletisi");
+    expect(designerErrorText(rp)).toBe(tdes.gate.passwordMissing);
+    expect(designerErrorText(rp, null)).toBe(tdes.gate.passwordMissing);
+    expect(designerErrorText(rp, "connection")).toBe(tdes.gate.connectionMissing);
+    expect(designerErrorText(rp, "optionPassword")).toBe(tdes.gate.passwordMissing);
+    expect(designerErrorText(rp, "rolePassword")).toBe(tdes.gate.passwordMissing);
+    expect(designerErrorText(p("invalid_def"), "connection")).toBe(tdes.gate.invalidDef);
+    expect(designerErrorText(p("locked"), "connection")).toBe(tdes.gate.locked);
+    expect(designerErrorText(p("query", "sql hatası"), "connection")).toBe(designerErrorText(p("query", "sql hatası")));
+  });
+
   it("failedText: 55P03 → kilit zaman aşımı; diğerleri errorText", () => {
     const base = { outcome: "failed" as const, failedIndex: 1, committed: 0, position: null };
     expect(failedText({ ...base, sqlstate: "55P03", error: p("query", "canceling statement") })).toBe(tdes.apply.failed(1, tdes.apply.lockTimeout));

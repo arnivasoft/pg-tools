@@ -34,34 +34,42 @@ export function SecretField(
   const touched = secret.touched;
   const errors = () => issuesFor(props.issues, props.path);
   const local = () => (props.intent === "set" && touched() ? secretValueIssue(props.kind, value()) : null);
-  const choices = () => secretChoices(props.mode, props.passwordSet);
-  const state = () => (props.passwordSet === null ? s.state.unknown : props.passwordSet ? s.state.set : s.state.unset);
+  // Plan 40b Karar 10: seçimler, etiketler ve durum satırı türe özgü (bağlantı dizgesi: create tek seçenek, `clear` yok).
+  const choices = () => secretChoices(props.mode, props.passwordSet, props.kind);
+  const conn = () => props.kind === "connection";
+  const state = () => {
+    const t = conn() ? s.connectionState : s.state;
+    return props.passwordSet === null ? t.unknown : props.passwordSet ? t.set : t.unset;
+  };
   return (
     <fieldset class="flex flex-col gap-2" aria-describedby={join(errors().length > 0 && `${id}-err`, `${id}-privacy`)}>
       <legend class="mb-1 text-xs text-muted">{s.legend[props.kind]}</legend>
       <Show when={props.mode === "alter"}>
         <p class="text-xs text-muted">{state()}</p>
       </Show>
-      <div role="radiogroup" aria-label={s.legend[props.kind]} class="flex flex-wrap gap-4">
-        <For each={choices()}>
-          {(c) => (
-            <label class="flex items-center gap-2 text-[13px]">
-              <input
-                type="radio"
-                name={`${id}-intent`}
-                value={c}
-                disabled={props.disabled}
-                checked={props.intent === c}
-                aria-invalid={errors().length > 0}
-                onChange={(ev) => {
-                  if (ev.currentTarget.checked) props.onIntent(c);
-                }}
-              />
-              {s.choice(c, props.mode)}
-            </label>
-          )}
-        </For>
-      </div>
+      {/* Tek seçenekte (bağlantı dizgesi create) radio grubu çizilmez; girdi doğrudan görünür. */}
+      <Show when={choices().length > 1}>
+        <div role="radiogroup" aria-label={s.legend[props.kind]} class="flex flex-wrap gap-4">
+          <For each={choices()}>
+            {(c) => (
+              <label class="flex items-center gap-2 text-[13px]">
+                <input
+                  type="radio"
+                  name={`${id}-intent`}
+                  value={c}
+                  disabled={props.disabled}
+                  checked={props.intent === c}
+                  aria-invalid={errors().length > 0}
+                  onChange={(ev) => {
+                    if (ev.currentTarget.checked) props.onIntent(c);
+                  }}
+                />
+                {s.choice(c, props.mode, props.kind)}
+              </label>
+            )}
+          </For>
+        </div>
+      </Show>
       <Show when={props.intent === "set"}>
         <div class="flex flex-col gap-1">
           <label for={`${id}-v`} class="text-xs text-muted">
@@ -74,12 +82,22 @@ export function SecretField(
             spellcheck={false}
             autocapitalize="off"
             class={inputClass + invalidClass(local() !== null || errors().length > 0)}
-            aria-describedby={join(local() !== null && `${id}-local`, errors().length > 0 && `${id}-err`, `${id}-privacy`)}
+            aria-describedby={join(
+              local() !== null && `${id}-local`,
+              errors().length > 0 && `${id}-err`,
+              conn() && `${id}-hint`,
+              `${id}-privacy`,
+            )}
             aria-invalid={local() !== null || errors().length > 0}
             disabled={props.disabled}
             value={value()}
             onInput={(ev) => secret.input(ev.currentTarget.value)}
           />
+          <Show when={conn()}>
+            <span id={`${id}-hint`} class="text-xs text-muted">
+              {s.hint.connection}
+            </span>
+          </Show>
         </div>
         <Show when={local()}>
           {(k) => (

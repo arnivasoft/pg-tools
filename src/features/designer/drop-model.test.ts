@@ -3,6 +3,7 @@ import { tdes } from "../../app/strings-designer";
 import type { ApplyOutcome } from "../../ipc/bindings/ApplyOutcome";
 import type { ObjectDef } from "../../ipc/bindings/ObjectDef";
 import type { ObjectKind } from "../../ipc/bindings/ObjectKind";
+import type { ObjectRef } from "../../ipc/bindings/ObjectRef";
 import { planRequest } from "./designer-controller";
 import { dropOptionsFor, dropRequest, dropStatusText, matchesObject } from "./drop-model";
 
@@ -28,8 +29,8 @@ describe("dropRequest", () => {
     expect(dropRequest({ kind: "database", oid: 5 }, def(), false).force).toBe(false);
   });
 
-  it("dropOptionsFor: database → FORCE (CASCADE yok); role/policy/tablespace/user_mapping/publication/subscription → hiçbiri; partition → CONCURRENTLY; diğerleri → CASCADE", () => {
-    const table: Record<ObjectKind, { cascade: boolean; force: boolean; concurrently?: boolean }> = {
+  it("dropOptionsFor: database → FORCE (CASCADE yok); role/policy/tablespace/user_mapping/publication → hiçbiri; subscription → yalnız keepSlot; partition → CONCURRENTLY; diğerleri → CASCADE", () => {
+    const table: Record<ObjectKind, { cascade: boolean; force: boolean; concurrently?: boolean; keepSlot?: boolean }> = {
       schema: { cascade: true, force: false }, sequence: { cascade: true, force: false }, extension: { cascade: true, force: false },
       index: { cascade: true, force: false }, table: { cascade: true, force: false }, view: { cascade: true, force: false },
       materialized_view: { cascade: true, force: false },
@@ -41,10 +42,13 @@ describe("dropRequest", () => {
       // Plan 39a: FDW/Server/Foreign Table CASCADE ile silinir; User Mapping'de CASCADE yoktur.
       foreign_data_wrapper: { cascade: true, force: false }, foreign_server: { cascade: true, force: false },
       foreign_table: { cascade: true, force: false }, user_mapping: { cascade: false, force: false },
-      // Plan 39b: Publication/Subscription silmede CASCADE yoktur ("Slotu bırakarak sil" Plan 40'ta).
-      publication: { cascade: false, force: false }, subscription: { cascade: false, force: false },
+      // Plan 39b: Publication/Subscription silmede CASCADE yoktur; Plan 40b: Subscription → "Slotu bırakarak sil".
+      publication: { cascade: false, force: false }, subscription: { cascade: false, force: false, keepSlot: true },
     };
-    for (const [k, v] of Object.entries(table)) expect(dropOptionsFor(k as ObjectKind)).toEqual({ concurrently: false, ...v });
+    expect(Object.keys(table)).toHaveLength(23);
+    for (const [k, v] of Object.entries(table)) {
+      expect(dropOptionsFor(k as ObjectKind)).toEqual({ concurrently: false, keepSlot: false, ...v });
+    }
   });
 
   it("dropRequest: concurrently yalnızca partition'da yazılır (diğer türlerde alan yok)", () => {
@@ -56,6 +60,32 @@ describe("dropRequest", () => {
       expect("concurrently" in r).toBe(false);
       expect(JSON.stringify(r)).not.toContain("concurrently");
     }
+  });
+
+  it("dropRequest: keepSlot yalnızca subscription'da yazılır (varsayılan false dahil)", () => {
+    const sdef = { kind: "subscription", name: "sub" } as unknown as ObjectDef;
+    const sub = { kind: "subscription" as const, oid: 11 };
+    const r0 = dropRequest(sub, sdef, false);
+    expect(r0).toEqual({ op: "drop", object: sub, def: sdef, cascade: false, force: false, keepSlot: false });
+    expect(JSON.parse(JSON.stringify(r0))).toMatchObject({ keepSlot: false });
+    expect(r0.def).not.toBe(sdef);
+    expect(r0.object).not.toBe(sub);
+    const r1 = dropRequest(sub, sdef, true, true, false, true);
+    expect(r1).toMatchObject({ op: "drop", cascade: true, force: true, keepSlot: true });
+    expect("concurrently" in r1).toBe(false);
+    // Diğer türlerde anahtar hiç yok (publication, partition, table, user mapping).
+    const pdef = { kind: "partition" } as unknown as ObjectDef;
+    const others: [ObjectRef["kind"], ObjectDef][] = [
+      ["publication", { kind: "publication" } as unknown as ObjectDef], ["partition", pdef], ["table", def()],
+      ["user_mapping", { kind: "user_mapping" } as unknown as ObjectDef],
+    ];
+    for (const [kind, d] of others) {
+      const r = dropRequest({ kind, oid: 2 }, d, true, true, true, true);
+      expect("keepSlot" in r).toBe(false);
+      expect(JSON.stringify(r)).not.toContain("keepSlot");
+      expect(r).toMatchObject({ cascade: true, force: true });
+    }
+    expect(dropRequest({ kind: "partition", oid: 2 }, pdef, false, false, true, true)).toMatchObject({ concurrently: true });
   });
 
   it("designer planRequest(m, 'drop') aynı tanımı kullanır", () => {
@@ -138,8 +168,8 @@ describe("FDW ailesi silme seçenekleri (Plan 40a Task 5; Karar 17 — kod deği
   const umDef = { kind: "user_mapping", server: "s", role: null, options: [], password: "keep", passwordSet: false, editable: true, unsupported: [] } as ObjectDef;
 
   it("dropOptionsFor: FDW/Server/Foreign Table → yalnız CASCADE; User Mapping → hiçbiri", () => {
-    for (const k of fdwKinds) expect(dropOptionsFor(k)).toEqual({ cascade: true, force: false, concurrently: false });
-    expect(dropOptionsFor("user_mapping")).toEqual({ cascade: false, force: false, concurrently: false });
+    for (const k of fdwKinds) expect(dropOptionsFor(k)).toEqual({ cascade: true, force: false, concurrently: false, keepSlot: false });
+    expect(dropOptionsFor("user_mapping")).toEqual({ cascade: false, force: false, concurrently: false, keepSlot: false });
   });
 
   it("dropRequest: dört türde concurrently ve keepSlot alanı yazılmaz", () => {

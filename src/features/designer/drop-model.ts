@@ -16,31 +16,34 @@ import { classifyError, designerErrorText, failedText, isConnectionCode } from "
  * tanımdır ve olduğu gibi (derin kopya) gider; `object` de kopyalanır (istek modelle nesne paylaşmaz).
  */
 export function dropRequest(
-  object: ObjectRef, def: ObjectDef, cascade: boolean, force = false, concurrently = false,
+  object: ObjectRef, def: ObjectDef, cascade: boolean, force = false, concurrently = false, keepSlot = false,
 ): Extract<PlanRequest, { op: "drop" }> {
   const req: Extract<PlanRequest, { op: "drop" }> = { op: "drop", object: { ...object }, def: cloneDef(def), cascade, force };
   // `concurrently` yalnızca Partition ayırmada geçerlidir; diğer türlerde alan hiç yazılmaz (JSON geriye uyumlu).
   if (object.kind === "partition") req.concurrently = concurrently;
+  // `keepSlot` ("Slotu bırakarak sil") yalnızca Subscription'da yazılır (`false` dahil); başka türde alan hatasıdır.
+  if (object.kind === "subscription") req.keepSlot = keepSlot;
   return req;
 }
 
+/** Silme diyaloğunun sunduğu kutular (`dropOptionsFor`). */
+export interface DropOptions { cascade: boolean; force: boolean; concurrently: boolean; keepSlot: boolean }
+
 /**
  * Silme diyaloğunun sunduğu seçenekler (Plan 14 sözleşmesi): Database → yalnızca `WITH (FORCE)` (PG 13+; CASCADE alan
- * hatasıdır); Partition → yalnızca CONCURRENTLY (ayırma: CASCADE/FORCE yok); Role/Policy/Tablespace/User Mapping →
- * hiçbiri (User Mapping silmede CASCADE yoktur, Plan 39a; Publication/Subscription da, Plan 39b — `keepSlot`'u Plan 40
- * ekler); diğer türler (FDW/Server/Foreign Table dahil) → yalnızca CASCADE. Diyalog yalnızca sunulan kutuları çizer,
- * denetleyici de sunulmayanı değiştirmez.
+ * hatasıdır); Partition → yalnızca CONCURRENTLY (ayırma: CASCADE/FORCE yok); Subscription → yalnızca keepSlot
+ * ("Slotu bırakarak sil"; Plan 40b; CASCADE yok); Role/Policy/Tablespace/User Mapping/Publication → hiçbiri (User
+ * Mapping silmede CASCADE yoktur, Plan 39a; Publication da, Plan 39b); diğer türler (FDW/Server/Foreign Table dahil) →
+ * yalnızca CASCADE. Diyalog yalnızca sunulan kutuları çizer, denetleyici de sunulmayanı değiştirmez.
  */
-export function dropOptionsFor(kind: ObjectKind): { cascade: boolean; force: boolean; concurrently: boolean } {
-  if (kind === "database") return { cascade: false, force: true, concurrently: false };
-  if (kind === "partition") return { cascade: false, force: false, concurrently: true };
-  if (
-    kind === "role" || kind === "policy" || kind === "tablespace" || kind === "user_mapping" || kind === "publication" ||
-    kind === "subscription"
-  ) {
-    return { cascade: false, force: false, concurrently: false };
+export function dropOptionsFor(kind: ObjectKind): DropOptions {
+  if (kind === "database") return { cascade: false, force: true, concurrently: false, keepSlot: false };
+  if (kind === "partition") return { cascade: false, force: false, concurrently: true, keepSlot: false };
+  if (kind === "subscription") return { cascade: false, force: false, concurrently: false, keepSlot: true };
+  if (kind === "role" || kind === "policy" || kind === "tablespace" || kind === "user_mapping" || kind === "publication") {
+    return { cascade: false, force: false, concurrently: false, keepSlot: false };
   }
-  return { cascade: true, force: false, concurrently: false };
+  return { cascade: true, force: false, concurrently: false, keepSlot: false };
 }
 
 /** PostgreSQL `dependent_objects_still_exist`: CASCADE olmadan silinemeyen nesne. */

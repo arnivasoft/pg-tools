@@ -94,4 +94,22 @@ describe("secretChoices", () => {
     expect(secretChoices("alter", false)).toEqual(["keep", "set"]);
     expect(secretChoices("alter", null)).toEqual(["keep", "set"]);
   });
+  it("Plan 40b Karar 10: connection — create yalnız set, alter keep/set; clear hiçbir zaman", () => {
+    expect(secretChoices("create", null, "connection")).toEqual(["set"]);
+    expect(secretChoices("create", true, "connection")).toEqual(["set"]);
+    for (const ps of [true, false, null]) {
+      const c = secretChoices("alter", ps, "connection");
+      expect(c).toEqual(["keep", "set"]);
+      expect(c).not.toContain("clear");
+    }
+  });
+  it("gerileme: kind verilmeden ve optionPassword ile mevcut tablo aynen", () => {
+    for (const kind of [undefined, "optionPassword"] as const) {
+      expect(secretChoices("create", null, kind)).toEqual(["keep", "set"]);
+      expect(secretChoices("create", true, kind)).toEqual(["keep", "set"]);
+      expect(secretChoices("alter", true, kind)).toEqual(["keep", "set", "clear"]);
+      expect(secretChoices("alter", false, kind)).toEqual(["keep", "set"]);
+      expect(secretChoices("alter", null, kind)).toEqual(["keep", "set"]);
+    }
+  });
 });

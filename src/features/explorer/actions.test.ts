@@ -4,6 +4,7 @@ import type { NodeKind } from "../../ipc/bindings/NodeKind";
 import type { TreeNode } from "../../ipc/bindings/TreeNode";
 import { IpcError } from "../../ipc/errors";
 import { actionsFor, disabledReason, executeAction, groupOf, qualifiedParts, type ActionDeps, type ActionId } from "./actions";
+import { MENU_LABELS } from "./menu-labels";
 import { ROOT, emptyTree, type TreeState } from "./tree-model";
 
 const flags = { connected: false, partitioned: false, system: false, primaryKey: false, notNull: false, fromExtension: false, locked: false };
@@ -551,12 +552,12 @@ describe("yetki eylemleri (Yetkiler… / Varsayılan yetkiler…)", () => {
     await executeAction(l as unknown as ActionDeps, "maintenance", "tbl-orders");
     expect(l.openMaintenance).not.toHaveBeenCalled();
   });
-  it("Bakım… menü metni ana t.menu'de", () => {
-    expect(t.menu.maintenance).toBe("Bakım…");
+  it("Bakım… menü metni menu-labels.ts'te", () => {
+    expect(MENU_LABELS.maintenance).toBe("Bakım…");
   });
-  it("menü metinleri ana t.menu'de", () => {
-    expect(t.menu.privilegesObject).toBe("Yetkiler…");
-    expect(t.menu.defaultPrivilegesObject).toBe("Varsayılan yetkiler…");
+  it("menü metinleri menu-labels.ts'te", () => {
+    expect(MENU_LABELS.privilegesObject).toBe("Yetkiler…");
+    expect(MENU_LABELS.defaultPrivilegesObject).toBe("Varsayılan yetkiler…");
   });
 });
 
@@ -629,9 +630,9 @@ describe("Yedekle… / Geri yükle… (Plan 27)", () => {
     await executeAction(l as unknown as ActionDeps, "backup", "db-app");
     expect(l.openBackup.mock.calls).toEqual([["db-app", "backup"]]);
   });
-  it("menü metinleri ana t.menu'de", () => {
-    expect(t.menu.backup).toBe("Yedekle…");
-    expect(t.menu.restore).toBe("Geri yükle…");
+  it("menü metinleri menu-labels.ts'te", () => {
+    expect(MENU_LABELS.backup).toBe("Yedekle…");
+    expect(MENU_LABELS.restore).toBe("Geri yükle…");
   });
 });
 
@@ -673,8 +674,8 @@ describe("schemaDiff (Plan 30)", () => {
     await executeAction(d as unknown as ActionDeps, "schemaDiff", "sch-app");
     expect(d.openSchemaDiff.mock.calls).toEqual([["sch-app"]]);
   });
-  it("menü metni", () => {
-    expect(t.menu.schemaDiff).toBe("Şema karşılaştır…");
+  it("menü metni menu-labels.ts'te", () => {
+    expect(MENU_LABELS.schemaDiff).toBe("Şema karşılaştır…");
   });
 });
 
@@ -716,8 +717,8 @@ describe("searchObjects (Plan 32)", () => {
     await executeAction(d as unknown as ActionDeps, "searchObjects", "col-id");
     expect(d.openSearch.mock.calls).toEqual([["col-id"]]);
   });
-  it("menü metni", () => {
-    expect(t.menu.searchObjects).toBe("Nesne ara…");
+  it("menü metni menu-labels.ts'te", () => {
+    expect(MENU_LABELS.searchObjects).toBe("Nesne ara…");
   });
 });
 
@@ -765,9 +766,9 @@ describe("Plan 37: bölüm menüsü", () => {
     await executeAction(d as unknown as ActionDeps, "detachObject", "tbl-partition");
     expect(d.openDesigner.mock.calls).toEqual([["tbl-partition", "bound"], ["tbl-partition", "detach"]]);
   });
-  it("menü metinleri", () => {
-    expect(t.menu.boundObject).toBe("Bölüm sınırı…");
-    expect(t.menu.detachObject).toBe("Bölümü ayır…");
+  it("menü metinleri menu-labels.ts'te", () => {
+    expect(MENU_LABELS.boundObject).toBe("Bölüm sınırı…");
+    expect(MENU_LABELS.detachObject).toBe("Bölümü ayır…");
   });
 });
 
@@ -814,13 +815,22 @@ describe("Plan 38: FDW/replikasyon düğümleri", () => {
     // Plan 40a: user mapping'de Düzenle/Sil var, yeniden adlandırma yok.
     expect(actionsFor(s, node(s, "um-1"))).toEqual(["searchObjects", "editObject", "dropObject", "copyName", "copyDdl"]);
   });
-  it("publication/subscription ve foreign table Columns koleksiyonunda designer eylemi yok", () => {
-    for (const id of ["coll-ftcols", "coll-pub", "pub-1", "coll-sub", "sub-1"]) {
-      expect([id, actionsFor(s, node(s, id)).filter((x) => DES.includes(x))]).toEqual([id, []]);
-    }
+  it("foreign table Columns koleksiyonunda designer eylemi yok", () => {
+    expect(actionsFor(s, node(s, "coll-ftcols")).filter((x) => DES.includes(x))).toEqual([]);
+  });
+  it("Plan 40b: publication/subscription koleksiyonunda createObject", () => {
     for (const id of ["coll-pub", "coll-sub"]) {
-      expect(actionsFor(s, node(s, id))).toEqual(["searchObjects", "refresh", "copyName"]);
+      expect(actionsFor(s, node(s, id)), id).toEqual(["searchObjects", "createObject", "refresh", "copyName"]);
     }
+  });
+  it("Plan 40b: publication/subscription düğümünde edit/rename/drop; yetki, bakım, yedek ve sınır yok", () => {
+    const NONE: ActionId[] = ["privilegesObject", "defaultPrivilegesObject", "maintenance", "backup", "boundObject", "detachObject"];
+    for (const id of ["pub-1", "sub-1"]) {
+      const all = actionsFor(s, node(s, id));
+      for (const a of ["editObject", "renameObject", "dropObject", "copyQualifiedName"] as ActionId[]) expect(all, `${id} ${a}`).toContain(a);
+      for (const a of NONE) expect(all, `${id} ${a}`).not.toContain(a);
+    }
+    expect(qualifiedParts(s, "pub-1")).toEqual({ parts: ["pub_all"], suffix: "" });
   });
   it("foreign table kolonu: Plan 40a'dan beri yalnız editObject (foreign table diyaloğu)", () => {
     expect(actionsFor(s, node(s, "ftcol-1"))).toEqual(["searchObjects", "editObject", "copyName", "copyDdl"]);
@@ -886,9 +896,20 @@ describe("Plan 40a: FDW/Server/User Mapping/Foreign Table menü kancası", () =>
     expect(all("db:1/sch:2/view:50/columns/col:1").filter((x) => DES.includes(x))).toEqual([]);
     expect(all("db:1/sch:2/ftbl:40/columns").filter((x) => DES.includes(x))).toEqual([]);
   });
-  it("publication/subscription koleksiyon ve düğümlerinde designer eylemi yok", () => {
-    for (const id of ["db:1/pubs", "db:1/pub:60", "db:1/subs", "db:1/sub:70"]) {
-      expect([id, all(id).filter((x) => DES.includes(x))]).toEqual([id, []]);
+  it("Plan 40b: publication/subscription koleksiyonunda createObject, düğümünde edit/rename/drop", () => {
+    for (const id of ["db:1/pubs", "db:1/subs"]) expect(all(id).filter((x) => DES.includes(x)), id).toEqual(["createObject"]);
+    for (const id of ["db:1/pub:60", "db:1/sub:70"]) {
+      expect(all(id).filter((x) => DES.includes(x)), id).toEqual(["editObject", "renameObject", "dropObject"]);
+    }
+  });
+  it("Plan 40b: kilitli sunucuda publication/subscription designer eylemleri gerekçeli kapalı", () => {
+    const locked = fdwTree();
+    const srv = locked.nodes.get("srv-up")!;
+    locked.nodes.set("srv-up", { ...srv, flags: { ...srv.flags, locked: true } });
+    const viaTree = { state: () => locked } as unknown as ActionDeps;
+    for (const id of ["db:1/pubs", "db:1/subs"]) expect(disabledReason("createObject", viaTree, id), id).toBe(t.query.hint.locked);
+    for (const id of ["db:1/pub:60", "db:1/sub:70"]) {
+      for (const a of ["editObject", "renameObject", "dropObject"] as ActionId[]) expect(disabledReason(a, viaTree, id), id).toBe(t.query.hint.locked);
     }
   });
   it("kilitli sunucuda dört türün designer eylemleri gerekçeli kapalı", () => {

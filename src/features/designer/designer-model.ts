@@ -519,10 +519,18 @@ export function secretValueIssue(kind: Exclude<SecretKind, "rolePassword">, valu
 }
 
 /**
- * Karar 7 — sunulan niyetler (sıra: keep, set, clear). `clear` yalnız alter'da ve parola tanımlıyken (`passwordSet ===
- * true`) sunulur; aksi halde arka uç "Tanımlı parola yok." alan hatası verirdi.
+ * Karar 7 (40a) + Plan 40b Karar 10: sunulan niyetler (sıra: keep, set, clear). `kind` verilmezse seçenek parolası
+ * (mevcut davranış): `clear` yalnız alter'da ve parola tanımlıyken (`passwordSet === true`) sunulur; aksi halde arka uç
+ * "Tanımlı parola yok." alan hatası verirdi.
+ * connection: create → ["set"] (abonelik dizgesiz oluşturulamaz), alter → ["keep", "set"] (`clear` hiçbir zaman;
+ * spec §15.1 "Bağlantı dizgesi kaldırılamaz."; `passwordSet` yalnız durum satırıdır).
  */
-export function secretChoices(mode: "create" | "alter", passwordSet: boolean | null): PasswordChange[] {
+export function secretChoices(
+  mode: "create" | "alter",
+  passwordSet: boolean | null,
+  kind?: "optionPassword" | "connection",
+): PasswordChange[] {
+  if (kind === "connection") return mode === "create" ? ["set"] : ["keep", "set"];
   if (mode === "create") return ["keep", "set"];
   return passwordSet === true ? ["keep", "set", "clear"] : ["keep", "set"];
 }

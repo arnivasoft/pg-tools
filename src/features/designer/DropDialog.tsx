@@ -1,5 +1,7 @@
-// Silme diyaloğu (tembel parça; sekme açmaz): yüklenen tanımın `Drop` planı, CASCADE / WITH (FORCE) seçimi (yalnızca
-// `drop.options()` = `dropOptionsFor` sunduğu kutular: Database → FORCE, Role → hiçbiri, diğerleri → CASCADE), risk onayı ve Sil.
+// Silme diyaloğu (tembel parça; sekme açmaz): yüklenen tanımın `Drop` planı, CASCADE / WITH (FORCE) / CONCURRENTLY /
+// "Slotu bırakarak sil" seçimi (yalnızca `drop.options()` = `dropOptionsFor` sunduğu kutular: Database → FORCE,
+// Partition → CONCURRENTLY, Subscription → keepSlot, Role/Publication → hiçbiri, diğerleri → CASCADE), risk onayı ve Sil.
+// Transaction dışı ifadeler (ör. slotlu DROP SUBSCRIPTION) `SqlPreview` ile aynı rozetle işaretlenir.
 // Önizleme metni yalnızca `PlanView.statements[].sql`'dir (salt okunur `<pre>`; CodeMirror yok). Kapı (`drop.gate()`)
 // yalnızca arayüz içindir; denetleyici `apply` anında yeniden hesaplar. Odak Vazgeç'te başlar; Enter silmeyi onaylamaz
 // (onay kutusu ve Sil ayrı denetimlerdir, ad alanında Enter yutulur).
@@ -19,6 +21,7 @@ export default function DropDialog(props: { drop: DropController }) {
   const cascadeHintId = createUniqueId();
   const concurrentlyHintId = createUniqueId();
   const forceHintId = createUniqueId();
+  const keepSlotHintId = createUniqueId();
   let cancelEl: HTMLButtonElement | undefined;
   const s = () => props.drop.state();
   const gate = () => props.drop.gate();
@@ -160,6 +163,14 @@ export default function DropDialog(props: { drop: DropController }) {
                         {(st) => (
                           <li class="flex items-start gap-2 rounded border border-border px-2 py-1">
                             <RiskBadge risk={st.risk} />
+                            <Show when={!st.transactional}>
+                              <span
+                                class="inline-flex h-[18px] shrink-0 items-center rounded-full border border-[color:var(--srv-amber)] px-1.5 text-[11px] text-warn-text"
+                                title={tdes.preview.nonTxTitle}
+                              >
+                                {tdes.preview.nonTx}
+                              </span>
+                            </Show>
                             <div class="min-w-0 flex-1">
                               <pre class="max-h-40 overflow-auto whitespace-pre-wrap break-words font-mono text-[12px]">{st.sql}</pre>
                               <Show when={st.note}>
@@ -210,6 +221,23 @@ export default function DropDialog(props: { drop: DropController }) {
                   </label>
                   <p id={forceHintId} class="pl-6 text-[12px] text-muted">
                     {d.forceHint}
+                  </p>
+                </div>
+              </Show>
+              <Show when={props.drop.options().keepSlot}>
+                <div class="flex flex-col gap-1">
+                  <label class="flex items-center gap-2">
+                    <input
+                      type="checkbox"
+                      checked={cur().keepSlot}
+                      disabled={cur().phase !== "ready"}
+                      aria-describedby={keepSlotHintId}
+                      onChange={(ev) => props.drop.setKeepSlot(ev.currentTarget.checked)}
+                    />
+                    {d.keepSlot}
+                  </label>
+                  <p id={keepSlotHintId} class="pl-6 text-[12px] text-muted">
+                    {d.keepSlotHint}
                   </p>
                 </div>
               </Show>

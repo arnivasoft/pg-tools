@@ -240,3 +240,50 @@ describe("refresh-model: foreign table (Plan 40a Karar 18)", () => {
     expect(titleAfterApply(info({ before: ft(), after: ft({ name: "r2" }) }))).toBe(tdes.tab.edit("Foreign Table", "r2"));
   });
 });
+
+describe("refresh-model: Publication / Subscription (Plan 40b Task 6; Karar 20)", () => {
+  const pubDef = (p: Record<string, unknown> = {}): ObjectDef =>
+    ({
+      kind: "publication", name: "pub_main", owner: "alice", allTables: false, tables: [], schemas: [],
+      publish: { insert: true, update: true, delete: true, truncate: true }, viaPartitionRoot: false, publishGeneratedColumns: null,
+      comment: null, editable: true, unsupported: [], ...p,
+    }) as unknown as ObjectDef;
+  const subDef = (p: Record<string, unknown> = {}): ObjectDef =>
+    ({
+      kind: "subscription", name: "sub_main", owner: "alice", connection: "keep", connectionMasked: null, passwordSet: null,
+      publications: ["p"], enabled: true, slotName: "sub_main", noSlot: false, createSlot: true, copyData: true, connect: true,
+      synchronousCommit: "off", binary: false, streaming: "off", twoPhase: false, disableOnError: false, origin: "any",
+      passwordRequired: true, runAsOwner: false, failover: false, comment: null, editable: true, unsupported: [], ...p,
+    }) as unknown as ObjectDef;
+  /** Tüm koleksiyonlar yüklü ağaç + yayın/abonelik koleksiyonları (yüklü). */
+  function pubSubTree(): TreeState {
+    const s = tree(["sc", "pub", "oth", "pub-t", "oth-t", "oth-s", "cols", "cons", "idx", "trg"]);
+    for (const [id, kind, label] of [["pubs", "publicationCollection", "Publications"], ["subs", "subscriptionCollection", "Subscriptions"]] as const) {
+      s.nodes.set(id, { id, kind, label, detail: null, hasChildren: true, serverId: null, flags, color: null, tag: null } as TreeNode);
+      s.parent.set(id, "db");
+      s.children.set("db", [...(s.children.get("db") ?? []), id]);
+      s.children.set(id, []);
+    }
+    return s;
+  }
+  const ctxPub: OpenContext = { databaseNodeId: "db", tableNodeId: null, collectionNodeId: "pubs" };
+  const ctxSub: OpenContext = { databaseNodeId: "db", tableNodeId: null, collectionNodeId: "subs" };
+
+  it("extraRefreshIds: publication ve subscription alter/create'te [] (yüklü koleksiyonlar olsa bile)", () => {
+    const t = pubSubTree();
+    expect(extraRefreshIds(t, ctxPub, info({ before: pubDef(), after: pubDef({ name: "yeni" }) }), "pubs")).toEqual([]);
+    expect(extraRefreshIds(t, ctxPub, info({ mode: "create", before: null, after: pubDef() }), "pubs")).toEqual([]);
+    expect(extraRefreshIds(t, ctxSub, info({ before: subDef(), after: subDef({ enabled: false }) }), "subs")).toEqual([]);
+    expect(extraRefreshIds(t, ctxSub, info({ mode: "create", before: null, after: subDef() }), "subs")).toEqual([]);
+    // CTX tablo düğümüyle bile (savunma) ek yenileme yok
+    expect(extraRefreshIds(t, CTX, info({ before: subDef(), after: subDef({ name: "s2" }) }), null)).toEqual([]);
+  });
+
+  it("titleAfterApply: publication ad değişimi → yeni ad; ad değişmeyince null; subscription create sonrası başlık", () => {
+    expect(titleAfterApply(info({ before: pubDef(), after: pubDef({ name: "yeni" }) }))).toBe(tdes.tab.edit("Publication", "yeni"));
+    expect(titleAfterApply(info({ before: pubDef(), after: pubDef({ comment: "c" }) }))).toBeNull();
+    expect(titleAfterApply(info({ mode: "create", before: null, after: subDef({ name: "sub_new" }) }))).toBe(tdes.tab.edit("Subscription", "sub_new"));
+    expect(titleAfterApply(info({ before: subDef(), after: subDef({ name: "sub_x" }) }))).toBe(tdes.tab.edit("Subscription", "sub_x"));
+    expect(titleAfterApply(info({ before: subDef(), after: subDef({ enabled: false }) }))).toBeNull();
+  });
+});
