@@ -121,8 +121,11 @@ describe("fdwNotes", () => {
 });
 
 describe("userMappingRoleChoices", () => {
-  it("public/PUBLIC/Public çıkar; lookup sırası korunur", () => {
-    expect(userMappingRoleChoices(["alice", "public", "bob", "PUBLIC", "Public", "carol"], null)).toEqual(["alice", "bob", "carol"]);
+  it("yalnız birebir public/none çıkar; PUBLIC/Public/None gerçek rol olarak kalır; lookup sırası korunur", () => {
+    expect(userMappingRoleChoices(["alice", "public", "bob", "PUBLIC", "none", "None", "carol"], null)).toEqual([
+      "alice", "bob", "PUBLIC", "None", "carol",
+    ]);
+    expect(userMappingRoleChoices(["alice"], "PUBLIC")).toEqual(["PUBLIC", "alice"]);
   });
   it("listede olmayan mevcut rol başa eklenir; listedeyse yinelenmez", () => {
     expect(userMappingRoleChoices(["alice", "bob"], "gone")).toEqual(["gone", "alice", "bob"]);

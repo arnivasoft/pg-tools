@@ -97,7 +97,8 @@ export function OptionsEditor(
                     value={o().name}
                     onInput={(ev) => props.onChange(updateOption(props.list, i, { name: ev.currentTarget.value }))}
                   />
-                  {/* Gizli anahtar adlı satırın değeri maskelenir (açık metin gösterilmez). */}
+                  {/* Gizli anahtar adlı satırın değeri maskelenir ve yazılamaz: model değeri boşaltır (updateOption),
+                      alan kapalıdır; değer taslağa/önizlemeye girmez, uyarı parola alanına yönlendirir. */}
                   <input
                     type={optionValueInputType(o().name)}
                     class={`${inputClass} min-w-0 flex-1 font-mono${invalidClass(valueErrors().length > 0)}`}
@@ -106,7 +107,7 @@ export function OptionsEditor(
                     aria-label={t.valueLabel(rowName())}
                     aria-describedby={valueDesc()}
                     aria-invalid={valueErrors().length > 0}
-                    disabled={!editable()}
+                    disabled={!editable() || optionValueInputType(o().name) === "password"}
                     value={o().value}
                     onInput={(ev) => props.onChange(updateOption(props.list, i, { value: ev.currentTarget.value }))}
                   />

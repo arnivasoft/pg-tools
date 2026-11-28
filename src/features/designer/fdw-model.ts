@@ -99,14 +99,15 @@ export function fdwNotes(original: ForeignDataWrapperDef | null, d: ForeignDataW
 export const PUBLIC_ROLE_KEY = "";
 
 /**
- * Karar 13: rol lookup'ı (ad sırası korunur, `public` adı büyük/küçük harf duyarsız çıkarılır — PUBLIC ayrı seçenektir,
- * arka uç `public` adını reddeder) + listede olmayan mevcut rol (başa; yüklü değer kaybolmaz). Yinelenen ad bir kez.
+ * Karar 13: rol lookup'ı (ad sırası korunur; yalnız birebir küçük harfli `public` ve `none` çıkarılır — PUBLIC ayrı
+ * seçenektir, arka uç yalnız bu iki adı reddeder; `"PUBLIC"`/`"None"` gibi tırnaklı gerçek roller seçilebilir) + listede
+ * olmayan mevcut rol (başa; yüklü değer kaybolmaz). Yinelenen ad bir kez.
  */
 export function userMappingRoleChoices(lookup: readonly string[], current: string | null): string[] {
   const out: string[] = [];
   const seen = new Set<string>();
   for (const r of lookup) {
-    if (r.toLowerCase() === "public" || seen.has(r)) continue;
+    if (r === "public" || r === "none" || seen.has(r)) continue;
     seen.add(r);
     out.push(r);
   }

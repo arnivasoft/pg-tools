@@ -602,7 +602,7 @@ Aşağıdaki maddeler **gönderilen** ön yüz davranışını anlatır; plan ta
 
 ### 16.1 Ana paket telafisi ve rolldown dersi
 
-- **Telafi A kullanıldı:** sunucu silme onayı dizgeleri `ServerDeleteConfirmView` / `src/ui/server-delete-text.ts`'e taşındı (net −126 B). Tavanlar 126,132 → **126,006** ve 153,805 → **153,679**. Pay artık **sıfırdır**; ana pakete dokunan her bayt telafi ister.
+- **Telafi A kullanıldı:** sunucu silme onayı dizgeleri `ServerDeleteConfirmView` / `src/ui/server-delete-text.ts`'e taşındı (net −126 B). Tavanlar 126,132 → **126,006** ve 153,805 → **153,679**; `__vite__mapDeps` **44** girdi, açılış `modulepreload` yalnız `solid` + `web`. Pay artık **sıfırdır**; ana pakete dokunan her bayt telafi ister.
 - **Telafi B 40b'ye kaldı:** menü etiketlerinin `menu-labels.ts`'e taşınması (≈ −800 B).
 - **Rolldown dersi:** tembel bir denetleyici ile tembel bir görünüm aynı yeni modülü içe aktarırsa rolldown o modülü kendi ortak parçasına ayırır ve bu, ana paketin `__vite__mapDeps` dizisine bir girdi ekler (+37 B). Bu yüzden gizli değer modeli `designer-model.ts` içinde yaşar (`secret-model.ts` yalnız yeniden dışa aktarır) ve formlar `options-model`'i yalnız `OptionsEditor` üzerinden kullanır. Plan 40b'de yeni ortak modül eklerken aynı kural geçerlidir.
 
@@ -617,7 +617,7 @@ Aşağıdaki maddeler **gönderilen** ön yüz davranışını anlatır; plan ta
 
 ### 16.3 OptionsEditor
 
-- Uyarılar engellemez: boş ad, `=`, yinelenen ad, gizli anahtar, NUL, 8192 bayt. Gizli anahtarlı satırların değeri `type=password` ile maskelenir.
+- Uyarılar engellemez: boş ad, `=`, yinelenen ad, gizli anahtar, NUL, 8192 bayt. Gizli anahtarlı satırların değeri `type=password` ile maskelenir; ad gizli anahtar olunca model değeri boşaltır (`updateOption`) ve değer alanı kapanır, böylece gizli değer taslağa ve önizleme/uygulama isteğine hiç girmez (ara ad, örn. `pass`, gizli değildir; değeri normal gider).
 - Modelin gizli kuralı (`password[^\p{L}\p{N}_]*$`, `iu`) arka uçtakinden biraz geniştir; güvenli yönde yanılır.
 
 ### 16.4 Formlar
@@ -632,7 +632,7 @@ Aşağıdaki maddeler **gönderilen** ön yüz davranışını anlatır; plan ta
 ### 16.5 Test sınırı ve son düzeltme turu
 
 - jsdom/happy-dom olmadığından bileşen DOM testi yoktur. `SecretField` yaşam döngüsü DOM'suz `secret-input.ts` ile test edildi; odak, vurgu ve geri al elle doğrulanır (`docs/smoke-test.md`, Plan 40a).
-- **Son düzeltme turunda:** user mapping rol listesi yalnız tam `public`/`none`'ı elemeli (büyük harfli `"PUBLIC"` rolü şu an gizli); `strings-designer.ts`'teki eski `formMissing` yorumu güncellenmeli.
+- **Son düzeltme turunda (yapıldı):** user mapping rol listesi yalnız tam `public`/`none`'ı eler (büyük harfli `"PUBLIC"`/`"None"` rolleri seçilebilir); `strings-designer.ts`'teki `formMissing` yorumu yalnız Publication/Subscription'ı anlatır; gizli adlı seçenek satırının değeri taslağa/önizlemeye girmez (§16.3).
 - Backlog: seçenek adı öneri listesi, foreign table veri menüsü, FDW/server/foreign table yetkileri, foreign table kolon yorumları.
 
 ### 16.6 Plan 40b kapsamı (Publication ve Subscription ön yüzü, ~6 görev)

@@ -16,14 +16,22 @@ export function addOption(list: readonly GenericOption[]): GenericOption[] {
   return [...list, { name: "", value: "", original: null }];
 }
 
-/** Ad/değer yaması; `original` (satır kimliği) korunur. İndeks dışı no-op. */
+/**
+ * Ad/değer yaması; `original` (satır kimliği) korunur. İndeks dışı no-op. Sonuç adı gizli anahtarsa
+ * (`isSecretOptionName`) değer boşaltılır: gizli değer taslağa, önizleme/uygulama isteğine hiç girmez (parola alanı
+ * ayrı yoldur). Yüklü listede gizli adlı satır gelmez (arka uç süzer), değer yalnız bu yoldan yazılır.
+ */
 export function updateOption(
   list: readonly GenericOption[],
   i: number,
   patch: Partial<Pick<GenericOption, "name" | "value">>,
 ): GenericOption[] {
   if (!inRange(list, i)) return list as GenericOption[];
-  return list.map((o, k) => (k === i ? { ...o, ...patch, original: o.original } : o));
+  return list.map((o, k) => {
+    if (k !== i) return o;
+    const next = { ...o, ...patch, original: o.original };
+    return isSecretOptionName(next.name) ? { ...next, value: "" } : next;
+  });
 }
 
 export function removeOption(list: readonly GenericOption[], i: number): GenericOption[] {

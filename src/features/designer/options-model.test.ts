@@ -25,6 +25,15 @@ describe("updateOption", () => {
   it("değer güncellenir", () => {
     expect(updateOption([loaded("port", "1")], 0, { value: "5432" })[0]!.value).toBe("5432");
   });
+  it("gizli anahtar adlı satırın değeri taslağa girmez (ad tamamlanınca boşalır, sonra yazılan değer de)", () => {
+    const step = updateOption([fresh("pass", "s3cret")], 0, { name: "password" });
+    expect(step[0]).toEqual({ name: "password", value: "", original: null });
+    expect(updateOption(step, 0, { value: "s3cret" })[0]!.value).toBe("");
+    expect(updateOption([fresh("x")], 0, { name: "sslpassword" })[0]!.value).toBe("");
+    expect(updateOption([loaded("host", "h")], 0, { name: "Password " })[0]).toEqual({ name: "Password ", value: "", original: "host" });
+    // Ara durum (`pass`) gizli değildir; değer korunur.
+    expect(updateOption([fresh("pas", "v")], 0, { name: "pass" })[0]!.value).toBe("v");
+  });
   it("indeks dışı no-op", () => {
     const list = [loaded("a", "1")];
     expect(updateOption(list, 3, { name: "x" })).toEqual(list);
