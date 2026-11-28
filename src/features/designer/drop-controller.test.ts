@@ -728,4 +728,35 @@ describe("drop-controller: abonelik — Slotu bırakarak sil (Plan 40b Task 3; K
     expect(s.api.ddlPreview).toHaveBeenCalledTimes(n + 1);
     expect(dropReq(s, n).keepSlot).toBe(true);
   });
+
+  it("(h) Plan 40b Task 6 (Karar 17): PG 10–13 okuma izni reddi → error aşaması + satır içi şerit + Yeniden yükle; bildirim yok", async () => {
+    const s = setup();
+    const MSG = "Aboneliği görüntülemek için yetki gerekir.";
+    s.api.ddlLoad.mockRejectedValueOnce({ code: "invalid_def", message: MSG, detail: null, hint: null });
+    s.drop.open(SUB_INPUT);
+    await flush();
+    const st = s.drop.state()!;
+    expect(st.phase).toBe("error");
+    expect(st.status?.kind).toBe("other");
+    expect(st.status?.text).toContain(MSG);
+    expect(st.canReload).toBe(true);
+    expect(s.drop.gate()).toEqual({ kind: "blocked", reason: "loading" });
+    expect(s.api.ddlPreview).not.toHaveBeenCalled();
+    expect(s.notify).not.toHaveBeenCalled();
+    // Yeniden yükle: ikinci yükleme başarılı → ready
+    s.api.ddlLoad.mockResolvedValueOnce(subDef());
+    s.drop.reload();
+    await flush();
+    expect(s.drop.state()!.phase).toBe("ready");
+    expect(s.notify).not.toHaveBeenCalled();
+  });
+
+  it("(i) gerileme: abonelik yüklemesinde bağlantı kodu (connection_lost) → diyalog kapanır + bildirim", async () => {
+    const s = setup();
+    s.api.ddlLoad.mockRejectedValueOnce(err("connection_lost", "koptu"));
+    s.drop.open(SUB_INPUT);
+    await flush();
+    expect(s.drop.state()).toBeNull();
+    expect(s.notify).toHaveBeenCalledExactlyOnceWith("koptu", "error");
+  });
 });

@@ -34,12 +34,19 @@ export function subscriptionConnectPatch(d: SubscriptionDef, connect: boolean): 
 }
 
 /**
- * Karar 14: `noSlot = true` → slot adı `null`, `enabled = false` (+ create'te `createSlot = false`); `false` → yalnız
- * `noSlot` (+ create'te `enabled`/`createSlot` = `connect`). Alter'da `createSlot` yazılmaz (katalogda yok).
+ * Karar 14: `noSlot = true` → slot adı `null`, `enabled = false` (+ create'te `createSlot = false`); `false` → `noSlot`
+ * (+ create'te `enabled`/`createSlot` = `connect`). Alter'da `createSlot` yazılmaz (katalogda yok).
+ * Alter'da "Slot yok" yeniden kapatılınca slot adı yüklü tanımdaki özgün değere döner (`original.slotName`; Plan 40a
+ * `restore*` kalıbı: özgün değer `original` argümanıyla gelir). Yüklü değer `null` ise (ya da `original` yoksa) boş kalır.
  */
-export function subscriptionNoSlotPatch(d: SubscriptionDef, noSlot: boolean, mode: "create" | "alter"): Partial<SubscriptionDef> {
+export function subscriptionNoSlotPatch(
+  d: SubscriptionDef,
+  noSlot: boolean,
+  mode: "create" | "alter",
+  original: SubscriptionDef | null = null,
+): Partial<SubscriptionDef> {
   if (noSlot) return mode === "create" ? { noSlot: true, slotName: null, enabled: false, createSlot: false } : { noSlot: true, slotName: null, enabled: false };
-  return mode === "create" ? { noSlot: false, enabled: d.connect, createSlot: d.connect } : { noSlot: false };
+  return mode === "create" ? { noSlot: false, enabled: d.connect, createSlot: d.connect } : { noSlot: false, slotName: original?.slotName ?? null };
 }
 
 /**
@@ -86,9 +93,21 @@ export function subPublicationsChanged(original: SubscriptionDef | null, d: Subs
   return a.size !== b.size || [...a].some((p) => !b.has(p));
 }
 
-/** Slot değişimi: `noSlot` farkı ya da (ikisi de slotlu ve) slot adı farkı; create → false. */
+/**
+ * Yarım slot durumu (alter): "Slot yok" kapalı ama slot adı boş (`null`). Hedef slot henüz seçilmemiştir; arka uç
+ * `slotName` alan hatasıyla bildirir. Bu durumda slota bağlı uyarı/not (`disableFirst`'ün slot payı, `slotLeft`)
+ * gösterilmez — yanıltıcı olurdu.
+ */
+export function subSlotPending(d: SubscriptionDef): boolean {
+  return !d.noSlot && d.slotName === null;
+}
+
+/**
+ * Slot değişimi: `noSlot` farkı ya da (ikisi de slotlu ve) slot adı farkı; create → false. Yarım slot durumunda
+ * (`subSlotPending`) false.
+ */
 export function subSlotChanged(original: SubscriptionDef | null, d: SubscriptionDef): boolean {
-  if (!original) return false;
+  if (!original || subSlotPending(d)) return false;
   if (original.noSlot !== d.noSlot) return true;
   return !d.noSlot && original.slotName !== d.slotName;
 }
@@ -101,7 +120,7 @@ export function subscriptionNotes(original: SubscriptionDef | null, d: Subscript
   const out: SubscriptionNote[] = [];
   if (original.enabled && !d.enabled) out.push("disabling");
   if (subPublicationsChanged(original, d)) out.push("publicationsChanged");
-  if (!original.noSlot && (d.noSlot || d.slotName !== original.slotName)) out.push("slotLeft");
+  if (!original.noSlot && !subSlotPending(d) && (d.noSlot || d.slotName !== original.slotName)) out.push("slotLeft");
   return out;
 }
 

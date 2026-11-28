@@ -20,6 +20,8 @@ export const tsub = {
     "Abonelik oluşturmak süper kullanıcı (PG 16+: pg_create_subscription üyeliği) ister. CREATE SUBSCRIPTION (slot oluşturuluyorsa), REFRESH PUBLICATION ve failover ifadeleri transaction dışında çalışır; hata olursa önceki ifadeler geri alınmaz.",
   /** Karar 11: alter'da salt okunur maske alanı. */
   masked: "Mevcut bağlantı (maskeli)",
+  /** Task 5 incelemesi (M3): maske alanı ana makine/kullanıcıyı gösterir; gizlilik notundaki "tamamı gizli" ile çelişmesin. */
+  maskedHint: "Sunucu yalnız parolayı gizler; önizlemede dizgenin tamamı gizlidir.",
   maskedUnreadable: "Bağlantı dizgesi görüntülenemiyor (yetki gerekir); abonelik yine düzenlenebilir.",
   publications: {
     label: "Yayınlar (yayıncıdaki adlar)",

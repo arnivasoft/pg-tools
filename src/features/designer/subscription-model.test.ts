@@ -6,7 +6,7 @@ import type { SubSyncCommit } from "../../ipc/bindings/SubSyncCommit";
 import type { SubscriptionDef } from "../../ipc/bindings/SubscriptionDef";
 import {
   SUB_ORIGIN_VALUES, SUB_STREAMING_VALUES, SUB_SYNC_COMMIT_VALUES, addSubPublication, asSubscription, removeSubPublication,
-  slotNameIssue, subPublicationsChanged, subSlotChanged, subscriptionConnectPatch, subscriptionCreateIntentFix,
+  slotNameIssue, subPublicationsChanged, subSlotChanged, subSlotPending, subscriptionConnectPatch, subscriptionCreateIntentFix,
   subscriptionNoSlotPatch, subscriptionNotes, subscriptionPatch, subscriptionRefreshPatch, subscriptionWarnings,
 } from "./subscription-model";
 
@@ -76,8 +76,26 @@ describe("subscriptionNoSlotPatch (Karar 14)", () => {
     expect(subscriptionNoSlotPatch(sub({ noSlot: true, connect: false }), false, "create")).toEqual({ noSlot: false, enabled: false, createSlot: false });
     expect(subscriptionNoSlotPatch(sub({ noSlot: true, connect: true }), false, "create")).toEqual({ noSlot: false, enabled: true, createSlot: true });
   });
-  it("alter false → yalnız { noSlot: false }", () => {
-    expect(subscriptionNoSlotPatch(sub({ noSlot: true }), false, "alter")).toEqual({ noSlot: false });
+  it("alter false, original yok → { noSlot: false, slotName: null }", () => {
+    expect(subscriptionNoSlotPatch(sub({ noSlot: true, slotName: null }), false, "alter")).toEqual({ noSlot: false, slotName: null });
+  });
+  it("M2: alter'da Slot yok kapatılınca slot adı yüklü özgün değere döner; özgün null ise boş kalır", () => {
+    const original = sub({ slotName: "sub_slot" });
+    const off = { ...original, ...subscriptionNoSlotPatch(original, true, "alter", original) };
+    expect(off.slotName).toBeNull();
+    const back = subscriptionNoSlotPatch(off, false, "alter", original);
+    expect(back).toEqual({ noSlot: false, slotName: "sub_slot" });
+    expect("enabled" in back).toBe(false);
+    expect("createSlot" in back).toBe(false);
+    // Özgün yüklemede slot yoktu (NONE → slotName null): boş kalır
+    const none = sub({ noSlot: true, slotName: null, enabled: false });
+    expect(subscriptionNoSlotPatch(none, false, "alter", none)).toEqual({ noSlot: false, slotName: null });
+    // Create'te original yok sayılır (mevcut davranış)
+    expect(subscriptionNoSlotPatch(sub({ noSlot: true, connect: true }), false, "create", original)).toEqual({ noSlot: false, enabled: true, createSlot: true });
+    // Geri dönüş sabit nokta: slot uyarısı/notu kalmaz
+    const restored = { ...off, ...back, enabled: true };
+    expect(subscriptionNotes(original, restored)).toEqual([]);
+    expect(subscriptionWarnings(original, restored)).toEqual([]);
   });
 });
 
@@ -180,6 +198,13 @@ describe("subPublicationsChanged / subSlotChanged", () => {
     expect(subSlotChanged(none, sub({ noSlot: true, slotName: null }))).toBe(false);
     expect(subSlotChanged(null, sub())).toBe(false);
   });
+  it("M1: yarım slot (noSlot false + slotName null) → subSlotPending; subSlotChanged false", () => {
+    expect(subSlotPending(sub({ noSlot: false, slotName: null }))).toBe(true);
+    expect(subSlotPending(sub())).toBe(false);
+    expect(subSlotPending(sub({ noSlot: true, slotName: null }))).toBe(false);
+    expect(subSlotChanged(sub(), sub({ slotName: null }))).toBe(false);
+    expect(subSlotChanged(sub({ noSlot: true, slotName: null, enabled: false }), sub({ noSlot: false, slotName: null }))).toBe(false);
+  });
 });
 
 describe("subscriptionNotes (Karar 16)", () => {
@@ -212,6 +237,18 @@ describe("subscriptionWarnings (Karar 15–16)", () => {
   });
   it("devre dışıdan etkinleştirirken slot değişimi → disableFirst yok", () => {
     expect(subscriptionWarnings(sub({ enabled: false }), sub({ enabled: true, slotName: "baska" }))).toEqual([]);
+  });
+  it("M1: alter'da slot adı silinip slot seçilmemişken disableFirst ve slotLeft yok (arka uç alan hatası bildirir)", () => {
+    const o = sub();
+    const half = sub({ slotName: null });
+    expect(subscriptionWarnings(o, half)).toEqual([]);
+    expect(subscriptionNotes(o, half)).toEqual([]);
+    // Diğer uyarı/notlar etkilenmez: failover değişimi yine disableFirst, DISABLE yine disabling
+    expect(subscriptionWarnings(o, sub({ slotName: null, failover: true }))).toEqual(["disableFirst"]);
+    expect(subscriptionNotes(o, sub({ slotName: null, enabled: false }))).toEqual(["disabling"]);
+    // Ad yazılınca uyarı ve not geri gelir
+    expect(subscriptionWarnings(o, sub({ slotName: "yeni" }))).toEqual(["disableFirst"]);
+    expect(subscriptionNotes(o, sub({ slotName: "yeni" }))).toEqual(["slotLeft"]);
   });
   it("failover değişimi etkinken → disableFirst", () => {
     expect(subscriptionWarnings(sub(), sub({ failover: true }))).toEqual(["disableFirst"]);

@@ -125,6 +125,7 @@ export default function SubscriptionForm(props: FormProps) {
   const pubInputId = createUniqueId();
   const pubErrId = createUniqueId();
   const maskId = createUniqueId();
+  const maskHintId = createUniqueId();
 
   return (
     <Show when={draft()}>
@@ -213,9 +214,13 @@ export default function SubscriptionForm(props: FormProps) {
                         class={`${inputClass} font-mono text-muted`}
                         readOnly
                         aria-readonly="true"
+                        aria-describedby={maskHintId}
                         spellcheck={false}
                         value={masked()}
                       />
+                      <span id={maskHintId} class="text-xs text-muted">
+                        {tsub.maskedHint}
+                      </span>
                     </div>
                   )}
                 </Show>
@@ -326,7 +331,7 @@ export default function SubscriptionForm(props: FormProps) {
                 issues={props.issues}
                 checked={d().noSlot}
                 disabled={locked()}
-                onChange={(v) => update((x) => ({ ...x, ...subscriptionNoSlotPatch(x, v, mode()) }))}
+                onChange={(v) => update((x) => ({ ...x, ...subscriptionNoSlotPatch(x, v, mode(), alter() ? original() : null) }))}
               />
               <FieldRow
                 label={tsub.slotName}

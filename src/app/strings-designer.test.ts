@@ -41,4 +41,8 @@ describe("strings-designer: gizli değer kapı metni (Plan 40a Karar 9)", () => 
     expect(tdes.gate.connectionMissing).not.toContain("Parola");
     expect(tdes.gate.connectionMissing).not.toContain("parola");
   });
+
+  it("Plan 40b Karar 21: geçici formMissing metni kaldırıldı (her tür için form var)", () => {
+    expect("formMissing" in tdes.view).toBe(false);
+  });
 });

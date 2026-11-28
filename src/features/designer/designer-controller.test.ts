@@ -1970,6 +1970,60 @@ describe("designer-controller Plan 40b Task 5: abonelik formu", () => {
   });
 });
 
+// ---- Plan 40b Task 6 (Karar 17): PG 10–13 kısıtlı rolde abonelik okuma izni — mevcut loadFailed yolu satır içi hata
+const SUB_PRIV_MSG = "Aboneliği görüntülemek için yetki gerekir.";
+
+describe("designer-controller Plan 40b Task 6: abonelik okuma izni", () => {
+  it("(a) ddlLoad invalid_def reddi → status error, ileti modelde, toast yok, draft yok, önizleme istenmez", async () => {
+    const s = setup();
+    s.api.ddlLoad.mockRejectedValueOnce({ code: "invalid_def", message: SUB_PRIV_MSG, detail: null, hint: null });
+    await s.ctl.openAlter({ tabId: "P1", serverId: "S1", databaseOid: 5, object: SUB, refreshNodeId: "db:5/subs" });
+    const m = s.ctl.model("P1")!;
+    expect(m.status).toBe("error");
+    expect(m.error).toContain(SUB_PRIV_MSG);
+    expect(m.draft).toBeNull();
+    expect(m.original).toBeNull();
+    expect(s.ctl.peekApplyGate("P1")).toEqual({ kind: "blocked", reason: "loading" });
+    s.ctl.edit("P1", (d) => {
+      if (d.kind === "subscription") d.comment = "x";
+    });
+    s.ctl.previewNow("P1");
+    await settle();
+    expect(s.api.ddlPreview).not.toHaveBeenCalled();
+    expect(s.notify).not.toHaveBeenCalled();
+  });
+
+  it("(b) Yeniden dene (reload): ikinci yükleme başarılı tanımla ready", async () => {
+    const s = setup();
+    s.api.ddlLoad.mockRejectedValueOnce({ code: "invalid_def", message: SUB_PRIV_MSG, detail: null, hint: null });
+    await s.ctl.openAlter({ tabId: "P2", serverId: "S1", databaseOid: 5, object: SUB, refreshNodeId: "db:5/subs" });
+    expect(s.ctl.model("P2")!.status).toBe("error");
+    s.api.ddlLoad.mockResolvedValueOnce(subDef());
+    await s.ctl.reload("P2");
+    const m = s.ctl.model("P2")!;
+    expect(m).toMatchObject({ status: "ready", error: null, dirty: false });
+    expect(m.draft).toEqual(subDef());
+    expect(s.api.ddlLoad).toHaveBeenCalledTimes(2);
+    expect(s.notify).not.toHaveBeenCalled();
+  });
+
+  it("(c) PG 14+ biçimi: connectionMasked/passwordSet null, editable true → ready ve connection=set düzenlenebilir", async () => {
+    const s = setup();
+    s.api.ddlLoad.mockResolvedValueOnce(subDef({ connectionMasked: null, passwordSet: null, editable: true }));
+    await s.ctl.openAlter({ tabId: "P3", serverId: "S1", databaseOid: 5, object: SUB, refreshNodeId: "db:5/subs" });
+    expect(s.ctl.model("P3")).toMatchObject({ status: "ready", error: null });
+    s.ctl.edit("P3", setSecretIntent("set"));
+    const m = s.ctl.model("P3")!;
+    expect(m.dirty).toBe(true);
+    const d = asSub(m.draft as ObjectDef);
+    expect(d.connection).toBe("set");
+    expect(d.connectionMasked).toBeNull();
+    expect(d.passwordSet).toBeNull();
+    expect(secretKindOf(m.draft)).toBe("connection");
+    expect(s.notify).not.toHaveBeenCalled();
+  });
+});
+
 describe("designer-controller Plan 15: sunucu kapsamı", () => {
   it("sunucu kapsamlı sekme: ddlLoad/ddlPreview/ddlApply/ddlLookup databaseOid=null ile çağrılır", async () => {
     const s = setup();

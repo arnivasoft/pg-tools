@@ -49,6 +49,11 @@ function tree(): TreeState {
   add("db:1/sch:2/ftbl:40", "db:1/sch:2/ftables", "foreignTable", "remote_orders");
   add("db:1/sch:2/ftbl:40/cols", "db:1/sch:2/ftbl:40", "columnCollection", "Columns");
   add("db:1/sch:2/ftbl:40/col:2", "db:1/sch:2/ftbl:40/cols", "column", "amount");
+  // Plan 40b Task 6: Publication / Subscription (veritabanı altında koleksiyon + düğüm).
+  add("db:1/pubs", "db", "publicationCollection", "Publications");
+  add("db:1/pub:60", "db:1/pubs", "publication", "pub_main");
+  add("db:1/subs", "db", "subscriptionCollection", "Subscriptions");
+  add("db:1/sub:70", "db:1/subs", "subscription", "sub_main");
   return s;
 }
 
@@ -629,6 +634,67 @@ describe("designer-open: bölüm (Plan 37)", () => {
       await opener.open(FT_COL, "drop");
       expect(deps.notify).toHaveBeenCalledWith(tdes.open.rowInTable, "info");
       expect(deps.openDrop).not.toHaveBeenCalled();
+      expect(store.state.designers).toHaveLength(0);
+    });
+  });
+
+  describe("Publication / Subscription (Plan 40b Task 6)", () => {
+    const pubCreate: DdlTarget = {
+      serverId: "S1", databaseOid: 5, object: null,
+      // Arka uç `parentOid = None` iken anahtarı yazmaz (CreateContext: `parentOid?: number`; null tipte yok).
+      create: { kind: "publication", context: { schemaOid: null, tableOid: null }, preset: null },
+      focus: null, refreshNodeId: "db:1/pubs",
+    };
+    const pubTarget: DdlTarget = {
+      serverId: "S1", databaseOid: 5, object: { kind: "publication", oid: 60 }, create: null, focus: null, refreshNodeId: "db:1/pubs",
+    };
+    const subTarget: DdlTarget = {
+      serverId: "S1", databaseOid: 5, object: { kind: "subscription", oid: 70 }, create: null, focus: null, refreshNodeId: "db:1/subs",
+    };
+
+    it("(a) pubs create: bağlam değişmeden openCreate; başlık tdes.tab.create('Publication', …); collectionNodeId = db:1/pubs", async () => {
+      const { opener, designer, store } = setup(pubCreate);
+      await opener.open("db:1/pubs", "create");
+      expect(designer.openCreate).toHaveBeenCalledOnce();
+      const tab = store.state.designers[0]!;
+      expect(designer.openCreate).toHaveBeenCalledWith({
+        tabId: tab.id, serverId: "S1", databaseOid: 5, create: pubCreate.create, refreshNodeId: "db:1/pubs",
+      });
+      const arg = designer.openCreate.mock.calls[0]![0] as unknown as { create: { context: object } };
+      expect(arg.create.context).toEqual({ schemaOid: null, tableOid: null });
+      expect("parentOid" in arg.create.context).toBe(false);
+      expect(tab.title).toBe(tdes.tab.create("Publication", "srv", "app"));
+      expect(opener.context(tab.id)).toMatchObject({ collectionNodeId: "db:1/pubs", databaseNodeId: "db" });
+    });
+
+    it("(b) sub edit: openAlter({ object: subscription 70 }); başlık tdes.tab.edit('Subscription', 'sub_main')", async () => {
+      const { opener, designer, store } = setup(subTarget);
+      await opener.open("db:1/sub:70", "edit");
+      const tab = store.state.designers[0]!;
+      expect(designer.openAlter).toHaveBeenCalledExactlyOnceWith({
+        tabId: tab.id, serverId: "S1", databaseOid: 5, object: { kind: "subscription", oid: 70 }, refreshNodeId: "db:1/subs",
+      });
+      expect(tab.title).toBe(tdes.tab.edit("Subscription", "sub_main"));
+      expect(designer.requestFocus).not.toHaveBeenCalled();
+    });
+
+    it("(c) pub rename: sekme açılır ve requestFocus(id, 'name') (user mapping savunması uygulanmaz)", async () => {
+      const { opener, designer, store, deps, log } = setup(pubTarget);
+      await opener.open("db:1/pub:60", "rename");
+      const tab = store.state.designers[0]!;
+      expect(designer.openAlter).toHaveBeenCalledOnce();
+      expect(designer.requestFocus).toHaveBeenCalledExactlyOnceWith(tab.id, "name");
+      expect(log).toEqual([`tab:${tab.id}:true`, `alter:${tab.id}`, `focus:${tab.id}:name`]);
+      expect(deps.notify).not.toHaveBeenCalled();
+      expect(tab.title).toBe(tdes.tab.edit("Publication", "pub_main"));
+    });
+
+    it("(d) sub drop: openDrop({ object: subscription 70, name: 'sub_main', refreshNodeId: 'db:1/subs' }); sekme yok", async () => {
+      const { opener, deps, store } = setup(subTarget);
+      await opener.open("db:1/sub:70", "drop");
+      expect(deps.openDrop).toHaveBeenCalledExactlyOnceWith({
+        serverId: "S1", databaseOid: 5, object: { kind: "subscription", oid: 70 }, refreshNodeId: "db:1/subs", name: "sub_main",
+      });
       expect(store.state.designers).toHaveLength(0);
     });
   });

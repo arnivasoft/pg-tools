@@ -384,13 +384,15 @@ describe("FORM_PATHS (tür → form eşlemesi)", () => {
   it("her ObjectKind için yol kümesi var", () => {
     const kinds = Object.keys(FORM_PATHS) as (keyof typeof FORM_PATHS)[];
     expect(kinds).toHaveLength(23);
-    // Plan 40b Task 5: subscription da dahil her tür boş olmayan küme.
+    // Plan 40b Task 6: geçici koruma kalktı; 23 türün hepsi boş olmayan küme (bekleyen liste yok).
     expect(kinds.every((k) => FORM_PATHS[k].size > 0)).toBe(true);
     expect(FORM_PATHS.partition).toBe(PARTITION_PATHS);
     expect(FORM_PATHS.tablespace).toBe(TABLESPACE_PATHS);
     expect(FORM_PATHS.index).toBe(INDEX_PATHS);
     expect(FORM_PATHS.sequence).toBe(SEQUENCE_PATHS);
     expect(FORM_PATHS.table).toBe(TABLE_PATHS);
+    expect(FORM_PATHS.publication).toBe(PUBLICATION_PATHS);
+    expect(FORM_PATHS.subscription).toBe(SUBSCRIPTION_PATHS);
   });
   it("TABLE_PATHS: satır yolları kendi kökünde, old.* ve üst-düzey columns genel şeritte", () => {
     const g = groupIssues(
@@ -590,7 +592,7 @@ describe("FORM_PATHS tam eşleme (Plan 19 Task 6: Partial yok)", () => {
     const kinds = Object.keys(all) as ObjectKind[];
     expect(kinds).toHaveLength(23);
     expect(Object.keys(FORM_PATHS).sort()).toEqual([...kinds].sort());
-    // Plan 40b Task 5: subscription da dahil her tür boş olmayan küme.
+    // Plan 40b Task 6: geçici koruma kalktı; 23 türün hepsi boş olmayan küme (bekleyen liste yok).
     expect(kinds.every((k) => FORM_PATHS[k].size > 0)).toBe(true);
   });
 });

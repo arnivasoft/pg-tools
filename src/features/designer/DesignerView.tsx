@@ -21,8 +21,6 @@ import SqlPreview from "./SqlPreview";
 const viewForm = lazy(() => import("./ViewForm"));
 // Function ve Procedure aynı parçayı paylaşır (RoutineForm-*.js; `model.kind`'e göre).
 const routineForm = lazy(() => import("./RoutineForm"));
-// Geçici koruma: artık hiçbir girdide kullanılmaz (Subscription formu Plan 40b Task 5'te geldi); Task 6'da silinir.
-const formMissing: Component = () => <p class="p-3 text-muted">{tdes.view.formMissing}</p>;
 const FORMS: Record<ObjectKind, FormEntry> = {
   schema: { view: lazy(() => import("./SchemaForm")), paths: FORM_PATHS.schema },
   extension: { view: lazy(() => import("./ExtensionForm")), paths: FORM_PATHS.extension },
