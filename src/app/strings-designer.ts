@@ -159,6 +159,10 @@ export const tdes = {
     cascadeHint: "Bu nesneye bağlı tüm nesneler de silinir; veri kaybı olabilir.",
     force: "Bağlı oturumları sonlandır (WITH (FORCE), PG 13+)",
     forceHint: "Query Tool sekmeleri dahil tüm oturumlar kesilir.",
+    /** Yalnızca Subscription (Plan 40b). */
+    keepSlot: "Slotu bırakarak sil",
+    keepSlotHint:
+      "DISABLE ve slot_name = NONE ile slot bağı koparılıp silinir; uzak replikasyon slotu yayıncıda kalır (pg_drop_replication_slot ile elle silin). Tamamlanmamış tablo eşitleme slotları (pg_<oid>_sync_…) da kalabilir. Yayıncıya bağlanılamıyorsa bu seçenekle silin.",
     dependents: "Bağımlı nesneler var; CASCADE ile silin ya da bağımlıları kaldırın.",
     /** CASCADE sunulmayan türler (rol, veritabanı) için 2BP01. */
     dependentsNoCascade: "Bağımlı nesneler var; önce bağımlıları kaldırın (rol için REASSIGN OWNED / DROP OWNED).",

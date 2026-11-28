@@ -1679,6 +1679,16 @@ describe("designer-controller Plan 40a: gizli değer (server / user mapping / su
     });
   });
 
+  it("Plan 40b: planRequest(m, 'drop') subscription'da keepSlot: false yazar; diğer türlerde anahtar yok", async () => {
+    const s = setup();
+    const id = await openSecretTab(s, subDef(), SUB, null, view());
+    expect(planRequest(s.ctl.model(id)!, "drop")).toEqual({ op: "drop", object: SUB, def: subDef(), cascade: false, force: false, keepSlot: false });
+    const um = await openSecretTab(s, umap(), UM, null, view(), "G2");
+    const req = planRequest(s.ctl.model(um)!, "drop");
+    expect(req).toMatchObject({ op: "drop", object: UM });
+    expect(JSON.stringify(req)).not.toContain("keepSlot");
+  });
+
   it("(h) subscription connection=set: 8192 bayt kabul, 8193 ret; keep niyetinde ret", async () => {
     const s = setup();
     const id = await openSecretTab(s, subDef(), SUB, null, view());

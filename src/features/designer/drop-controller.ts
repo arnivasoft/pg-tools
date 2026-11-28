@@ -5,7 +5,7 @@
 // - Durum makinesi: loading → ready ⇄ applying; `error` uç durumdur (yükleme hatası, nesne değişti/yok, kısmi silme):
 //   yalnızca Vazgeç (ve uygunsa yeniden yükleme). Bağlantı kodları diyaloğu bildirimle kapatır.
 // - Kuşak sayacı: açma/kapama/yeniden yükleme kuşağı artırır; eski kuşağın yanıtı durum yazmaz.
-// - `cascade`/`force` (yalnızca `dropOptionsFor` sunuyorsa) değişince sürüm ilerler, onay sıfırlanır, önizleme beklemeden yeniden istenir (en son istek kazanır).
+// - `cascade`/`force`/`concurrently`/`keepSlot` (yalnızca `dropOptionsFor` sunuyorsa) değişince sürüm ilerler, onay sıfırlanır, önizleme beklemeden yeniden istenir (en son istek kazanır).
 // - Uygulama tek uçuştadır; kapı çağrı anında sunucu kaydıyla yeniden hesaplanır, `applyOptionsFor` null ise hiçbir şey
 //   gönderilmez. Uçuştayken kapatılırsa `ddl_cancel` istenir; geç gelen başarı yine Gezgini yeniler ve açık alter
 //   sekmelerini `gone` yapar (nesne gerçekten silinmiş olabilir) ama diyalog durumu yazılmaz.
@@ -20,7 +20,7 @@ import type { DdlApi } from "../../ipc/ddl-commands";
 import type { DesignerApi } from "./designer-commands";
 import { errorText, toPayload } from "../../ipc/errors";
 import { applyGate, applyOptionsFor, canSubmit, cloneDef, type ApplyGate, type ConfirmState } from "./designer-model";
-import { dropOptionsFor, dropRequest, dropStatusText, type DropStatus } from "./drop-model";
+import { dropOptionsFor, dropRequest, dropStatusText, type DropOptions, type DropStatus } from "./drop-model";
 import { isConnectionCode } from "./errors";
 import { createPreviewer, type PreviewDeps } from "./preview";
 
@@ -46,6 +46,8 @@ export interface DropState {
   force: boolean;
   /** Yalnızca Partition: `DETACH PARTITION … CONCURRENTLY` (PG 14+). */
   concurrently: boolean;
+  /** Yalnızca Subscription: "Slotu bırakarak sil" (DISABLE + slot_name = NONE + DROP; uzak slot yayıncıda kalır). */
+  keepSlot: boolean;
   view: PlanView | null;
   viewFor: number;
   version: number;
@@ -141,7 +143,7 @@ export function createDropController(deps: DropControllerDeps) {
   const preview = () => {
     const s = state();
     if (!s || s.phase !== "ready" || !s.def) return;
-    const req = dropRequest(s.input.object, s.def, s.cascade, s.force, s.concurrently);
+    const req = dropRequest(s.input.object, s.def, s.cascade, s.force, s.concurrently, s.keepSlot);
     const { version } = s;
     const g = gen;
     patch({ pending: true });
@@ -194,7 +196,7 @@ export function createDropController(deps: DropControllerDeps) {
     const info = deps.serverInfo(input.serverId);
     setState({
       input: { ...input, object: { ...input.object } }, phase: "loading", def: null, cascade: false, force: false, concurrently: false,
-      view: null, viewFor: -1, version: 0, pending: false, previewError: null, confirm: emptyConfirm(), status: null,
+      keepSlot: false, view: null, viewFor: -1, version: 0, pending: false, previewError: null, confirm: emptyConfirm(), status: null,
       canReload: false, serverName: info?.name ?? "", locked: info?.locked ?? false, production: info?.production ?? false,
     });
     void load();
@@ -238,6 +240,13 @@ export function createDropController(deps: DropControllerDeps) {
     patch({ concurrently: v, version: s.version + 1, confirm: emptyConfirm(), status: null });
     preview();
   };
+  /** Yalnızca Subscription: "Slotu bırakarak sil" — cascade kalıbı (sürüm ilerler, onay sıfırlanır, önizleme yeniden). */
+  const setKeepSlot = (v: boolean) => {
+    const s = state();
+    if (!s || s.phase !== "ready" || s.keepSlot === v || !dropOptionsFor(s.input.object.kind).keepSlot) return;
+    patch({ keepSlot: v, version: s.version + 1, confirm: emptyConfirm(), status: null });
+    preview();
+  };
   const setConfirm = (c: Partial<ConfirmState>) => {
     const s = state();
     if (!s || s.phase === "applying") return;
@@ -259,7 +268,7 @@ export function createDropController(deps: DropControllerDeps) {
     if (!canSubmit(gate, s.confirm)) return;
     const options = applyOptionsFor(deps.newId(), deps.lockTimeoutMs, s.view, gate, s.confirm);
     if (!options) return;
-    const req = dropRequest(s.input.object, s.def, s.cascade, s.force, s.concurrently);
+    const req = dropRequest(s.input.object, s.def, s.cascade, s.force, s.concurrently, s.keepSlot);
     const g = gen;
     const input = s.input;
     previewer.cancel();
@@ -328,6 +337,7 @@ export function createDropController(deps: DropControllerDeps) {
     setCascade,
     setForce,
     setConcurrently,
+    setKeepSlot,
     setConfirm,
     apply,
     cancelApply,
@@ -335,11 +345,11 @@ export function createDropController(deps: DropControllerDeps) {
     serverSessionsClosed,
     /**
      * Diyaloğun sunduğu kutular (`dropOptionsFor`; diyalog `drop-model`'i doğrudan içe aktarmaz — paylaşılan parça
-     * ana paketin `__vite__mapDeps` listesine yeni ad eklemesin). Diyalog kapalıyken ikisi de false.
+     * ana paketin `__vite__mapDeps` listesine yeni ad eklemesin). Diyalog kapalıyken dört alan da false.
      */
-    options: (): { cascade: boolean; force: boolean; concurrently: boolean } => {
+    options: (): DropOptions => {
       const s = state();
-      return s ? dropOptionsFor(s.input.object.kind) : { cascade: false, force: false, concurrently: false };
+      return s ? dropOptionsFor(s.input.object.kind) : { cascade: false, force: false, concurrently: false, keepSlot: false };
     },
     /** Arayüz kapısı (denetleyici `apply` anında yeniden hesaplar). */
     gate: (): ApplyGate => {

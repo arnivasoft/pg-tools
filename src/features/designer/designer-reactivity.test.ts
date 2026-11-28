@@ -163,6 +163,26 @@ describe("designer-controller tepkisellik (tarayıcı yapısı)", () => {
     }
   });
 
+  it("Plan 40b: silme diyaloğu keepSlot ve options().keepSlot memo'ları open / setKeepSlot / close sonrası güncellenir", async () => {
+    const { solid, ctl, api } = await setup();
+    api.ddlLoad.mockImplementation(async () => ({ kind: "subscription", name: "sub" }) as unknown as ObjectDef);
+    await solid.createRoot(async (dispose) => {
+      const keep = solid.createMemo(() => ctl.drop.state()?.keepSlot);
+      const offered = solid.createMemo(() => ctl.drop.options().keepSlot);
+      expect([keep(), offered()]).toEqual([undefined, false]);
+      ctl.drop.open({ serverId: "S1", databaseOid: 5, object: { kind: "subscription", oid: 7003 }, refreshNodeId: null, name: "sub" });
+      expect([keep(), offered()]).toEqual([false, true]);
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(ctl.drop.state()!.phase).toBe("ready");
+      ctl.drop.setKeepSlot(true);
+      expect(keep()).toBe(true);
+      ctl.drop.close();
+      expect([keep(), offered()]).toEqual([undefined, false]);
+      dispose();
+    });
+  });
+
   it("focusRequest okuyucusu girdi sonradan kurulsa da güncellenir", async () => {
     const { solid, ctl } = await setup();
     await solid.createRoot(async (dispose) => {

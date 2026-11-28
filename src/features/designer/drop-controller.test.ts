@@ -437,22 +437,23 @@ describe("drop-controller Plan 15: FORCE ve sunucu kapsamı", () => {
 
   it("dropOptionsFor'da sunulmayan kutular denetleyicide de etkisiz (database cascade, role cascade/force, schema force)", async () => {
     let s = setup();
-    expect(s.drop.options()).toEqual({ cascade: false, force: false, concurrently: false }); // kapalı diyalog
+    expect(s.drop.options()).toEqual({ cascade: false, force: false, concurrently: false, keepSlot: false }); // kapalı diyalog
     await ready(s, DB_INPUT);
-    expect(s.drop.options()).toEqual({ cascade: false, force: true, concurrently: false });
+    expect(s.drop.options()).toEqual({ cascade: false, force: true, concurrently: false, keepSlot: false });
     s.drop.setCascade(true);
     expect(s.drop.state()!.cascade).toBe(false);
     s = setup();
     await ready(s, ROLE_INPUT);
-    expect(s.drop.options()).toEqual({ cascade: false, force: false, concurrently: false });
+    expect(s.drop.options()).toEqual({ cascade: false, force: false, concurrently: false, keepSlot: false });
     s.drop.setCascade(true);
     s.drop.setForce(true);
     s.drop.setConcurrently(true);
-    expect(s.drop.state()).toMatchObject({ cascade: false, force: false });
+    s.drop.setKeepSlot(true);
+    expect(s.drop.state()).toMatchObject({ cascade: false, force: false, keepSlot: false });
     expect(s.api.ddlPreview).toHaveBeenCalledOnce();
     s = setup();
     await ready(s);
-    expect(s.drop.options()).toEqual({ cascade: true, force: false, concurrently: false });
+    expect(s.drop.options()).toEqual({ cascade: true, force: false, concurrently: false, keepSlot: false });
     s.drop.setForce(true);
     expect(s.drop.state()!.force).toBe(false);
   });
@@ -545,7 +546,7 @@ describe("drop-controller: FDW ailesi (Plan 40a Task 5; Karar 17)", () => {
     const s = setup();
     s.api.ddlLoad.mockResolvedValue(umDef());
     const st0 = await ready(s, UM_INPUT);
-    expect(s.drop.options()).toEqual({ cascade: false, force: false, concurrently: false });
+    expect(s.drop.options()).toEqual({ cascade: false, force: false, concurrently: false, keepSlot: false });
     s.drop.setConfirm({ checked: true });
     s.drop.setCascade(true);
     await flush();
@@ -558,7 +559,7 @@ describe("drop-controller: FDW ailesi (Plan 40a Task 5; Karar 17)", () => {
     const s = setup();
     s.api.ddlLoad.mockResolvedValue(fdwDef());
     const st0 = await ready(s, FDW_INPUT);
-    expect(s.drop.options()).toEqual({ cascade: true, force: false, concurrently: false });
+    expect(s.drop.options()).toEqual({ cascade: true, force: false, concurrently: false, keepSlot: false });
     s.drop.setConfirm({ checked: true });
     s.drop.setCascade(true);
     expect(s.drop.state()).toMatchObject({ cascade: true, version: st0.version + 1, confirm: { checked: false } });
@@ -584,5 +585,147 @@ describe("drop-controller: FDW ailesi (Plan 40a Task 5; Karar 17)", () => {
     expect(s.api.ddlApply).toHaveBeenCalledOnce();
     expect(s.api.ddlApply.mock.calls[0]![2]).toMatchObject({ op: "drop", object: FDW_INPUT.object, cascade: true });
     expect(s.api.ddlApply.mock.calls[0]![3]).toMatchObject({ expectedHash: "hc", confirmed: true, confirmedProduction: true });
+  });
+});
+
+describe("drop-controller: abonelik — Slotu bırakarak sil (Plan 40b Task 3; Karar 18)", () => {
+  const SUB: ObjectRef = { kind: "subscription", oid: 7003 };
+  const SUB_INPUT: DropInput = { serverId: "S1", databaseOid: 5, object: SUB, refreshNodeId: "db:5/subs", name: "sub" };
+  const PUB_INPUT: DropInput = {
+    serverId: "S1", databaseOid: 5, object: { kind: "publication", oid: 7004 }, refreshNodeId: "db:5/pubs", name: "pub",
+  };
+  const subDef = (): ObjectDef => ({
+    kind: "subscription", name: "sub", owner: "alice", connection: "keep", connectionMasked: "host=x password=********",
+    passwordSet: true, publications: ["p"], enabled: true, slotName: "sub", noSlot: false, createSlot: true, copyData: true,
+    connect: true, synchronousCommit: "off", binary: false, streaming: "off", twoPhase: false, disableOnError: false,
+    origin: "any", passwordRequired: true, runAsOwner: false, failover: false, comment: null, editable: true, unsupported: [],
+  });
+  const pubDef = (): ObjectDef => ({
+    kind: "publication", name: "pub", owner: "alice", allTables: false, tables: [], schemas: [],
+    publish: { insert: true, update: true, delete: true, truncate: true }, viaPartitionRoot: false, publishGeneratedColumns: null,
+    comment: null, editable: true, unsupported: [],
+  } as unknown as ObjectDef);
+  const dropReq = (s: S, i: number) => s.api.ddlPreview.mock.calls[i]![2] as Extract<PlanRequest, { op: "drop" }>;
+  const HINT = "Yayıncıya bağlanılamadı ya da uzak slot silinemedi; 'Slotu bırakarak sil' seçeneğini kullanın (uzak slotu elle silmeniz gerekir).";
+
+  it("(a) seçenekler: yalnız keepSlot; CASCADE yok; varsayılan kapalı ve istekte keepSlot: false", async () => {
+    const s = setup();
+    s.api.ddlLoad.mockResolvedValue(subDef());
+    const st = await ready(s, SUB_INPUT);
+    expect(s.drop.options()).toEqual({ cascade: false, force: false, concurrently: false, keepSlot: true });
+    expect(st.keepSlot).toBe(false);
+    expect(dropReq(s, 0)).toEqual({ op: "drop", object: SUB, def: subDef(), cascade: false, force: false, keepSlot: false });
+    s.drop.setCascade(true);
+    expect(s.drop.state()!.cascade).toBe(false);
+    expect(s.api.ddlPreview).toHaveBeenCalledOnce();
+  });
+
+  it("(b) setKeepSlot(true): sürüm ilerler, onay ve şerit sıfırlanır, önizleme keepSlot: true ile; aynı değer no-op", async () => {
+    const s = setup();
+    s.api.ddlLoad.mockResolvedValue(subDef());
+    const st0 = await ready(s, SUB_INPUT);
+    s.drop.setConfirm({ checked: true, typedName: "x" });
+    s.drop.setKeepSlot(true);
+    expect(s.drop.state()).toMatchObject({ keepSlot: true, version: st0.version + 1, confirm: { checked: false, typedName: "" }, status: null });
+    expect(s.api.ddlPreview).toHaveBeenCalledTimes(2);
+    expect(dropReq(s, 1).keepSlot).toBe(true);
+    await flush();
+    s.drop.setKeepSlot(true);
+    expect(s.api.ddlPreview).toHaveBeenCalledTimes(2);
+    expect(s.drop.state()!.version).toBe(st0.version + 1);
+    s.drop.setKeepSlot(false);
+    expect(dropReq(s, 2).keepSlot).toBe(false);
+  });
+
+  it("(c) loading ve applying iken setKeepSlot no-op", async () => {
+    const s = setup();
+    const load = deferred<ObjectDef>();
+    s.api.ddlLoad.mockReturnValueOnce(load.promise);
+    s.drop.open(SUB_INPUT);
+    expect(s.drop.state()!.phase).toBe("loading");
+    s.drop.setKeepSlot(true);
+    expect(s.drop.state()!.keepSlot).toBe(false);
+    load.resolve(subDef());
+    await flush();
+    expect(dropReq(s, 0).keepSlot).toBe(false);
+    s.drop.setConfirm({ checked: true });
+    const d = deferred<ApplyOutcome>();
+    s.api.ddlApply.mockReturnValueOnce(d.promise);
+    const p = s.drop.apply();
+    expect(s.drop.state()!.phase).toBe("applying");
+    s.drop.setKeepSlot(true);
+    expect(s.drop.state()!.keepSlot).toBe(false);
+    expect(s.api.ddlPreview).toHaveBeenCalledOnce();
+    d.resolve(applied());
+    await p;
+  });
+
+  it("(d) publication ve table diyaloğunda setKeepSlot no-op; istekte anahtar yok", async () => {
+    for (const [input, d] of [[PUB_INPUT, pubDef()], [INPUT, schema()]] as const) {
+      const s = setup();
+      s.api.ddlLoad.mockResolvedValue(d);
+      const st0 = await ready(s, input);
+      expect(s.drop.options().keepSlot).toBe(false);
+      s.drop.setConfirm({ checked: true });
+      s.drop.setKeepSlot(true);
+      expect(s.drop.state()).toMatchObject({ keepSlot: false, version: st0.version, confirm: { checked: true } });
+      expect(s.api.ddlPreview).toHaveBeenCalledOnce();
+      expect("keepSlot" in dropReq(s, 0)).toBe(false);
+      await s.drop.apply();
+      expect("keepSlot" in (s.api.ddlApply.mock.calls[0]![2] as Extract<PlanRequest, { op: "drop" }>)).toBe(false);
+    }
+    // Publication'da CASCADE de sunulmaz.
+    const s = setup();
+    s.api.ddlLoad.mockResolvedValue(pubDef());
+    await ready(s, PUB_INPUT);
+    expect(s.drop.options()).toEqual({ cascade: false, force: false, concurrently: false, keepSlot: false });
+  });
+
+  it("(e) uygulama isteği keepSlot: true taşır", async () => {
+    const s = setup();
+    s.api.ddlLoad.mockResolvedValue(subDef());
+    await ready(s, SUB_INPUT);
+    s.drop.setKeepSlot(true);
+    await flush();
+    s.drop.setConfirm({ checked: true });
+    await s.drop.apply();
+    expect(s.api.ddlApply).toHaveBeenCalledOnce();
+    expect(s.api.ddlApply.mock.calls[0]![2]).toEqual({ op: "drop", object: SUB, def: subDef(), cascade: false, force: false, keepSlot: true });
+    expect(s.notify).toHaveBeenCalledWith(tdes.drop.done("sub"), "success");
+    expect(s.refreshNode).toHaveBeenCalledWith("db:5/subs");
+  });
+
+  it("(f) kapatıp başka abonelik için açınca keepSlot sıfırlanır", async () => {
+    const s = setup();
+    s.api.ddlLoad.mockResolvedValue(subDef());
+    await ready(s, SUB_INPUT);
+    s.drop.setKeepSlot(true);
+    s.drop.close();
+    const st = await ready(s, { ...SUB_INPUT, object: { kind: "subscription", oid: 7010 }, name: "sub2" });
+    expect(st.keepSlot).toBe(false);
+    expect(dropReq(s, s.api.ddlPreview.mock.calls.length - 1).keepSlot).toBe(false);
+  });
+
+  it("(g) slotlu DROP bağlanamadı (08006 + ipucu): şerit ipucunu içerir, ready kalır; setKeepSlot önizlemeyi yeniden ister", async () => {
+    const s = setup();
+    s.api.ddlLoad.mockResolvedValue(subDef());
+    await ready(s, SUB_INPUT);
+    s.drop.setConfirm({ checked: true });
+    s.api.ddlApply.mockResolvedValueOnce({
+      outcome: "failed", failedIndex: 0, committed: 0, sqlstate: "08006", position: null,
+      error: { code: "query", message: "could not connect to the publisher", detail: null, hint: HINT },
+    });
+    await s.drop.apply();
+    await flush();
+    const st = s.drop.state()!;
+    expect(st.phase).toBe("ready");
+    expect(st.status?.kind).toBe("other");
+    expect(st.status?.text).toContain(HINT);
+    expect(s.refreshNode).not.toHaveBeenCalled();
+    const n = s.api.ddlPreview.mock.calls.length;
+    s.drop.setKeepSlot(true);
+    expect(s.drop.state()!.status).toBeNull();
+    expect(s.api.ddlPreview).toHaveBeenCalledTimes(n + 1);
+    expect(dropReq(s, n).keepSlot).toBe(true);
   });
 });
