@@ -1704,6 +1704,116 @@ describe("designer-controller Plan 40a: gizli değer (server / user mapping / su
   });
 });
 
+// ---- Plan 40b Task 2: abonelik bağlantı dizgesi (türe özgü kapı/ret metni; değer sızmaz)
+const MARK40B = "host=gizli-40b-ş password=x";
+const noLeak40b = (x: unknown) => expect(JSON.stringify(x) ?? "").not.toContain(MARK40B);
+const subRedacted = (): PlanView => view({
+  statements: [{ sql: "ALTER SUBSCRIPTION sub CONNECTION '********'", risk: "safe", transactional: true, note: null, redacted: true }],
+  hash: "hsub",
+});
+
+describe("designer-controller Plan 40b: abonelik bağlantı dizgesi", () => {
+  it("(a) alter connection=set + gizlenmiş plan: değer girilmeden kapı blocked/password, girilince ready", async () => {
+    const s = setup();
+    const id = await openSecretTab(s, subDef(), SUB, "set", subRedacted());
+    expect(s.ctl.peekApplyGate(id)).toEqual({ kind: "blocked", reason: "password" });
+    await s.ctl.apply(id);
+    expect(s.api.ddlApply).not.toHaveBeenCalled();
+    s.ctl.setSecret(id, MARK40B);
+    expect(s.ctl.peekApplyGate(id)).toEqual({ kind: "ready" });
+  });
+
+  it("(b) ddlApply role_password_missing reddi: abonelikte connectionMissing, server'da passwordMissing (gerileme)", async () => {
+    let s = setup();
+    let id = await openSecretTab(s, subDef(), SUB, "set", subRedacted());
+    s.ctl.setSecret(id, MARK40B);
+    s.api.ddlApply.mockRejectedValueOnce(err("role_password_missing"));
+    await s.ctl.apply(id);
+    await flush();
+    expect(s.ctl.model(id)!.gateError).toBe(tdes.gate.connectionMissing);
+    expect(s.ctl.model(id)!.status).toBe("ready");
+    noLeak40b(s.ctl.model(id));
+    noLeak40b(s.notify.mock.calls);
+    // başarısız uygulamada değer korunur (yaşam döngüsü değişmez)
+    expect(s.ctl.secretReady(id)).toBe(true);
+
+    s = setup();
+    id = await openSecretTab(s, fserver(), SRV, "set", serverRedacted());
+    s.ctl.setSecret(id, SECRET40);
+    s.api.ddlApply.mockRejectedValueOnce(err("role_password_missing"));
+    await s.ctl.apply(id);
+    await flush();
+    expect(s.ctl.model(id)!.gateError).toBe(tdes.gate.passwordMissing);
+  });
+
+  it("(c) ddlPreview role_password_missing reddi: previewError türe göre", async () => {
+    let s = setup();
+    let id = await openSecretTab(s, subDef(), SUB, null, view());
+    s.api.ddlPreview.mockRejectedValueOnce(err("role_password_missing"));
+    s.ctl.edit(id, setSecretIntent("set"));
+    await settle();
+    expect(s.ctl.model(id)!.previewError).toBe(tdes.gate.connectionMissing);
+
+    s = setup();
+    id = await openSecretTab(s, fserver(), SRV, null, serverPlain());
+    s.api.ddlPreview.mockRejectedValueOnce(err("role_password_missing"));
+    s.ctl.edit(id, setSecretIntent("set"));
+    await settle();
+    expect(s.ctl.model(id)!.previewError).toBe(tdes.gate.passwordMissing);
+  });
+
+  it("(d) işaret değeri önizleme isteğinde, modelde ve bildirimde yok; yalnız ddlApply options.password'da", async () => {
+    const s = setup();
+    const id = await openSecretTab(s, subDef(), SUB, "set", subRedacted());
+    s.ctl.setSecret(id, MARK40B);
+    s.ctl.previewNow(id);
+    await flush();
+    s.ctl.edit(id, (d) => {
+      if (d.kind === "subscription") d.comment = "c";
+    });
+    await settle();
+    expect(s.api.ddlPreview.mock.calls.length).toBeGreaterThan(0);
+    for (const c of s.api.ddlPreview.mock.calls) noLeak40b(c);
+    noLeak40b(s.ctl.model(id));
+    s.api.ddlApply.mockResolvedValueOnce(applied(SUB));
+    await s.ctl.apply(id);
+    await flush();
+    expect(s.api.ddlApply).toHaveBeenCalledOnce();
+    expect(s.api.ddlApply.mock.calls[0]![3].password).toBe(MARK40B);
+    noLeak40b(s.api.ddlApply.mock.calls[0]![2]);
+    for (const c of s.api.ddlPreview.mock.calls) noLeak40b(c);
+    noLeak40b(s.ctl.model(id));
+    noLeak40b(s.notify.mock.calls);
+    expect(s.ctl.secretReady(id)).toBe(false); // başarılı uygulama siler
+  });
+
+  it("(e) create: ddlDefaults connection=set; değer girilene kadar kapı password, sonra ddlApply options.password = işaret", async () => {
+    const s = setup();
+    s.api.ddlDefaults.mockResolvedValueOnce(subDef({ name: "yeni", connection: "set", connectionMasked: null, passwordSet: null }));
+    s.api.ddlPreview.mockResolvedValue(view({
+      statements: [{ sql: "CREATE SUBSCRIPTION yeni CONNECTION '********' PUBLICATION p", risk: "safe", transactional: false, note: null, redacted: true }],
+      hash: "hcsub",
+    }));
+    await s.ctl.openCreate({
+      tabId: "C1", serverId: "S1", databaseOid: 5, create: { kind: "subscription", context: { schemaOid: null, tableOid: null }, preset: null },
+      refreshNodeId: "N-coll",
+    });
+    s.ctl.previewNow("C1");
+    await flush();
+    expect(s.ctl.peekApplyGate("C1")).toEqual({ kind: "blocked", reason: "password" });
+    s.ctl.setSecret("C1", MARK40B);
+    expect(s.ctl.peekApplyGate("C1")).toEqual({ kind: "ready" });
+    s.api.ddlApply.mockResolvedValueOnce(applied(SUB));
+    await s.ctl.apply("C1");
+    await flush();
+    expect(s.api.ddlApply).toHaveBeenCalledOnce();
+    expect(s.api.ddlApply.mock.calls[0]![3].password).toBe(MARK40B);
+    noLeak40b(s.api.ddlApply.mock.calls[0]![2]);
+    for (const c of s.api.ddlPreview.mock.calls) noLeak40b(c);
+    noLeak40b(s.notify.mock.calls);
+  });
+});
+
 describe("designer-controller Plan 15: sunucu kapsamı", () => {
   it("sunucu kapsamlı sekme: ddlLoad/ddlPreview/ddlApply/ddlLookup databaseOid=null ile çağrılır", async () => {
     const s = setup();

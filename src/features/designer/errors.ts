@@ -3,6 +3,7 @@ import { tdes } from "../../app/strings-designer";
 import type { ApplyOutcome } from "../../ipc/bindings/ApplyOutcome";
 import type { ErrorPayload } from "../../ipc/bindings/ErrorPayload";
 import { errorText } from "../../ipc/errors";
+import type { SecretKind } from "./designer-model"; // yalnız tip (parça bağı doğmaz)
 
 /**
  * Kodun designer sekmesindeki karşılığı:
@@ -47,14 +48,18 @@ export function isGateCode(code: string): boolean {
     || code === "plan_changed" || code === "invalid_def" || code === "role_password_missing";
 }
 
-/** Kullanıcı metni: `message — detail — hint` (SQL hataları); kapı kodları sabit metinle. */
-export function designerErrorText(p: ErrorPayload): string {
+/**
+ * Kullanıcı metni: `message — detail — hint` (SQL hataları); kapı kodları sabit metinle. `role_password_missing` gizli
+ * değer türüne göre (Plan 40b Karar 12): `connection` → bağlantı dizgesi metni, diğerleri (rol/seçenek parolası ya da
+ * bilinmiyor) → mevcut parola metni. Seçim yine yalnız `code` ile yapılır; ikinci argüman yalnız metni seçer.
+ */
+export function designerErrorText(p: ErrorPayload, secret?: SecretKind | null): string {
   switch (classifyError(p)) {
     case "planChanged": return tdes.gate.planChanged;
     case "invalidDef": return tdes.gate.invalidDef;
     case "locked": return tdes.gate.locked;
     case "confirmation": return tdes.gate.confirmationRequired;
-    case "passwordMissing": return tdes.gate.passwordMissing;
+    case "passwordMissing": return secret === "connection" ? tdes.gate.connectionMissing : tdes.gate.passwordMissing;
     default: return errorText(p);
   }
 }

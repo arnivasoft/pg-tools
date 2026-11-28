@@ -138,6 +138,8 @@ export const tdes = {
     secretConnection: "Bağlantı dizgesini girin.",
     /** `role_password_missing` reddi (arka uç parolayı almadı). */
     passwordMissing: "Parola gönderilmedi; parolayı yeniden girip uygulayın.",
+    /** Plan 40b Karar 12: aynı ret, abonelik bağlantı dizgesi (`designerErrorText(p, "connection")`). */
+    connectionMissing: "Bağlantı dizgesi gönderilmedi; dizgeyi yeniden girip uygulayın.",
   },
   /** Gezgin menüsünden açma (designer-open). */
   open: {
@@ -330,19 +332,33 @@ export const tdes = {
    */
   secret: {
     legend: { optionPassword: "Parola (password seçeneği)", connection: "Bağlantı dizgesi" },
-    choice: (c: PasswordChange, mode: "create" | "alter") =>
-      c === "keep" ? (mode === "create" ? "Parola yok" : "Değiştirme") : c === "set" ? (mode === "create" ? "Parola ayarla" : "Yeni parola") : "Parolayı kaldır",
+    /**
+     * Niyet etiketi. Plan 40b Karar 10: `kind === "connection"` → `keep` "Değiştirme", `set` create "Bağlantı dizgesi" /
+     * alter "Yeni bağlantı dizgesi" (`clear` bağlantı dizgesinde hiç sunulmaz); `kind` yoksa parola metinleri.
+     */
+    choice: (c: PasswordChange, mode: "create" | "alter", kind?: "optionPassword" | "connection") =>
+      kind === "connection" && c !== "clear"
+        ? c === "keep" ? "Değiştirme" : mode === "create" ? "Bağlantı dizgesi" : "Yeni bağlantı dizgesi"
+        : c === "keep" ? (mode === "create" ? "Parola yok" : "Değiştirme") : c === "set" ? (mode === "create" ? "Parola ayarla" : "Yeni parola") : "Parolayı kaldır",
     /** Değer alanının etiketi. */
     set: { optionPassword: "Parola", connection: "Bağlantı dizgesi (conninfo)" },
     clearNote: "Kaydedilen parola sunucudan kaldırılır.",
     privacy: {
       optionPassword:
         "Değer yalnız uygulamada gönderilir ve kaydedilmez; önizlemede ******** görünür. Sunucu günlüğüne düşebilir (log_statement, pg_stat_statements).",
+      /** Plan 40b Karar 10. */
       connection:
-        "Değer yalnız uygulamada gönderilir ve kaydedilmez; önizlemede ******** görünür. Sunucu günlüğüne düşebilir (log_statement, pg_stat_statements).",
+        "Dizgenin tamamı gizlidir (ana makine ve kullanıcı adı dahil); yalnız uygulamada gönderilir ve kaydedilmez; önizlemede CONNECTION '********' görünür. Sunucu günlüğüne düşebilir (log_statement, pg_stat_statements).",
+    },
+    /** Plan 40b Karar 10: değer alanının altındaki ipucu (yalnız bağlantı dizgesi). */
+    hint: {
+      connection:
+        "Tam libpq bağlantı dizgesi (host=… port=5432 dbname=… user=… password=…) ya da postgresql:// URI. Kısmi düzenleme yoktur; dizge her seferinde tamamen yeniden girilir.",
     },
     issue: { empty: "Değer boş olamaz.", nul: "Değer NUL karakteri içeremez.", tooLong: "Değer çok uzun." },
     state: { set: "Parola tanımlı", unset: "Parola tanımlı değil", unknown: "Bilinmiyor (okunamadı)" },
+    /** Plan 40b Karar 10: abonelik alter durum satırı (`passwordSet`: dizgede `password` anahtarı var mı). */
+    connectionState: { set: "Dizgede parola var", unset: "Dizgede parola yok", unknown: "Bilinmiyor (okunamadı)" },
   },
 } as const;
 
