@@ -2,7 +2,7 @@ import { Compartment, EditorState, type Extension } from "@codemirror/state";
 import { HighlightStyle, foldGutter, syntaxHighlighting, type Language } from "@codemirror/language";
 import { EditorView, lineNumbers } from "@codemirror/view";
 import { tags } from "@lezer/highlight";
-import { sharedHighlight, sharedTheme } from "../inspector/codemirror-setup";
+import { focusableReadOnly, searchExtensions, sharedHighlight, sharedTheme } from "../inspector/codemirror-setup";
 
 export type CodeLang = "json" | "xml" | "html";
 
@@ -71,6 +71,8 @@ export function createCodeViewer(parent: HTMLElement, doc: string, language: Ext
         EditorView.editable.of(false),
         syntaxHighlighting(viewerHighlight),
         sharedTheme,
+        searchExtensions(),
+        focusableReadOnly,
         slot.of(language),
       ],
     }),

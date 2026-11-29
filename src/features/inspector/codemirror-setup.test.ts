@@ -1,7 +1,8 @@
 import { insertNewlineAndIndent } from "@codemirror/commands";
 import { EditorState } from "@codemirror/state";
+import { EditorView } from "@codemirror/view";
 import { describe, expect, it } from "vitest";
-import { bodyEditingExtensions, bodyIndentColumn, copyIndentColumn, sqlLookExtensions } from "./codemirror-setup";
+import { bodyEditingExtensions, bodyIndentColumn, copyIndentColumn, focusableReadOnly, sqlLookExtensions } from "./codemirror-setup";
 
 /** Görünümsüz Enter: imleç `pos`'ta, sonuç metni. */
 function enter(doc: string, pos: number): string {
@@ -84,5 +85,13 @@ describe("codemirror-setup: Enter bulunduğu satırın kendi girintisini korur (
     expect(bodyIndentColumn("x", ["    a"], 4)).toBe(0);
     expect(bodyIndentColumn("", ["", "  a"], 4)).toBe(2);
     expect(bodyIndentColumn("", [], 4)).toBe(0);
+  });
+});
+
+describe("codemirror-setup: salt okunur odak (Plan 43)", () => {
+  it("focusableReadOnly içeriğe tabindex=0 verir", () => {
+    const s = EditorState.create({ extensions: focusableReadOnly });
+    const attrs = s.facet(EditorView.contentAttributes);
+    expect(attrs.some((a) => typeof a !== "function" && a.tabindex === "0")).toBe(true);
   });
 });

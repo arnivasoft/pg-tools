@@ -1282,3 +1282,22 @@ Kod görevlerinde GUI elle denenmedi; bu bölümdeki tüm maddeler ilk elle dene
 - [ ] **12. Gizlilik:** konsolda nesne adı ya da kimliği yoktur; `localStorage` / `sessionStorage`'da bağımlılık verisi yoktur. **[—]**
 
 Ölçümler (Plan 42 sonu, son inceleme turu dahil): `bundle:check`: ana paket **124,705 B** (önce 124,734 B), açılış kümesi **152,378 B** (önce 152,407 B), `__vite__mapDeps` **45** (önce 44); tavanlar değişmedi (124,734 / 152,407; pay 29 B). Vitest 139 dosya / 2792 test. Rust değişmedi.
+
+## Editörde arama (Plan 43)
+
+Ön koşul: bir sunucu bağlantısı; 5.000+ satırlık DDL'i olan bir nesne (ör. çok kolonlu tablo ya da uzun fonksiyon); JSON ve XML değerli bir kolon.
+
+Kod görevlerinde GUI elle denenmedi; bu bölümdeki tüm maddeler ilk elle denemedir.
+
+- [ ] **1. Sorgu Aracı bul:** Ctrl+F panel üstte açılır, metinler Türkçe; yazdıkça eşleşmeler vurgulanır; Enter/Shift+Enter ve F3/Shift+F3 gezinir; ilk Ctrl+F'de panel gecikmesiz açılır (tembel parça). **[—]**
+- [ ] **2. Sorgu Aracı değiştir:** Ctrl+H değiştir kutusuna odaklanır; "Değiştir" ve "Tümünü değiştir" çalışır; Ctrl+Z geri alır; sekme "değişti" durumuna geçer. **[—]**
+- [ ] **3. Seçenekler:** büyük/küçük harf, düzenli ifade (ör. `\bid\b`), tam kelime seçenekleri doğru süzer; geçersiz düzenli ifade hata vermez. **[—]**
+- [ ] **4. Esc:** Esc paneli kapatır ve odak editöre döner; panel kapalıyken Esc sonra Tab ile editörden çıkılabilir (tab-odak kipi bozulmamış). **[—]**
+- [ ] **5. Çalışırken:** sorgu çalışırken (salt okunur) panelde değiştir satırı görünmez. **[—]**
+- [ ] **6. DDL bul:** Inspector DDL: görünüme tıklayıp Ctrl+F ile panel açılır; odak ağaç filtre kutusuna **kaçmaz**; değiştir satırı yoktur; Ctrl+H de yalnız bul açar. **[—]**
+- [ ] **7. DDL odak:** DDL: Tab ile görünüme odak gelir ve odak çerçevesi görünür; fareyle tıklama mevcut seçim/kopyalama davranışını bozmaz; DDL "Kopyala" düğmesi çalışır. **[—]**
+- [ ] **8. Gövde editörü:** fonksiyon diyaloğu/sekmesi: bul + değiştir çalışır; salt okunur kipte değiştir satırı yok; Esc paneli kapatırken diyalog/sekme kapanmaz; panel kapalıyken Esc diyaloğu eskisi gibi kapatır. **[—]**
+- [ ] **9. Hücre görüntüleyici:** JSON ve XML: Ctrl+F çalışır, katlanmış bölgedeki eşleşmeye gidince bölge açılır (paket davranışı); yalnız bul. **[—]**
+- [ ] **10. Ağaç filtresi:** ağaç veya ızgara odaktayken Ctrl+F eskisi gibi ağaç filtre kutusuna gider (Sorgu paneli dışında); Sorgu panelinde ızgara odaktayken davranış değişmez. **[—]**
+- [ ] **11. Tema:** açık ve koyu temada panel, kutular, düğmeler ve eşleşme renkleri okunaklı; geçerli eşleşme diğerlerinden ve seçimden ayırt edilir. **[—]**
+- [ ] **12. Büyük DDL:** büyük bir DDL'de (ör. 5.000+ satırlık tablo/fonksiyon) arama yazarken takılma yok. **[—]**

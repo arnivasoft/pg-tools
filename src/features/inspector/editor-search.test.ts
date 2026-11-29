@@ -1,8 +1,15 @@
-import { closeSearchPanel, findPrevious, getSearchQuery, replaceAll, SearchQuery, setSearchQuery } from "@codemirror/search";
+import { closeSearchPanel, findNext, findPrevious, getSearchQuery, openSearchPanel, replaceAll, SearchQuery, setSearchQuery } from "@codemirror/search";
 import { EditorState } from "@codemirror/state";
+import type { EditorView } from "@codemirror/view";
 import { describe, expect, it } from "vitest";
 import { editorKeys } from "../query/editor-keys";
-import { SEARCH_KEYS, SEARCH_PHRASES_TR, searchExtensions } from "./editor-search";
+import cellCodeSrc from "../query/cell-code.ts?raw";
+import queryEditorSrc from "../query/editor.ts?raw";
+import sqlBodyEditorSrc from "../designer/SqlBodyEditor.tsx?raw";
+import { installSearchEffect, SEARCH_KEYS, SEARCH_PHRASES_TR, searchExtensions } from "./codemirror-setup";
+import codemirrorSetupSrc from "./codemirror-setup.ts?raw";
+import ddlViewSrc from "./DdlView.tsx?raw";
+import { openReplacePanel, SEARCH_COMMANDS, searchConfig } from "./editor-search";
 
 const TR: Record<string, string> = {
   Find: "Bul",
@@ -24,6 +31,14 @@ const TR: Record<string, string> = {
 
 const stateWith = (doc: string, readOnly = false) =>
   EditorState.create({ doc, extensions: [searchExtensions(), EditorState.readOnly.of(readOnly)] });
+
+describe("editor-search: kısayol saplamaları (paket yüklenmeden)", () => {
+  it("5. paket yüklenmeden Escape bağı false döner (editörün kendi Esc'i / diyalog çalışır)", () => {
+    // Bu dosyada hiçbir saplamanın `run`'ı başka tuş için çağrılmaz: çağrı modülü yükleyip bu testi bozardı.
+    const esc = SEARCH_KEYS.find((b) => b.key === "Escape")!;
+    expect(esc.run!({} as unknown as EditorView)).toBe(false);
+  });
+});
 
 describe("editor-search: Türkçe ifadeler", () => {
   it("1. her anahtar spec §4.3'teki Türkçe karşılığı verir", () => {
@@ -56,15 +71,15 @@ describe("editor-search: Türkçe ifadeler", () => {
 });
 
 describe("editor-search: kısayollar", () => {
-  it("3. yalnız Mod-f, Mod-h, F3, Escape; hepsi panel kapsamında, varsayılanı ve yayılımı keser", () => {
+  it("3. yalnız Mod-f, Mod-h, F3, Escape; panel kapsamı, yayılımı keser; Esc varsayılanı kesmez", () => {
     expect(SEARCH_KEYS.map((b) => b.key)).toEqual(["Mod-f", "Mod-h", "F3", "Escape"]);
     for (const b of SEARCH_KEYS) {
       expect(b.scope, b.key).toBe("editor search-panel");
-      expect(b.preventDefault, b.key).toBe(true);
       expect(b.stopPropagation, b.key).toBe(true);
+      // Esc'te preventDefault yok: bayraklar tuş başına birleşir; olsaydı hiçbir komut işlemese de Esc yutulurdu.
+      expect(b.preventDefault, b.key).toBe(b.key === "Escape" ? undefined : true);
     }
-    expect(SEARCH_KEYS.find((b) => b.key === "F3")!.shift).toBe(findPrevious);
-    expect(SEARCH_KEYS.find((b) => b.key === "Escape")!.run).toBe(closeSearchPanel);
+    expect(SEARCH_KEYS.find((b) => b.key === "F3")!.shift).toBeTypeOf("function");
   });
 
   it("4. Sorgu Aracı uygulama kısayollarıyla kesişmez", () => {
@@ -74,25 +89,50 @@ describe("editor-search: kısayollar", () => {
   });
 });
 
-describe("editor-search: durum", () => {
-  it("5. uzantı arama durumunu kurar", () => {
-    const s = stateWith("select id from t").update({ effects: setSearchQuery.of(new SearchQuery({ search: "id" })) }).state;
-    expect(getSearchQuery(s).search).toBe("id");
+describe("editor-search: tembel kurulum ve komutlar", () => {
+  it("6. installSearchEffect yalnız yapılandırma yokken efekt verir; kurulunca arama durumu çalışır", () => {
+    const s0 = EditorState.create({ extensions: searchExtensions() });
+    const fx = installSearchEffect(s0, searchConfig());
+    expect(fx).not.toBeNull();
+    const s1 = s0.update({ effects: fx! }).state;
+    expect(installSearchEffect(s1, searchConfig())).toBeNull();
+    const s2 = s1.update({ effects: setSearchQuery.of(new SearchQuery({ search: "x" })) }).state;
+    expect(getSearchQuery(s2).search).toBe("x");
+    expect(installSearchEffect(EditorState.create({}), searchConfig())).toBeNull();
   });
 
-  it("6. panel kapalıyken Escape bağı false döner (editörün kendi Esc'i çalışır)", () => {
-    const s = stateWith("x");
-    const fakeView = { state: s } as unknown as Parameters<typeof closeSearchPanel>[0];
-    expect(closeSearchPanel(fakeView)).toBe(false);
+  it("7. SEARCH_COMMANDS paket komutlarına bağlıdır", () => {
+    expect(SEARCH_COMMANDS.open).toBe(openSearchPanel);
+    expect(SEARCH_COMMANDS.next).toBe(findNext);
+    expect(SEARCH_COMMANDS.previous).toBe(findPrevious);
+    expect(SEARCH_COMMANDS.close).toBe(closeSearchPanel);
+    expect(SEARCH_COMMANDS.replace).toBe(openReplacePanel);
   });
 
-  it("7. salt okunur durumda Tümünü değiştir hiçbir şey yapmaz", () => {
+  it("8. salt okunur durumda Tümünü değiştir hiçbir şey yapmaz", () => {
     let dispatched = false;
-    const s = stateWith("a a a", true).update({
+    const s = EditorState.create({ doc: "a a a", extensions: [searchConfig(), EditorState.readOnly.of(true)] }).update({
       effects: setSearchQuery.of(new SearchQuery({ search: "a", replace: "b" })),
     }).state;
     const fakeView = { state: s, dispatch: () => (dispatched = true) } as unknown as Parameters<typeof replaceAll>[0];
     expect(replaceAll(fakeView)).toBe(false);
     expect(dispatched).toBe(false);
+  });
+});
+
+describe("editor-search: parça koruması (statik içe aktarma yasağı)", () => {
+  // Statik içerme CodeMirror çekirdeğini yeni paylaşılan parçaya böler (ana paket +35 B); paket yalnız tembel parçada.
+  const STATIC = /from\s+["'](?:@codemirror\/search|(?:\.\.\/inspector|\.)\/editor-search)["']/;
+  const sources: Record<string, string> = {
+    "inspector/codemirror-setup.ts": codemirrorSetupSrc,
+    "query/editor.ts": queryEditorSrc,
+    "query/cell-code.ts": cellCodeSrc,
+    "designer/SqlBodyEditor.tsx": sqlBodyEditorSrc,
+    "inspector/DdlView.tsx": ddlViewSrc,
+  };
+
+  it("9. hiçbir editör modülü paketi ya da editor-search'ü statik içe aktarmaz; codemirror-setup dinamik yükler", () => {
+    for (const [name, src] of Object.entries(sources)) expect(STATIC.test(src), name).toBe(false);
+    expect(codemirrorSetupSrc).toContain('import("./editor-search")');
   });
 });
