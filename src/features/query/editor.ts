@@ -29,7 +29,7 @@ import {
 } from "@codemirror/view";
 import type { Scope } from "../../ipc/bindings/Scope";
 import { tedit } from "./strings-editor";
-import { sqlLookExtensions } from "../inspector/codemirror-setup";
+import { searchExtensions, sqlLookExtensions } from "../inspector/codemirror-setup";
 import { mapMarks, type CheckView, type LintMark } from "./check-model";
 import { formatTransaction } from "./format-edit";
 import { scopeFromEditor } from "./offsets";
@@ -244,6 +244,7 @@ export function createQueryEditor(parent: HTMLElement, doc: string, handlers: Qu
       { key: "Escape", run: temporarilySetTabFocusMode },
     ]),
     sqlLookExtensions(),
+    searchExtensions(),
     errorField,
     lintField,
     lintHover,
