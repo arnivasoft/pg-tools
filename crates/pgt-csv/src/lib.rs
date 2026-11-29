@@ -37,7 +37,17 @@ pub use model::{
     DEFAULT_LOCK_TIMEOUT_MS, FileStamp,
 };
 
+pub use errors::{
+    HINT_22001, HINT_22003, HINT_22P02, HINT_22P04, HINT_23502, HINT_23503, HINT_23505, HINT_23514, HINT_25006,
+    HINT_42501, HINT_55P03, HINT_DATETIME, HINT_ENCODING, HINT_EXPORT_ENCODING, HINT_EXPORT_SELECT, HINT_RLS,
+    HINT_TRUNCATE_FK,
+};
+pub use gate::import_gate;
 pub use mapping::{AutoMap, auto_map_by_name, map_by_order, target_columns};
+pub use plan::{
+    NOTE_IDENTITY_ALWAYS, NOTE_NO_TRUNCATE_PRIV, NOTE_NOT_NULL_UNMAPPED, NOTE_RLS, NOTE_SINGLE_TX, NOTE_TRIGGERS,
+    NOTE_TRUNCATE_LOCK,
+};
 pub use target::{CSV_ONLY_TABLE_MSG, SYSTEM_TABLE_MSG};
 pub use validate::validate_format;
 
@@ -104,6 +114,20 @@ impl CsvManager {
         res
     }
 
+    /// `csv_import_plan`: ifadeler, risk, notlar ve alan hataları (Karar 13). Alan hataları komut hatası değildir
+    /// (`CsvPlan.errors`); `fingerprint` farkı `plan_changed`, dosya hatası `invalid_source` döner. Kilitli sunucuda
+    /// da üretilir. Günlüğe yalnız sonuç, kod, hata sayısı ve süre yazılır (SQL, ad ve yol yazılmaz).
+    pub async fn import_plan(&self, server: Uuid, db_oid: u32, req: &CsvImportRequest) -> Result<CsvPlan, CsvError> {
+        let started = Instant::now();
+        let res = self.import_plan_inner(server, db_oid, req).await;
+        let elapsed_ms = started.elapsed().as_millis() as u64;
+        match &res {
+            Ok(p) => tracing::debug!(kind = "csv_import_plan", outcome = "ok", errors = p.errors.len(), elapsed_ms),
+            Err(e) => tracing::debug!(kind = "csv_import_plan", outcome = "error", code = %e.code(), elapsed_ms),
+        }
+        res
+    }
+
     /// İşi iptal eder; iş bulunduysa `true`. Bilinmeyen kimlik yok sayılır (`csv_cancel`).
     pub fn cancel(&self, job_id: Uuid) -> bool {
         self.jobs.cancel(job_id)
@@ -162,6 +186,23 @@ mod tests {
         let m = CsvManager::new(Arc::new(ConnectionManager::new()), Arc::new(RwLock::new(Registry::unavailable("servers.json"))));
         let object = ObjectRef { kind: pgt_ddl::ObjectKind::Table, oid: 1 };
         let e = m.target(Uuid::new_v4(), 1, object).await.unwrap_err();
+        assert_eq!(e.code(), "unknown_server");
+    }
+
+    #[tokio::test]
+    async fn manager_import_plan_unknown_server() {
+        let m = CsvManager::new(Arc::new(ConnectionManager::new()), Arc::new(RwLock::new(Registry::unavailable("servers.json"))));
+        let req = CsvImportRequest {
+            path: "goreli.csv".into(),
+            file_stamp: FileStamp::default(),
+            object: ObjectRef { kind: pgt_ddl::ObjectKind::Table, oid: 1 },
+            fingerprint: String::new(),
+            format: CsvFormat { delimiter: String::new(), ..CsvFormat::default() },
+            mapping: vec![None],
+            truncate: false,
+            lock_timeout_ms: 5000,
+        };
+        let e = m.import_plan(Uuid::new_v4(), 1, &req).await.unwrap_err();
         assert_eq!(e.code(), "unknown_server");
     }
 }

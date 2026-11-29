@@ -1,0 +1,15 @@
+---
+source: crates/pgt-csv/src/sql.rs
+expression: "cases.join(\"\\n\")"
+---
+COPY public.t (k1, k3) FROM STDIN WITH (FORMAT csv, DELIMITER ',', QUOTE '"', ESCAPE '"', NULL '', ENCODING 'WIN1254')
+COPY public.t ("a""b") FROM STDIN WITH (FORMAT csv, DELIMITER '	', QUOTE '''', ESCAPE E'\\', NULL E'\\N', ENCODING 'UTF8')
+COPY "my ""schema\"."x'); DROP TABLE t; --" ("a""b", "x'); DROP", "İ", "boşluklu ad", "a\b", "Upper") FROM STDIN WITH (FORMAT csv, DELIMITER ';', QUOTE '"', ESCAPE '"', NULL E'a\\''b', ENCODING 'LATIN5')
+COPY "Şema"."İl Tablosu" (id) FROM STDIN WITH (FORMAT csv, DELIMITER ',', QUOTE '"', ESCAPE '"', NULL '', ENCODING 'UTF8')
+TRUNCATE TABLE ONLY public.t
+TRUNCATE TABLE public.pt
+TRUNCATE TABLE ONLY "my ""schema\"."x'); DROP TABLE t; --"
+TRUNCATE TABLE "Şema"."İl Tablosu"
+COPY (SELECT id, v FROM ONLY public.t) TO STDOUT WITH (FORMAT csv, HEADER true, DELIMITER ',', QUOTE '"', ESCAPE '"', NULL '', ENCODING 'UTF8')
+COPY (SELECT id, v FROM public.pt) TO STDOUT WITH (FORMAT csv, HEADER false, DELIMITER ',', QUOTE '"', ESCAPE '"', NULL '', ENCODING 'WIN1254')
+COPY (SELECT "a""b", "x'); DROP", "a\b" FROM ONLY "my ""schema\"."x'); DROP TABLE t; --") TO STDOUT WITH (FORMAT csv, HEADER true, DELIMITER '	', QUOTE '''', ESCAPE E'\\', NULL E'\\N', ENCODING 'UTF8')

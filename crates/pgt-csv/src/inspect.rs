@@ -81,8 +81,6 @@ impl Visitor for FirstRecord {
 /// Alan sayısı K (Karar 13, B13): en çok `PREVIEW_BYTES` okunur, BOM atlanır; başlık varsa başlığın, yoksa ilk
 /// kaydın alan sayısı. İlk kayıt okunan baytlarda bitmezse (ya da kapanmamış tırnakla biterse, dosya boşsa) `None`;
 /// uzunluk denetimi o zaman akışa kalır.
-// Tüketicisi plan ve başlatmadır (Task 5–6).
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) async fn probe_field_count(path: &Path, f: &CsvFormat) -> Result<Option<u32>, CsvError> {
     let head = read_head(path, PREVIEW_BYTES).await?;
     let eof = head.len() < PREVIEW_BYTES;

@@ -28,10 +28,7 @@ const EXTRA_SQL: &str = include_str!("sql/csv_target_extra.sql");
 pub(crate) struct TargetExtra {
     pub rls_active: bool,
     pub can_truncate: bool,
-    // Tüketicisi plan notlarıdır (Task 5).
-    #[cfg_attr(not(test), allow(dead_code))]
     pub has_triggers: bool,
-    #[cfg_attr(not(test), allow(dead_code))]
     pub has_rules: bool,
 }
 

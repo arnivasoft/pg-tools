@@ -110,8 +110,6 @@ fn path_error(path: &str) -> Option<FieldError> {
 
 /// İçe aktarma isteği: biçim, `lockTimeoutMs`, `path` ve eşleme (Karar 10). `k` dosyanın alan sayısıdır
 /// (`probe_field_count`); `None` ise eşleme uzunluğu denetlenmez (B13).
-// Tüketicisi plan ve başlatmadır (Task 5–6).
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn validate_import(req: &CsvImportRequest, src: &DataSource, k: Option<u32>) -> Vec<FieldError> {
     let mut out = validate_format(&req.format);
     if req.lock_timeout_ms > MAX_LOCK_TIMEOUT_MS {
@@ -152,7 +150,6 @@ pub(crate) fn validate_export(req: &CsvExportRequest, src: &DataSource) -> Vec<F
 /// Eşleme (spec §3.5). Ad karşılaştırması **birebirdir** (büyük/küçük harf dahil); yalnız `load_source` kolonları
 /// kabul edilir. Uzunluk ≠ `k` ise yalnız `mapping` hatası döner (konumlar anlamsızdır). Konum başına öncelik:
 /// bulunamadı → üretilmiş → yetki yok → yineleme (yinelemede ilgili her konum işaretlenir).
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn validate_mapping(mapping: &[Option<String>], src: &DataSource, k: Option<u32>) -> Vec<FieldError> {
     if k.is_some_and(|k| usize::try_from(k).ok() != Some(mapping.len())) {
         return vec![err("mapping", MAPPING_LENGTH_MSG)];
