@@ -634,7 +634,8 @@ Elle kontrol: `docs/smoke-test.md` "Nesne diyalogları: Publication / Subscripti
 Sözleşme: `docs/superpowers/specs/2026-11-28-csv-import-export-design.md` §13.
 
 Birim testleri Docker'sız koşar (`cargo test -p pgt-csv --lib`). Kapsamları:
-- bölücü (`split.rs`): PG farkları, satır sonları, boş satır, BOM, `\.` koruması ve parça sınırının her bayt konumuna düştüğü özellik testi;
+- bölücü (`split.rs`): PG farkları, satır sonları, boş satır, BOM, `\.` koruması (iki alanlı kayıtta kabul edilen her ayırıcıyla tam `\.` satırı çıkmadığı test dahil) ve parça sınırının her bayt konumuna düştüğü özellik testi;
+- iş kaydı (`jobs.rs`): iptal/COMMIT yarışı, ön iptal (64 sınırı, 60 s ömür, `cancel_all`);
 - çözücüler ve öneriler (`decode.rs`);
 - `csv_inspect` (`inspect.rs`);
 - doğrulayıcı (`validate.rs`): sabit ileti ve işaret taraması dahil;
@@ -643,7 +644,7 @@ Birim testleri Docker'sız koşar (`cargo test -p pgt-csv --lib`). Kapsamları:
 - plan ve kapı sırası (`plan.rs`, `gate.rs`);
 - CONTEXT ayrıştırıcı, ipucu seçimi, `pg_line_record` ve `rescan_record` (`errors.rs`);
 - içe aktarmanın `pump`'ı ve sonuç eşlemesi (`import.rs`);
-- `TmpFile` ve dışa aktarma hata eşlemesi (`export.rs`);
+- `TmpFile` ve dışa aktarma hata eşlemesi (`export.rs`): başarısız `rename`, 32/33 yeniden denemesi (Windows'ta gerçek paylaşım ihlaliyle);
 - `Debug` gizliliği (`model.rs`, `error.rs`).
 
 Tauri katmanı `src-tauri/src/csv.rs` içinde test edilir (`error_codes_match_spec_table`).
@@ -652,10 +653,10 @@ Tauri katmanı `src-tauri/src/csv.rs` içinde test edilir (`error_codes_match_sp
 |---|---|
 | `crates/pgt-csv/tests/decode_tables.rs` (Docker) | `encoding_tables_match_pg_convert_from`: yedi tek baytlı tablonun her baytı (0x01–0xFF) `convert_from('\x..'::bytea, enc)` ile karşılaştırılır; PG hatası tablodaki `None`'a eşittir |
 | `crates/pgt-csv/tests/validate_pg.rs` (Docker) | `mirrored_cases_are_rejected_by_validator` (saf) ve `validate_format_agrees_with_pg`: `PG_MIRRORED` vakalarının hepsi PG'de de reddedilir (SQLSTATE sürüm başına sabit: 0A000/22023). Kabul edilen 40 kombinasyonun hepsi PG'de `COPY … FROM STDIN` açar |
-| `crates/pgt-csv/tests/import.rs` (Docker) | `csv_target` türleri, bayrakları ve rolleri; kimlik/varsayılan/üretilmiş kolonlar; 1234. kayıt hatası (çok satırlı alanlar, başlık, boş satırlar; PG `line N` → kayıt) ve 22P02/23505/23502 ipuçları; TRUNCATE (`ONLY`, bölümler, FK 0A000, başarısızlıkta eski satırlar); ~200 MB dosyada iptal ve kanal kopması (oturum kalmaz); kapılar (`locked` bağlantısız, onaylar, `plan_changed`/`file_changed`) |
-| `crates/pgt-csv/tests/export.rs` (Docker) | dışa → içe gidiş-dönüş (12 tip, `float8` uç değerleri) ve 12 seçenek temsilcisi, iki yönlü `EXCEPT ALL`; WIN1254 baytları ve LATIN5 22P05; kayıt sayımı ve dosya baytları (LF, NULL/`""`); `ONLY`, bölümlü tablo, üretilmiş kolon; 2 M satırda iptal; kapılar ve kilitli sunucu; SELECT yetkisiz rol |
+| `crates/pgt-csv/tests/import.rs` (Docker) | `csv_target` türleri, bayrakları ve rolleri; kimlik/varsayılan/üretilmiş kolonlar; 1234. kayıt hatası (çok satırlı alanlar, başlık, boş satırlar; PG `line N` → kayıt) ve 22P02/23505/23502 ipuçları; TRUNCATE (`ONLY`, bölümler, FK 0A000, başarısızlıkta eski satırlar, ön iptal); ~200 MB dosyada iptal ve kanal kopması (oturum kalmaz); kapılar (`locked` bağlantısız, `\`/`.` ayırıcı, onaylar, `plan_changed`/`file_changed`); `Table` türüyle sequence/indeks oid'i → `CSV_ONLY_TABLE_MSG` |
+| `crates/pgt-csv/tests/export.rs` (Docker) | dışa → içe gidiş-dönüş (12 tip, `float8` uç değerleri) ve 12 seçenek temsilcisi, iki yönlü `EXCEPT ALL`; WIN1254 baytları ve LATIN5 22P05; kayıt sayımı ve dosya baytları (LF, NULL/`""`); `ONLY`, bölümlü tablo, üretilmiş kolon; 2 M satırda iptal; kapılar (`\`/`.` ayırıcı, ön iptal: hedef ve `.tmp` oluşmaz) ve kilitli sunucu; SELECT yetkisiz rol |
 | `crates/pgt-csv/tests/matrix_extra.rs` (Docker) | yetki (INSERT yetkisiz → `invalid_request`, sequence `USAGE` ve TRUNCATE → 42501) ve RLS; 55P03 kilit zaman aşımı; salt okunur veritabanı varsayılanının ezilmesi; LATIN1/WIN1254 dönüşümü, 22021 ve 22P05; `\.` satırları; bölüm hedefleri (23514); karşılaştırmalı bölücü (istemci izdüşümü = ham `copy_in`); yerelleştirilmiş CONTEXT (yerel yoksa `C`) |
-| `crates/pgt-csv/tests/logging.rs` (Docker) | `csv_logging_is_name_and_value_free`: ayrı ikilidir, çünkü süreç çapında yakalayıcı kullanır. Önizleme, hedef, plan, içe ve dışa aktarma günlüğünde ve nesnelerin `Debug` çıktısında tablo, kolon, yol ve değer işareti ile `COPY ` yoktur |
+| `crates/pgt-csv/tests/logging.rs` (Docker) | `csv_logging_is_name_and_value_free`: ayrı ikilidir, çünkü süreç çapında yakalayıcı kullanır. Önizleme, hedef, plan, içe ve dışa aktarma günlüğünde ve nesnelerin (içe aktarma olayları dahil) `Debug` çıktısında tablo, kolon, yol ve değer işareti ile `COPY ` yoktur. Önizleme, hedef, plan ve komut hatası satırlarının yakalandığı olumlu olarak denetlenir |
 
 - **Bellek sayacı (saf, B7):** 1 GB'lık Docker akışı yerine saf akışlar kullanılır.
   - `split.rs` `memory_bound_independent_of_size`: 8 ve 64 MiB, dört yapılandırma (kötü hizalanmış `\.` akışları dahil).
@@ -672,6 +673,7 @@ Tauri katmanı `src-tauri/src/csv.rs` içinde test edilir (`error_codes_match_sp
   - `-PortBase` parametresi ayrı `fix/test-matrix-port-base` dalındadır ve birleşmedi.
   - Plan 33a Task 9'da PG 10–18 (`-SkipPerf -NoFailFast`): `744d988` üzerinde 79 ikili, 2241 geçti / 0 başarısız / 2 yok sayıldı. pgt-csv: lib 135, `decode_tables` 1, `export` 6, `import` 6, `logging` 1, `matrix_extra` 8, `validate_pg` 2.
   - Task 10 yalnız belge içerdiğinden matris yeniden koşulmadı.
+  - Son düzeltme turu (`a18f6b4`): 80 ikili, 2259 geçti / 0 başarısız / 2 yok sayıldı. pgt-csv: lib 153, `decode_tables` 1, `export` 6, `import` 6, `logging` 1, `matrix_extra` 8, `validate_pg` 2.
 - **Kapanış taramaları:**
   - `rg "tracing::" crates/pgt-csv/src/{split,decode,validate,mapping,sql,errors,inspect,gate,plan}.rs` boştur. Günlüğü yalnız `lib.rs`, `import.rs` ve `export.rs` yazar.
   - `crates/pgt-csv` `PROGRAM` ya da sunucu dosyası (`FROM '`/`TO '`) üretmez. Eşleşmeler yalnız `sql.rs`'teki belge yorumu ve test iddiasıdır.

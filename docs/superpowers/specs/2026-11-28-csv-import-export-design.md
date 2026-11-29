@@ -593,7 +593,7 @@ Bu bölüm Plan 33a'nın **gönderilen davranışıdır** ve Plan 33b'nin sözle
 | `csv_import_plan` | `serverId`, `databaseOid`, `request: CsvImportRequest` | `CsvPlan`. Alan hataları komut hatası değildir, `errors`'a girer. |
 | `csv_import_start` | `serverId`, `databaseOid`, `request: CsvImportRequest`, `jobId`, `confirmed: boolean`, `confirmedProduction: boolean`, `onEvent: Channel<CsvEvent>` | `CsvSummary` |
 | `csv_export_start` | `serverId`, `databaseOid`, `request: CsvExportRequest`, `jobId`, `onEvent: Channel<CsvEvent>` | `CsvSummary` |
-| `csv_cancel` | `jobId` | `void`. Bilinmeyen kimlik yok sayılır. |
+| `csv_cancel` | `jobId` | `void`. Henüz kayıtlı olmayan kimlik **ön iptal** kaydı bırakır (§13.4, §13.5): o kimlikle başlayan iş dosya, bağlantı ve `.tmp` açmadan `cancelled` biter. Kayıtlar en çok 64'tür (en eski atılır) ve 60 s geçerlidir; sayfa yenileme/çıkış (`cancel_all`) hepsini siler. |
 
 - `serverId` ve `jobId` UUID dizgesidir; `jobId`'yi ön yüz üretir (yedekleme emsali).
 - **Türler (Karar 3, TS adları):** `CsvFormat`, `CsvEncoding`, `FileStamp`, `CsvSuggestion`, `CsvPreview`, `CsvPreviewRow`, `CsvPreviewCell`, `CsvShapeError`, `CsvTarget`, `CsvImportRequest`, `CsvExportRequest`, `CsvPlan`, `CsvPhase`, `CsvOutcome`, `CsvEvent`, `CsvSummary`, `CsvDbError`, `CsvFailedRecord`. Bunlar 18 dosyadır. Yeniden kullanılan türler: `DataSource`, `ObjectRef`, `FieldError`, `Risk`. `CsvOptions` ve `CsvDelimiter` Plan 33a'nın değildir; Query Tool'a (`pgt-query`) aittir ve önceden vardır.
@@ -616,8 +616,10 @@ Bu bölüm Plan 33a'nın **gönderilen davranışıdır** ve Plan 33b'nin sözle
 - **`CsvFailedRecord`:** `{ record, line, raw, rawTruncated, column: string | null }`. `rawTruncated` spec'e eklenen alandır (B6): ham kayıt 4 KiB'ta kesildiyse `true` olur.
 - **`CsvPreview`:** `{ fileSize, fileStamp, suggested: { encoding, delimiter }, bom, fieldCount, header: string[] | null, rows: { record, line, cells: { text, null, quoted, truncated }[] }[], shapeErrors: { record, line, expected, found }[], invalidBytes, truncated, emptyLinesSkipped }`.
   - `suggested` her çağrıda hesaplanır. Ön yüz onu yalnız ilk çağrıda uygular.
+    - `encoding`: BOM ya da geçerli UTF-8 → `UTF8`, aksi `WIN1254`. 1 MiB okuma sınırında yarım kalan çok baytlı dizi geçerli sayılır; **dosya sonunda** yarım kalan dizi geçersizdir (`WIN1254`).
+    - `delimiter` (`,` `;` `\t` `|`): ilk en çok 20 boş olmayan fiziksel kayıt örneklenir (tırnak içi atlanır). Her kayıtta aynı, sıfırdan büyük sayıda görülen (tutarlı) adaylardan en çok görüleni seçilir; tutarlı aday yoksa ilk kaydın en çok görülen adayı. Eşitlik ya da aday yoksa `,`. Satır sonsuz son kayıt yalnız tek kayıtsa sayılır.
   - `fieldCount` hiç kayıt yoksa 0'dır.
-  - `header` yalnız `format.header` açıkken doludur. Çözülmüştür ve kırpılmamıştır.
+  - `header` yalnız `format.header` açıkken doludur. Çözülmüştür ve boşlukları **kırpılmamıştır** (ASCII kırpma eşlemenin 2. kademesidir, §13.3). Hücre başına en çok 4 KiB ham bayt tutulur, veri hücreleri gibi; kesilen yarım UTF-8 dizisi atılır.
   - Alan sayısı uymayan kayıtlar `rows`'a girmez. Yalnız `shapeErrors`'a (ilk 5) girerler, ama numaralanırlar. Bu yüzden `rows[].record` atlayabilir (ör. 1, 9).
   - Dosya sonunda kapanmamış tırnakla biten kayıt gösterilmez ve `truncated = true` olur.
   - `bom` dosyanın UTF-8 BOM ile başladığını söyler, seçili kodlama ne olursa olsun.
@@ -652,7 +654,7 @@ Bu bölüm Plan 33a'nın **gönderilen davranışıdır** ve Plan 33b'nin sözle
 
 | `detail` | İleti(ler) | Kaynak |
 |---|---|---|
-| `format.delimiter` | "Ayırıcı tek bir ASCII karakter olmalı (satır sonu olamaz)." | tümü |
+| `format.delimiter` | "Ayırıcı tek bir ASCII karakter olmalı (satır sonu olamaz)." / `DELIMITER_END_MARKER_MSG` "Ayırıcı ters bölü (\) ya da nokta (.) olamaz." (istemci kuralı, §13.6 `\.` koruması) | tümü (önizleme, plan, içe ve dışa aktarma) |
 | `format.quote` | "Tırnak tek bir yazdırılabilir ASCII karakter olmalı." / "Ayırıcı ile tırnak aynı olamaz." | tümü |
 | `format.escape` | "Kaçış karakteri tek bir yazdırılabilir ASCII karakter olmalı." (boş kaçış dahil) | tümü |
 | `format.nullString` | "NULL dizgesi en çok 64 yazdırılabilir ASCII karakter olabilir." / "NULL dizgesi ayırıcıyı ya da tırnak karakterini içeremez." / "NULL dizgesi \. olamaz." (iletide ters tırnak yoktur) | tümü |
@@ -663,7 +665,7 @@ Bu bölüm Plan 33a'nın **gönderilen davranışıdır** ve Plan 33b'nin sözle
 | `mapping[i]` | öncelik sırasıyla "Kolon bulunamadı." → "Üretilmiş kolona yazılamaz." → "Bu kolona yazma yetkiniz yok." → "Bu kolon başka bir CSV kolonuna da eşlendi." (yinelemede her konum işaretlenir) | içe aktarma |
 | `columns` | "En az bir kolon seçilmeli." | dışa aktarma |
 | `columns[i]` | "Kolon bulunamadı." / "Kolon yineleniyor." (ikinci ve sonraki konumda) | dışa aktarma |
-| `object` | `CSV_ONLY_TABLE_MSG` "CSV yalnız tabloya içe aktarılabilir." / `SYSTEM_TABLE_MSG` "Sistem şemasındaki tablolar CSV ile aktarılamaz." | hedef, plan, içe ve dışa aktarma (B5) |
+| `object` | `CSV_ONLY_TABLE_MSG` "CSV yalnız tabloya içe aktarılabilir." / `SYSTEM_TABLE_MSG` "Sistem şemasındaki tablolar CSV ile aktarılamaz." | hedef, plan, içe ve dışa aktarma (B5). `Table` türüyle gönderilen ama relkind'i r/p/v/m/f olmayan oid (sequence, indeks, bileşik tip) da `CSV_ONLY_TABLE_MSG` alır (spec §3.5; önceden `invalid` + "Bu nesnenin verisi görüntülenemez." dönüyordu). |
 
   - `validate_format` alan başına en çok bir hata verir.
   - `csv_import_plan` bütün alan hatalarını `CsvPlan.errors`'ta döner. Başlatma komutları yalnız **ilk** hatayı `invalid_request` olarak döner.
@@ -676,7 +678,9 @@ Bu bölüm Plan 33a'nın **gönderilen davranışıdır** ve Plan 33b'nin sözle
     - `csv_shape`: ileti "Kayıt R (satır L): K alan bekleniyordu, M bulundu." ya da "Kayıt R (satır L'de başlayan) kapanmamış tırnakla bitiyor."
     - akış ortasında okuma hatası: `READ_FAILED_MSG` "Dosya okunurken hata oluştu."
     - dışa aktarmada yazma ya da `rename` hatası: `EXPORT_WRITE_MSG` "Dosya yazılırken hata oluştu; hedef dosyaya dokunulmadı."
-- **Excel'in açık tuttuğu dışa aktarma hedefi (Task 7 incelemesi):** bugün `failed` + `EXPORT_WRITE_MSG` verir (`rename` hatası). Paylaşım ihlaline özgü bir ileti ("başka uygulamada açık") aday bir takip işidir.
+    - dışa aktarmada `rename` yeniden denemelerden sonra da Windows paylaşım/kilit ihlaliyle (`raw_os_error` 32 ya da 33) bitti: `EXPORT_TARGET_BUSY_MSG` "Hedef dosya başka bir uygulamada açık; kapatıp yeniden deneyin." (`EXPORT_WRITE_MSG` ile aynı yol: `failed`, `sqlstate: null`; iletide yol yoktur).
+- **Dışa aktarma `rename` yeniden denemesi:** 32/33'te `rename` 5 kez, 100 ms arayla yeniden denenir (AV/dizinleyicinin `.tmp`'yi kısa tutması). Başka hata hemen `EXPORT_WRITE_MSG` verir.
+  - **Excel'in açık tuttuğu hedef:** bu makinede (Windows 11) hedefi paylaşımsız açık tutan tutamaç `rename`'e **5** (erişim reddi) döndürdü, 32 değil. Kural yalnız 32/33'ü kapsadığı için bu durum bugün `EXPORT_WRITE_MSG` verir. 5'in de `EXPORT_TARGET_BUSY_MSG`'e eklenmesi açık bir takip kararıdır (5 ACL/salt okunur hedefte de gelir).
 
 ### 13.3 Eşleme sözleşmesi
 
@@ -710,11 +714,12 @@ Bu bölüm Plan 33a'nın **gönderilen davranışıdır** ve Plan 33b'nin sözle
   3. `validate_format`: ilk hata.
   4. Kaynak (`object` türü ve sistem şeması kuralı, `not_found`) + alan sayısı yoklaması (`probe_field_count`, en çok 1 MiB, B13; yalnız mutlak yolda).
   5. `import_gate`: `invalid_request` (istek doğrulaması) → `plan_changed` → `file_changed` → `confirmation_required` → `production_confirmation_required`.
-  6. İş kaydı (`invalid`).
+  6. İş kaydı (`invalid`). **Ön iptal** varsa (`csv_cancel` bu adımdan önce geldi) iş burada biter: dosya açılmaz, bağlantı kurulmaz, TRUNCATE ve COPY gönderilmez; olaylar `started` → `finished` (`cancelled`, sayılar 0).
   7. Dosya açma (`invalid_source`).
   8. Özel bağlantı (`Transfer { read_only: false }`).
   9. `started`.
   - Damga yalnız istek doğrulaması temizken okunur. Göreli yol bu yüzden `file_changed`'den önce `path` alan hatası verir.
+  - Ön iptal komut hatası değildir: başlatma `CsvSummary` döner (§13.5). 33b iptal düğmesini `started`'ı beklemeden gösterebilir; erken tıklama kaybolmaz.
 - **Onay her zaman istenir:** `confirmed` TRUNCATE'siz de zorunludur. `confirmedProduction` yalnız `truncate ∧ production` iken denetlenir, diğer durumlarda yok sayılır.
   - Sunucu adını yazdırma arka ucun değil, **ön yüz bileşeninin** davranışıdır (yedekleme/designer emsali). Arka uç yalnız bayrağı denetler.
   - Onaylar arka uçta yeniden denetlenir; ön yüze güvenilmez.
@@ -725,7 +730,7 @@ Bu bölüm Plan 33a'nın **gönderilen davranışıdır** ve Plan 33b'nin sözle
   4. Yoklama: yalnız mutlak yolda yapılır; okunamayan dosya `invalid_source` verir.
   5. `build_plan`.
   - Plan `locked`'ı reddetmez. İçe aktarma eylemi kilitte menüde zaten kapalıdır.
-  - Alan hatası varsa `statements = []`, `notes = []` ve `risk = "safe"` olur. TRUNCATE varsa `risk = "destructive"` olur.
+  - Alan hatası varsa `statements = []`, `notes = []` ve `risk = "safe"` olur (TRUNCATE istense de). Alan hatası yoksa ve TRUNCATE varsa `risk = "destructive"` olur.
   - İfadeler `quote_ident` ile yazılır. Düz küçük harfli adlar tırnaksız çıkar (`COPY public.t (k1, k3) FROM STDIN WITH (…)`; Task 5). İfadeler veri içermez.
 - **Dışa aktarma (`csv_export_start`):**
   1. Kayıtsız sunucu.
@@ -733,8 +738,8 @@ Bu bölüm Plan 33a'nın **gönderilen davranışıdır** ve Plan 33b'nin sözle
   3. Kaynak (B5).
   4. `validate_export`: BOM + kodlama, `columns`, `path`.
   5. `fingerprint`.
-  6. `check_target` + `.tmp` (`config`).
-  7. İş kaydı. Yinelenen `jobId`'de oluşturulan `.tmp` hemen silinir.
+  6. İş kaydı (`invalid`). Ön iptalde iş burada `cancelled` biter: hedef ve `.tmp` oluşturulmaz, bağlantı açılmaz; olaylar `started` → `finished`.
+  7. `check_target` + `.tmp` (`config`). İş kaydı bundan önce geldiği için yinelenen `jobId`'de `.tmp` hiç oluşturulmaz.
   8. Salt okunur bağlantı.
   - Kilit kapısı ve onay yoktur. Kilitli ve üretim etiketli sunucuda da çalışır.
 - **`csv_target`:** kilit kapısı yoktur. Kilit `source.locked` alanında (registry'den) gelir. `production`, `rlsActive` ve `canTruncate` yalnız bilgi için döner; ön yüz şeritleri ve onay bileşenini bunlarla kurar.
@@ -765,6 +770,7 @@ Bu bölüm Plan 33a'nın **gönderilen davranışıdır** ve Plan 33b'nin sözle
     - SQLSTATE'li `COMMIT` hatası (ertelenmiş kısıt) `failed` olur; `Commit` evresi ipucunu alır ve `failedRecord` `null`'dır.
     - Tablo önceki hâlindedir. Dışa aktarmada `.tmp` silinir ve hedefe dokunulmaz.
   - `cancelled`: iptal bayrağı yükleme bitmeden kuruldu. Tablo değişmez (TRUNCATE de geri alınır) ve sunucuda `pg-tools csv` oturumu kalmaz. Dışa aktarmada `.tmp` silinir.
+    - **Ön iptal** (`csv_cancel` iş kaydından önce geldi, §13.1/§13.4): olaylar yalnız `started` → `finished`; `records = 0`, `bytes = 0`, `elapsedMs = 0`, `error = null`. Dosya açılmaz, bağlantı kurulmaz, TRUNCATE/COPY gönderilmez; dışa aktarmada hedef ve `.tmp` oluşturulmaz. `csv_cancel`'ın dönüşü yine "çalışan iş bulundu mu"dur; ön iptalde `false`'tur (komut `void` döner).
   - `unknown`: `COMMIT` SQLSTATE'siz hatayla bitti (bağlantı koptu). `error = { sqlstate: null, message: UNKNOWN_OUTCOME_MSG }`, metin "Sonuç bilinmiyor; tabloyu denetleyin.".
   - `error` PG'nin `message`/`detail`/`hint`'ini olduğu gibi taşır; değer içerebilir ve yalnız gösterilir.
 - **Yeniden tarama sırasında iptal (Task 6 incelemesi M1):** hata iptal bayrağından önce geldiği için sonuç `failed`'dır. Ancak taramada iptal edilen hatalı kayıt aranmaz:
@@ -798,7 +804,7 @@ Bu bölüm Plan 33a'nın **gönderilen davranışıdır** ve Plan 33b'nin sözle
 | 23502 / 23505 | copy | `HINT_23502` / `HINT_23505` | Task 6 |
 | 23503 | copy, commit | `HINT_23503` | yalnız saf test |
 | 23514 | copy | `HINT_23514` | Task 9: bölüme doğrudan yüklemede aralık dışı satır (bölüm kısıtı) |
-| 42501 | truncate, copy | `HINT_42501` | Task 9: TRUNCATE yetkisiz rol; sequence `USAGE`'sız rol |
+| 42501 | truncate, copy | `HINT_42501` "Yetkiniz yok: tabloya INSERT ya da TRUNCATE, ya da eşlenmeyen serial kolonun sequence'ına USAGE gerekir." | Task 9: TRUNCATE yetkisiz rol; sequence `USAGE`'sız rol |
 | 0A000 | truncate | `HINT_TRUNCATE_FK` | Task 6 |
 | 0A000 | copy | `HINT_RLS` | Task 9 |
 | 0A000 | diğer | yok | — |
@@ -814,7 +820,11 @@ Bu bölüm Plan 33a'nın **gönderilen davranışıdır** ve Plan 33b'nin sözle
   - Her kayıt `\n` ile biter. `\r\n` yalnız tırnaklı verinin içinde olabilir.
   - Query Tool dışa aktarması `\r\n` yazar. Bu bilinçli bir farktır; CRLF seçeneği backlog'dadır.
   - NULL boş ve tırnaksız yazılır, `''` ise `""` olur.
-- **`\.` koruması:** gönderilecek bir kayıt tam olarak tırnaksız tek alan `\.` ise `q\.q` olarak gönderilir. Değer aynıdır. PG 10–18'in hepsinde tüm satırlar yüklenir (Task 9: K = 1 ve K = 2 dosyaları). NULL dizgesi `\.` olamaz.
+- **`\.` koruması:** PG 10–17 CSV kipinde satır başındaki tek `\.`'yı veri sonu sayar ve kalan veriyi sessizce atar (COMMIT yine başarılı olurdu). İki savunma birlikte hiçbir gönderilen satırın tam `\.` olmamasını sağlar:
+  - **Tek seçili alan (K' = 1):** gönderilecek kayıt tam olarak tırnaksız tek alan `\.` ise `q\.q` olarak gönderilir. Değer aynıdır. PG 10–18'in hepsinde tüm satırlar yüklenir (Task 9: K = 1 ve K = 2 dosyaları).
+  - **İki ya da daha çok seçili alan:** her gönderilen satır en az bir ayırıcı baytı içerir. Bu yüzden ayırıcı `\` ya da `.` değilse satır `\.` olamaz. `\` ve `.` ayırıcı olarak **reddedilir** (`format.delimiter`, `DELIMITER_END_MARKER_MSG`; final inceleme I1). PG ikisini de CSV kipinde kabul eder; kural istemcinindir (`CLIENT_ONLY`, `PG_MIRRORED`'da değildir) ve içe/dışa aktarma ile önizlemede ortaktır. Reddedilmeseydi `""` + `\` + `.` (ayırıcı `\`) ya da `\` + `.` + `""` (ayırıcı `.`) kaydı tam `\.` satırı olurdu; PG yalnız tek kolonlu çıktıda `\.`'yı tırnakladığı için dışa → içe gidiş-dönüş de veri kaybederdi.
+  - Birim testi (`split.rs` `two_fields_never_send_end_marker_line`) doğrulayıcının kabul ettiği her ayırıcıyla, `\`/`.`/boş alanlardan kurulan tüm iki alanlı kayıtlarda tam `\.` satırı çıkmadığını sabitler.
+  - NULL dizgesi `\.` olamaz.
 - **Boş satır kuralı:**
   - `K > 1` iken tırnak dışında 0 baytlık fiziksel satır atlanır ve sayılır. Sayı önizlemede `emptyLinesSkipped`'tedir; özet sayı taşımaz.
   - `K = 1` iken boş satır bir kayıttır (tırnaksız boş alan, yani NULL ya da NULL dizgesi).
@@ -860,10 +870,10 @@ Bu bölüm Plan 33a'nın **gönderilen davranışıdır** ve Plan 33b'nin sözle
   - `CsvSummary.notes` (yalnız `success`) sırası: önce `NOTE_ROWS_MISMATCH`, sonra `NOTE_LATE_CANCEL`. `unknown` sonucunda `error = { sqlstate: null, message: UNKNOWN_OUTCOME_MSG }` olur.
   - `CsvSummary.records`, izdüşümün yazdığı kayıt sayısıdır. Başarısızlıkta ve iptalde o ana dekki sayıdır. `bytes`, BOM dahil tüketilen girdidir.
 - **Task 7 — dışa aktarma yürütücüsü (`export.rs`).**
-  - **Kayıt sayımı `Counter` ile yapılır.** tokio-postgres 0.7 `CopyOutStream` `CommandComplete` satır sayısını açığa çıkarmaz. PG her `CopyData`'yı tek satır olarak gönderse de bu bir aktarım ayrıntısıdır. Bu yüzden çıktının kendisi, içe aktarmadaki bölücü ve `RecordRules` ile sayılır: `rows = Counter::sent()`, başlık sayılmaz, çok satırlı alanlar sayımı bozmaz. Tek kolonlu tabloda NULL satırı boş satırdır; `K = 1` olduğu için sayılır. `records = rows`'tur; başarısızlıkta ve iptalde o ana dek sayılandır.
-  - **Kapı sırası:** kayıtsız sunucu → biçim (`validate_format`) → kaynak (`load_target`; `r`/`p` ve sistem şeması kuralı, B5) → istek doğrulaması (`validate_export`: BOM + kodlama, kolonlar, mutlak yol) → `fingerprint` (`plan_changed`) → `check_target` + `.tmp` (`create_new`) → `register(jobId)` → salt okunur özel bağlantı. Plan "doğrulama → kaynak" der; kolon doğrulaması kaynağa bağlı olduğu için doğrulama ikiye bölündü (içe aktarmadaki sırayla aynı). Yinelenen `jobId`'de oluşturulan `.tmp` hemen silinir.
+  - **Kayıt sayımı `Counter` ile yapılır.** tokio-postgres 0.7 `CopyOutStream` `CommandComplete` satır sayısını açığa çıkarmaz. PG her `CopyData`'yı tek satır olarak gönderse de bu bir aktarım ayrıntısıdır. Bu yüzden çıktının kendisi, içe aktarmadaki bölücü ve `RecordRules` ile sayılır: `rows = Counter::sent()`, başlık sayılmaz, çok satırlı alanlar sayımı bozmaz. Tek kolonlu tabloda NULL satırı boş satırdır; `K = 1` olduğu için sayılır. `records = rows`'tur; başarısızlıkta ve iptalde o ana dek sayılandır. Son tur: `Counter` K'yi seçilen kolon sayısıyla baştan kurar (`k_hint`); `counter.finish` sonucu artık yok sayılmaz (`debug_assert`: COPY çıktısı kapanmamış tırnakla bitemez).
+  - **Kapı sırası:** kayıtsız sunucu → biçim (`validate_format`) → kaynak (`load_target`; `r`/`p` ve sistem şeması kuralı, B5) → istek doğrulaması (`validate_export`: BOM + kodlama, kolonlar, mutlak yol) → `fingerprint` (`plan_changed`) → `register(jobId)` (ön iptal → `cancelled`) → `check_target` + `.tmp` (`create_new`) → salt okunur özel bağlantı. Plan "doğrulama → kaynak" der; kolon doğrulaması kaynağa bağlı olduğu için doğrulama ikiye bölündü (içe aktarmadaki sırayla aynı). Son tur: `register` `.tmp`'den önceye alındı; yinelenen `jobId`'de ve ön iptalde `.tmp` hiç oluşturulmaz (önceden oluşturulup silinirdi).
   - `check_target` hatası ve `.tmp` oluşturma hatası komut hatasıdır: `config` + `EXPORT_TARGET_MSG`. Yol içeren ileti atılır (B3). Hedef klasörse de aynıdır.
-  - **Atomik dosya:** `TmpFile { out, tmp, target }`. Akış sonunda `flush` → `sync_all` → tutamaç kapanır → `rename`. Windows'ta `rename` var olan hedefin üzerine yazar. `commit` edilmeden düşerse `.tmp` silinir ve hedef değişmez. Yazma ya da `rename` hatası `failed` döner: `error = { sqlstate: null, message: EXPORT_WRITE_MSG }`.
+  - **Atomik dosya:** `TmpFile { out, tmp, target }`. Akış sonunda `flush` → `sync_all` → tutamaç kapanır → `rename`. Son tur: bu üç adım `spawn_blocking`'te koşar (çalışma zamanı iş parçacığı `FlushFileBuffers` ya da yeniden deneme beklemesiyle tutulmaz; `BufWriter` anlamı aynı). Akış ortasındaki parça yazmaları tokio iş parçacığında kalır (taşınması 33b ölçümüne bağlı, kapsam dışı). Windows'ta `rename` var olan hedefin üzerine yazar; 32/33'te 5 × 100 ms yeniden denenir (§13.2). `commit` edilmeden düşerse tampon atılır (`BufWriter::into_parts`; silinecek `.tmp`'ye gereksiz `flush` yok), `.tmp` silinir ve hedef değişmez. Yazma ya da `rename` hatası `failed` döner: `error = { sqlstate: null, message: EXPORT_WRITE_MSG }`; 32/33 sürerse `EXPORT_TARGET_BUSY_MSG`. Birim testleri: başarısız `rename` (hedef yerinde dolu klasör) `.tmp`'yi siler ve hedefi değiştirmez; Windows'ta `.tmp`'yi silme paylaşımsız tutan tutamaç 32 verir, kısa tutulunca yeniden deneme başarılıdır, sürekli tutulunca `Busy` döner (tutan süreç `.tmp`'nin silinmesini de engeller; bırakılınca kalan `.tmp` bu durumda silinmez).
   - **İptal ve `rename` yarışı:** `rename`'den önce `Running → Committing` (`begin_commit`) geçişi yapılır. Geçiş başarısızsa sonuç `cancelled` olur ve `.tmp` silinir. `rename` sırasında gelen iptal yalnız `late_cancel` kurar; sonuç `success` olur ve `NOTE_LATE_CANCEL` notu düşer (dosya yazılmıştır).
   - **Olaylar:** `started` → `phase(copy)` → `progress { bytes, totalBytes: null, records }`* → `finished`. `progress` ilk parçada, sonra en çok 250 ms'de bir gelir. Son `progress` yoktur. `commit` evresi gönderilmez. Başlıksız 0 satırlı tabloda parça gelmez, bu yüzden `progress` de yoktur.
   - **Özet:** `bytes` yazılan bayttır (BOM dahil) ve başarıda dosya boyuna eşittir. `outputPath` yalnız `success`'te doludur. 42501 → `HINT_EXPORT_SELECT`; 22P05 → `HINT_EXPORT_ENCODING`. Bayraksız 57014 ipucusuz `failed` olur (B8).
@@ -908,7 +918,7 @@ Bu bölüm Plan 33a'nın **gönderilen davranışıdır** ve Plan 33b'nin sözle
 - **Task 3 — kodlama tabloları: düzeltme yok.** Elle yazılan yedi tablo ilk denemede PG `convert_from` ile bayt bayt aynı çıktı (PG 10–18, fark 0). Önizleme kararları:
   - Alan sayısı uymayan kayıtlar `rows`'a girmez.
   - Kapanmamış tırnakla biten son kayıt gösterilmez.
-  - Başlık kırpılmaz.
+  - Başlık kırpılmaz (boşluklar korunur). Son tur: başlık hücresine de 4 KiB ham bayt sınırı uygulanır (bellek; ayrıntı §13.1).
   - BOM + tek baytlı kodlamada BOM baytları başlığa girer.
   - Ayrıntı §13.1 ve §13.6'dadır.
 - **Task 4 — doğrulayıcı ile PG'nin SQLSTATE'leri (`tests/validate_pg.rs`).** Plan 22023 ya da 42601 bekliyordu. Gözlenen kodlar sürüm başına sabitlendi:
@@ -917,7 +927,7 @@ Bu bölüm Plan 33a'nın **gönderilen davranışıdır** ve Plan 33b'nin sözle
   - Ayırıcı = tırnak, CR/LF ayırıcı ve satır sonlu NULL her sürümde 22023 verir.
   - 42601 hiç görülmedi.
   - `PG_MIRRORED`'a "NULL satır sonu içerir" eklendi.
-  - Kabul edilen 40 kombinasyonun hepsi PG'de açılır. Kapsam 8 kodlama, her ayırıcı, tırnak ve kaçış ile 64 baytlık NULL'dur.
+  - Kabul edilen 40 kombinasyonun hepsi PG'de açılır. Kapsam 8 kodlama, her ayırıcı, tırnak ve kaçış ile 64 baytlık NULL'dur. Son tur: `\` ayırıcısı artık reddedildiği için (§13.6) ayırıcı kümesinde yerini `:` aldı.
   - İstemcinin daha sıkı kuralları PG'de denenmez (B11).
   - `NULL_END_MARKER_MSG` iletisinde ters tırnak yoktur: "NULL dizgesi \. olamaz.".
 - **Task 5 — ad tırnaklama.** Adlar mevcut `quote_ident`/`qualified` ile yazılır. Düz küçük harfli adlar tırnaksızdır (`COPY public.t (k1, k3) …`, `TRUNCATE TABLE ONLY public.t`). §3.6'daki `"şema"."tablo"` biçimi gösterim amaçlıdır; anlam aynıdır. Seçenek kısmı taslakla birebir aynıdır (TAB ham, `''''`, `E'\\'`).
@@ -936,6 +946,15 @@ Bu bölüm Plan 33a'nın **gönderilen davranışıdır** ve Plan 33b'nin sözle
   - **B12.** Komut hatası ile `CsvSummary.failed` arasındaki sınır ilk olaydır (`started`).
   - **B13.** Plan ve başlatma, alan sayısını en çok 1 MiB okuyarak bulur (`probe_field_count`). Bulunamazsa uzunluk denetimi akışa bırakılır; akış ilk kayıtta uyuşmazlık görürse `csv_shape` döner.
   - **B14.** Performans hedefleri (§7) 33a'da ölçülmez; exe ve GUI 33b'dedir.
+- **Son tur (final inceleme + ertelenen Minor'lar).**
+  - **`\` ve `.` ayırıcı reddi (I1).** §13.6 ve §13.2. İstemci kuralıdır; `PG_MIRRORED`'a eklenmedi, `tests/validate_pg.rs` ayırıcı kümesinde `\` yerine `:` denenir.
+  - **Ön iptal (I2).** `JobTable` kayıtlı olmayan kimliğe gelen iptali en çok 64 kayıt / 60 s saklar (en eski atılır); `register` tüketir ve iş `Cancelled` başlar; `cancel_all` siler. Kayıt ve ön iptal tek kilit altındadır (iptal–kayıt yarışında iptal kaybolmaz). `cancel()` dönüşü yine "çalışan iş bulundu mu"dur. Docker: TRUNCATE'li içe aktarma ve dışa aktarma ön iptalde `cancelled`, olaylar `started` → `finished`, tablo/hedef/`.tmp` değişmez, oturum açılmaz.
+  - **Yeniden tarama ve PG satır eşlemesi K'yi baştan kurar.** `rescan_record` (`k_hint` = eşleme uzunluğu) ve `pg_line_record` (seçim uzunluğu) izdüşümle aynı `RecordRules`'u kullanır: ilk kayıt boş satırken ya da başlık K'ye uymazken de numaralar aynıdır. `probe_field_count` K'yi bulamadıysa (B13) da eşleme uzunluğu esastır.
+  - **Bölücü sayaçları doyar** (`saturating_add`): 4 G ayırıcılı tek kayıt taşma yerine alan sayısı hatası verir.
+  - **`parse_copy_context`:** önek satır başında aranır ama satır sonlarını kapsayabilir; satır sonlu tablo ve kolon adı da bulunur. Dilimler yalnız `find` sonuçlarıyladır, girdi ne olursa olsun panik yoktur (birim testi).
+  - **NOT NULL notunda `!generated`** (Karar 13 metninde yok, Task 5 incelemesi): doğrudur ve kalır. Üretilmiş kolon eşlenemez (`MAPPING_GENERATED_MSG`) ve değerini ifadesinden alır; NOT NULL üretilmiş kolon için "eşlenmedi" notu yanlış uyarı olurdu (§13.5 "üretilmemiş kolonlarda").
+  - **`HINT_42501` metni** sequence `USAGE`'ını da anar. Yalnız `serial` (`nextval` varsayılanı) anılır: identity kolonu sequence'ı yetki denetimsiz kullanır (PG `NextValueExpr`), bu yüzden identity için 42501 çıkmaz.
+  - **Anahtar sözcük adlı tanımlayıcılar** (`"order"."user"`, `"select"`) ayrı insta anlık görüntüsüyle sabitlendi (`keyword_identifiers_snapshot`).
 
 ### 13.8 Bütçe ve test
 
@@ -953,6 +972,7 @@ Bu bölüm Plan 33a'nın **gönderilen davranışıdır** ve Plan 33b'nin sözle
 - **Docker matrisi:** Task 9'un tam koşusu **744d988** commit'i üzerinde yapıldı. PG 10–18 (9 sürüm), `-SkipPerf -NoFailFast`; 79 test ikilisi, **2241 geçti, 0 başarısız, 2 yok sayıldı**.
   - pgt-csv dağılımı: lib 135, `decode_tables` 1, `export` 6, `import` 6, `logging` 1, `matrix_extra` 8, `validate_pg` 2.
   - Task 10 yalnız belge değiştirdi, kod değiştirmedi. Bu yüzden matris yeniden koşulmadı.
+  - **Son tur (`a18f6b4`):** PG 10–18 (9 sürüm), `-SkipPerf -NoFailFast`; 80 test ikilisi, **2259 geçti, 0 başarısız, 2 yok sayıldı**. pgt-csv dağılımı: lib 153, `decode_tables` 1, `export` 6, `import` 6, `logging` 1, `matrix_extra` 8, `validate_pg` 2. Docker'sız `cargo test --workspace` 80 sonuç, 2260 geçti / 0 başarısız / 2 yok sayıldı; `clippy -D warnings` temiz; `npm run test` 2444 (121 dosya), `typecheck` ve `build` temiz; `bundle:check` ana paket 125,191 B, başlangıç 152,864 B, `__vite__mapDeps` 44 (değişmedi).
   - Ara koşular: Task 4 `fdef1a6` 2180/0, Task 6 `17b67e6` 2217/0, Task 7 `461ff38` 2230/0.
   - Matris bu makinede port tabanı 55600 olan bir betik kopyasıyla koşulur. Kopya depo dışındadır. `-PortBase` ayrı `fix/test-matrix-port-base` dalındadır (`docs/testing.md`).
 - **Docker'sız doğrulama (Task 10):**
