@@ -450,21 +450,8 @@ async fn generated_column_cascade_and_dependencies() {
         )
         .await
         .unwrap();
-        // Kaynak kolona hangi kayıt bağlı (bilgi amaçlı): matriste PG 12–14 `pg_class:2:a` (kolon → kolon),
-        // PG 15–18 `pg_attrdef:0:n` (attrdef → kolon; Ruling 4 istisnası bu yüzden gerekli).
-        let shape: Vec<String> = db
-            .query(
-                "SELECT d.classid::regclass::text || ':' || d.objsubid || ':' || d.deptype::text FROM pg_depend d
-                 WHERE d.refclassid = 1259 AND d.refobjid = 'dep_a.gen_probe'::regclass AND d.refobjsubid = 1
-                 ORDER BY 1",
-                &[],
-            )
-            .await
-            .unwrap()
-            .iter()
-            .map(|x| x.get(0))
-            .collect();
-        eprintln!("PGT_GEN_SHAPE pg{} {:?}", c.major, shape);
+        // Kaynak kolona bağlı kayıt sürüme göre değişir: PG 12–14 kolon → kolon (`a`),
+        // PG 15–18 attrdef → kolon (`n`); Ruling 4 istisnası bu yüzden gerekli.
         let r = c.dents(&c.column("gen_probe", "a").await, true).await;
         assert!(has(&r, "dep_a.gen_probe.b") && has(&r, "dep_a.gen_probe_v"), "{:?}", idents(&r));
         db.batch_execute("ALTER TABLE dep_a.gen_probe DROP COLUMN a CASCADE").await.unwrap();
