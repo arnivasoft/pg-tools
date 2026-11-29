@@ -62,9 +62,10 @@ export default function DepsView(props: DepsViewProps) {
   const id = createMemo(() => props.node.id);
   const kind = createMemo(() => props.node.kind);
   const need = () => requestNeeded(props.mode, kind());
-  const [cascade, setCascade] = createSignal(false);
-  // Her seçimde 32 adımlık CASCADE sorgusu koşulmaz: düğüm değişince kutu kapanır.
-  createEffect(on(id, () => setCascade(false), { defer: true }));
+  // CASCADE kutusu işaretlendiği düğüme bağlıdır: başka düğüm seçilince aynı anda kapalı sayılır (sıfırlama etkisi
+  // olsaydı kaynak yeni düğüm için bir kez CASCADE isteği atardı; rol/tablespace'te `invalid`).
+  const [cascadeFor, setCascadeFor] = createSignal<string | null>(null);
+  const cascade = () => cascadeFor() === id() && cascadeAllowed(kind());
 
   const [res] = createResource(
     () => (need() ? ([id(), props.rev, cascade()] as const) : undefined),
@@ -146,7 +147,7 @@ export default function DepsView(props: DepsViewProps) {
           </Show>
           <Show when={props.mode === "dependents" && cascadeAllowed(kind())}>
             <label class="flex items-center gap-1.5">
-              <input type="checkbox" checked={cascade()} onChange={(e) => setCascade(e.currentTarget.checked)} />
+              <input type="checkbox" checked={cascade()} onChange={(e) => setCascadeFor(e.currentTarget.checked ? id() : null)} />
               {td.cascade}
             </label>
           </Show>
@@ -173,12 +174,10 @@ export default function DepsView(props: DepsViewProps) {
           <Match when={true}>
             <div
               tabindex="0"
-              role="grid"
-              aria-label={td.label(props.mode)}
               class="outline-none focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-accent"
               onKeyDown={onKeyDown}
             >
-              <table class="w-full border-collapse text-[13px]">
+              <table role="grid" aria-label={td.label(props.mode)} class="w-full border-collapse text-[13px]">
                 <thead class="sticky top-0 bg-panel text-left text-xs text-muted">
                   <tr>
                     <th class={CELL}>{td.colType}</th>
@@ -194,8 +193,8 @@ export default function DepsView(props: DepsViewProps) {
                     {(r, i) => (
                       <tr
                         aria-selected={sel() === i()}
-                        classList={{ "bg-accent/10": sel() === i(), "opacity-60": !canReveal(r) }}
-                        title={canReveal(r) ? undefined : td.notInTree}
+                        classList={{ "scroll-mt-8": true, "bg-accent/10": sel() === i(), "opacity-60": !canReveal(r) }}
+                        title={canReveal(r) || r.otherDb !== null ? undefined : td.notInTree}
                         onClick={() => setSel(i())}
                         onDblClick={() => {
                           setSel(i());
