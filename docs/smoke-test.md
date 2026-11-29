@@ -1202,3 +1202,24 @@ Bu planda yalnız arka uç vardır; diyalog ve menü Plan 40b bölümündedir. G
 - Bileşen DOM testi yoktur; davranış model/denetleyici testleri ve bu liste ile doğrulanır.
 
 Ölçümler (Plan 40b sonu): index-*.js = 125191 B (önceki 126006 B), başlangıç kümesi 152864 B (önceki 153679 B); pay sıfır (tavanlar 125,191 / 152,864); `__vite__mapDeps` 44 girdi, açılış `modulepreload` yalnız `solid` + `web`. Telafi B (menü etiketleri → `menu-labels.ts`) uygulandı (−815 B); Task 2–6 ana paketi değiştirmedi. Testler: `npm run test` 2443 geçti (121 dosya; Plan 40a sonunda 2334); `cargo test --workspace` (Docker'sız) 2078 geçti / 0 başarısız / 2 yok sayıldı; `typecheck`, `build`, `bundle:check`, `clippy -D warnings` temiz. Rust kodu değişmedi.
+
+## CSV içe/dışa aktarma arka ucu (Plan 33a)
+
+Bu planda yalnız arka uç vardır: `crates/pgt-csv` ve `src-tauri/src/csv.rs` içindeki altı `csv_*` komutu. Menü ve diyaloglar Plan 33b'dedir. Spec §8'deki elle maddeler 33b'nin "CSV içe/dışa aktarma (Plan 33b)" bölümünde `[—]` olarak yer alır. Bu bölüm yalnız arka ucun bilinen sınırlarını listeler. Arka uç davranışı Docker matrisiyle (PG 10–18) doğrulanır. Sözleşme spec `2026-11-28-csv-import-export-design.md` §13'tedir; testler `docs/testing.md` "CSV içe/dışa aktarma testleri (Plan 33a)" bölümündedir.
+
+**Bilinen sınırlar:**
+
+- **Tek transaction:** içe aktarma ya hep ya hiçtir. Parçalı commit yoktur. Büyük dosyada WAL yükleme boyunca büyür; plan bunu `NOTE_SINGLE_TX` notuyla söyler.
+- **TRUNCATE kilidi:** "Önce tabloyu boşalt" tabloyu yükleme bitene dek `ACCESS EXCLUSIVE` kilitler; okuyucular da bekler (`NOTE_TRUNCATE_LOCK`). Başka bir oturum tabloyu tutuyorsa iş `lockTimeoutMs` (varsayılan 5 sn) sonra 55P03 ile biter. `CASCADE` ve `RESTART IDENTITY` yoktur.
+- **RLS'li tabloya COPY yok:** RLS etkin ve rol RLS'yi atlamıyorsa (sahip değil ya da FORCE açık, süper kullanıcı değil, `BYPASSRLS` yok) PG yüklemeyi 0A000 ile reddeder. Plan bunu `NOTE_RLS` ile önceden söyler. INSERT yedek yolu backlog'dadır.
+- **İstemci-yalnız çok baytlı kodlamalar yok:** SJIS, BIG5, GBK, UHC, GB18030 ve JOHAB desteklenmez. İzin listesi şunlardır: UTF8, LATIN1, LATIN5, LATIN9, WIN1250, WIN1251, WIN1252, WIN1254. Yanlış seçilmiş tek baytlı kodlama hata vermez, yanlış harf yazar; tek savunma önizlemedir.
+- **Dışa aktarma satır sonu LF'dir** (`\n`). Query Tool dışa aktarması `\r\n` yazar. CRLF seçeneği yoktur.
+- **`GENERATED ALWAYS` kimlik kolonu:** COPY değeri doğrudan yazar ve sequence ilerlemez. Sonraki INSERT'ler çakışabilir (`NOTE_IDENTITY_ALWAYS`). `setval` önerisi yoktur.
+- **`FORCE_NULL` yok:** tırnaklı boş alan (`""`) her zaman boş dizgedir, NULL sayılmaz. `FORCE_NOT_NULL` ve `DEFAULT` (PG 16+) seçenekleri de yoktur.
+- **Hatalı satır atlama yok:** `ON_ERROR ignore` (PG 17+) ve `REJECT_LIMIT` (PG 18+) kullanılmaz. İlk hatada bütün yükleme geri alınır.
+- INSERT yetkisiz rol sunucuya gitmez: eşleme alan hatası alır ("Bu kolona yazma yetkiniz yok."). 42501 ipucu yalnız istemcinin göremediği yetkilerde çıkar (TRUNCATE, sequence `USAGE`).
+- Hatalı kayıt göstergesi PG 10–11'de (çoklu ekleme tamponunda çok satırlı alan) ve PG 10–13'te (`escape = quote` + tırnak içinde NUL baytı) kayabilir. Ayrıntı spec §13.7'dedir.
+- PG'nin COPY hatası istemciye `finish`'te ulaşır. Büyük dosyada hata ancak dosya sonunda bildirilir.
+- Excel'in açık tuttuğu dışa aktarma hedefi bugün "Dosya yazılırken hata oluştu; hedef dosyaya dokunulmadı." verir. Paylaşım ihlaline özgü bir ileti takip işidir.
+
+Ölçümler (Plan 33a sonu, Task 10 `bundle:check`): ana paket 125,191 B, başlangıç kümesi 152,864 B, `__vite__mapDeps` 44 girdi; değişmedi. Ön yüz kaynağı değişmedi, yalnız yeni bindingler eklendi. Tam matris (PG 10–18, `-SkipPerf`, port tabanı 55600 kopyasıyla) Task 9'da `744d988` üzerinde koşuldu: 79 ikili, 2241 geçti / 0 başarısız / 2 yok sayıldı. Task 10 yalnız belge içerdiğinden matris yeniden koşulmadı. Docker'sız: `cargo test --workspace` 2242 geçti / 0 başarısız / 2 yok sayıldı; `npm run test` 2444 geçti (121 dosya); `typecheck`, `build` ve `clippy -D warnings` temiz.
