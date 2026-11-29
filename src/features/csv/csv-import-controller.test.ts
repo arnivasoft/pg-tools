@@ -4,6 +4,8 @@ import { createRoot } from "solid-js";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { tc } from "../../app/strings-csv";
 import type { CsvFormat } from "../../ipc/bindings/CsvFormat";
+import type { CsvImportRequest } from "../../ipc/bindings/CsvImportRequest";
+import type { CsvPlan } from "../../ipc/bindings/CsvPlan";
 import type { CsvPreview } from "../../ipc/bindings/CsvPreview";
 import type { CsvTarget } from "../../ipc/bindings/CsvTarget";
 import type { DataColumn } from "../../ipc/bindings/DataColumn";
@@ -12,7 +14,8 @@ import type { ObjectRef } from "../../ipc/bindings/ObjectRef";
 import type { ServerConfig } from "../../ipc/bindings/ServerConfig";
 import { DEFAULT_FORM } from "./csv-format-model";
 import { __resetCsvMemory, memoryKey, rememberImport } from "./csv-memory";
-import { createImportController, INSPECT_DELAY_MS, type CsvImportDeps } from "./csv-import-controller";
+import { EMPTY_CHECKS } from "./csv-gate-model";
+import { createImportController, INSPECT_DELAY_MS, PLAN_DELAY_MS, type CsvImportDeps } from "./csv-import-controller";
 
 // ---- Sahte veriler ----------------------------------------------------------------------------------------------
 
@@ -37,6 +40,8 @@ const preview = (p: Partial<CsvPreview> = {}): CsvPreview => ({
 });
 const err = (code: string, message = "hata", p: { detail?: string | null; hint?: string | null } = {}) =>
   ({ code, message, detail: p.detail ?? null, hint: p.hint ?? null });
+const planOk = (p: Partial<CsvPlan> = {}): CsvPlan =>
+  ({ statements: ["COPY public.kisi (id, ad, yas) FROM STDIN WITH (FORMAT csv)"], risk: "safe", notes: [], errors: [], ...p });
 const server = (): ServerConfig => ({
   id: "S1", name: "Ana", group: null, host: "h", port: 5432, maintenanceDb: "postgres", username: "u", savePassword: false,
   ssl: {} as ServerConfig["ssl"], color: null, label: null, readOnlyLock: false,
@@ -53,7 +58,7 @@ function setup() {
   const api = {
     csvInspect: vi.fn(async (_p: string, _f: CsvFormat): Promise<CsvPreview> => preview()),
     csvTarget: vi.fn(async (_s: string, _d: number, _o: ObjectRef): Promise<CsvTarget> => target()),
-    csvImportPlan: vi.fn(async () => { throw new Error("Task 4"); }),
+    csvImportPlan: vi.fn(async (_s: string, _d: number, _r: CsvImportRequest): Promise<CsvPlan> => planOk()),
     csvImportStart: vi.fn(async () => { throw new Error("Task 5"); }),
     csvCancel: vi.fn(async () => null),
   };
@@ -355,6 +360,8 @@ describe("next/back", () => {
     c.next();
     expect(c.state()?.step).toBe(2);
     c.setForm({ quote: "'" });
+    // Önizleme sürerken geçilmez (Task 4 kararı); yanıt gelince geçilir.
+    await vi.advanceTimersByTimeAsync(INSPECT_DELAY_MS);
     c.next();
     expect(c.state()?.step).toBe(3);
     c.back();
@@ -392,5 +399,342 @@ describe("requestClose", () => {
     const { c } = await picked();
     c.answerClose(false);
     expect(c.state()?.closeAsk).toBe(false);
+  });
+});
+
+// ---- Task 3 düzeltmeleri ------------------------------------------------------------------------------------------
+
+describe("önizleme hata temizliği", () => {
+  it("invalid_request previewError'u temizler", async () => {
+    const { s, c } = await picked();
+    s.api.csvInspect.mockRejectedValueOnce(err("invalid_source", "Dosya okunamadı."));
+    c.setForm({ nullString: "A" });
+    await vi.advanceTimersByTimeAsync(INSPECT_DELAY_MS);
+    expect(c.state()?.previewError).not.toBeNull();
+    s.api.csvInspect.mockRejectedValueOnce(err("invalid_request", "Dosya yolu mutlak olmalı.", { detail: "path" }));
+    c.setForm({ nullString: "B" });
+    await vi.advanceTimersByTimeAsync(INSPECT_DELAY_MS);
+    expect(c.state()?.previewError).toBeNull();
+    expect(c.state()?.serverIssues).toEqual([{ path: "path", message: "Dosya yolu mutlak olmalı." }]);
+  });
+
+  it("invalid_source eski biçim/yol serverIssues'ını temizler", async () => {
+    const { s, c } = await picked();
+    s.api.csvInspect.mockRejectedValueOnce(err("invalid_request", "Tırnak hatası", { detail: "format.quote" }));
+    c.setForm({ nullString: "A" });
+    await vi.advanceTimersByTimeAsync(INSPECT_DELAY_MS);
+    expect(c.state()?.serverIssues).toHaveLength(1);
+    s.api.csvInspect.mockRejectedValueOnce(err("invalid_source", "Dosya okunamadı.", { hint: "ipucu" }));
+    // Biçim değişikliği serverIssues'ı zaten temizler; yeniden deneme yolu (pickFile değil) için doğrudan sınanır.
+    c.setForm({ nullString: "B" });
+    await vi.advanceTimersByTimeAsync(INSPECT_DELAY_MS);
+    expect(c.state()?.serverIssues).toEqual([]);
+    expect(c.state()?.previewError).toEqual({ message: "Dosya okunamadı.", hint: "ipucu" });
+  });
+});
+
+// ---- 3. adım: plan, eşleme, seçenekler, onay ----------------------------------------------------------------------
+
+async function atStep3(s = setup()) {
+  const r = await picked(s);
+  r.c.next();
+  await vi.advanceTimersByTimeAsync(PLAN_DELAY_MS);
+  s.api.csvImportPlan.mockClear();
+  return r;
+}
+const lastPlanRequest = (s: ReturnType<typeof setup>) => s.api.csvImportPlan.mock.calls.at(-1)?.[2];
+
+describe("2→3 geçişi", () => {
+  it("önizleme sürerken ya da önizleme hatasında 3. adıma geçilmez", async () => {
+    const { s, c } = await picked();
+    c.setForm({ nullString: "NA" });
+    expect(c.state()?.previewBusy).toBe(true);
+    c.next();
+    expect(c.state()?.step).toBe(2);
+    s.api.csvInspect.mockRejectedValueOnce(err("invalid_source", "Dosya okunamadı."));
+    await vi.advanceTimersByTimeAsync(INSPECT_DELAY_MS);
+    expect(c.state()?.previewError).not.toBeNull();
+    c.next();
+    expect(c.state()?.step).toBe(2);
+    expect(s.api.csvImportPlan).not.toHaveBeenCalled();
+  });
+});
+
+describe("plan", () => {
+  it("3. adıma girişte 150 ms sonra; istek gövdesi birebir", async () => {
+    const { s, c } = await picked();
+    c.next();
+    expect(c.state()?.step).toBe(3);
+    expect(c.state()?.planBusy).toBe(true);
+    await vi.advanceTimersByTimeAsync(PLAN_DELAY_MS - 1);
+    expect(s.api.csvImportPlan).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(s.api.csvImportPlan).toHaveBeenCalledTimes(1);
+    expect(s.api.csvImportPlan.mock.calls[0]).toEqual(["S1", 5, {
+      path: "C:\\veri\\kisi.csv",
+      fileStamp: { size: 100, modifiedMs: 1 },
+      object: TABLE,
+      fingerprint: "f1",
+      format: { delimiter: ",", quote: "\"", escape: "\"", header: true, nullString: "", encoding: "UTF8" },
+      mapping: ["id", "ad", "yas"],
+      truncate: false,
+      lockTimeoutMs: 5000,
+    }]);
+    expect(c.state()?.plan).toEqual(planOk());
+    expect(c.state()?.planBusy).toBe(false);
+  });
+
+  it("eşleme, truncate ve kilit süresi değişince yeni plan; onaylar EMPTY_CHECKS", async () => {
+    const { s, c } = await atStep3();
+    c.setCheck("insert", true);
+    expect(c.state()?.checks.insert).toBe(true);
+    c.setMapping(1, null);
+    expect(c.state()?.checks).toEqual(EMPTY_CHECKS);
+    await vi.advanceTimersByTimeAsync(PLAN_DELAY_MS);
+    expect(lastPlanRequest(s)?.mapping).toEqual(["id", null, "yas"]);
+
+    c.setCheck("insert", true);
+    c.setTruncate(true);
+    expect(c.state()?.checks).toEqual(EMPTY_CHECKS);
+    await vi.advanceTimersByTimeAsync(PLAN_DELAY_MS);
+    expect(lastPlanRequest(s)?.truncate).toBe(true);
+
+    c.setCheck("insert", true);
+    c.setCheck("truncate", true);
+    c.setLockTimeoutSec(30);
+    expect(c.state()?.checks).toEqual(EMPTY_CHECKS);
+    await vi.advanceTimersByTimeAsync(PLAN_DELAY_MS);
+    expect(lastPlanRequest(s)?.lockTimeoutMs).toBe(30000);
+    expect(s.api.csvImportPlan).toHaveBeenCalledTimes(3);
+  });
+
+  it("plan ifadeleri değişince onaylar sıfırlanır", async () => {
+    const { s, c } = await atStep3();
+    c.setCheck("insert", true);
+    s.api.csvImportPlan.mockResolvedValueOnce(planOk({ statements: ["TRUNCATE public.kisi", "COPY …"], risk: "destructive" }));
+    c.setTruncate(true);
+    c.setCheck("insert", true);
+    await vi.advanceTimersByTimeAsync(PLAN_DELAY_MS);
+    expect(c.state()?.checks).toEqual(EMPTY_CHECKS);
+  });
+
+  it("eski nesil plan yanıtı yok sayılır", async () => {
+    const { s, c } = await atStep3();
+    const first = deferred<CsvPlan>();
+    const second = deferred<CsvPlan>();
+    s.api.csvImportPlan.mockReturnValueOnce(first.promise).mockReturnValueOnce(second.promise);
+    c.setTruncate(true);
+    await vi.advanceTimersByTimeAsync(PLAN_DELAY_MS);
+    c.setTruncate(false);
+    await vi.advanceTimersByTimeAsync(PLAN_DELAY_MS);
+    expect(s.api.csvImportPlan).toHaveBeenCalledTimes(2);
+    second.resolve(planOk({ notes: ["ikinci"] }));
+    await flush();
+    first.resolve(planOk({ notes: ["birinci"] }));
+    await flush();
+    expect(c.state()?.plan?.notes).toEqual(["ikinci"]);
+    expect(c.state()?.planBusy).toBe(false);
+  });
+
+  it("CsvPlan.errors mapping[1] → serverIssues", async () => {
+    const s = setup();
+    s.api.csvImportPlan.mockResolvedValue(planOk({ statements: [], errors: [{ path: "mapping[1]", message: "Kolon bulunamadı." }] }));
+    const { c } = await atStep3(s);
+    expect(c.state()?.serverIssues).toEqual([{ path: "mapping[1]", message: "Kolon bulunamadı." }]);
+    c.setCheck("insert", true);
+    expect(c.gate().can).toBe(false);
+    expect(c.gate().reason).toBe(tc.gate.reason.planErrors);
+  });
+
+  it("INSERT yetkisiz rol: mapping[0] yetki hatası eşleme alan hatası, başlatma kapalı (spec §13.2)", async () => {
+    const s = setup();
+    s.api.csvImportPlan.mockResolvedValue(planOk({ statements: [], errors: [{ path: "mapping[0]", message: "Bu kolona yazma yetkiniz yok." }] }));
+    const { c } = await atStep3(s);
+    expect(c.state()?.serverIssues).toEqual([{ path: "mapping[0]", message: "Bu kolona yazma yetkiniz yok." }]);
+    expect(c.state()?.planError).toBeNull();
+    c.setCheck("insert", true);
+    expect(c.gate().can).toBe(false);
+  });
+
+  it("plan_changed → notice table, hedef yeniden okunur, eşleme yeniden kurulur, plan yeniden istenir", async () => {
+    const { s, c } = await atStep3();
+    c.setMapping(0, null);
+    s.api.csvImportPlan.mockRejectedValueOnce(err("plan_changed", "Tablo önizlemeden sonra değişti; lütfen yeniden önizleyin."));
+    const t2 = target([col("id"), col("ad")]);
+    t2.source.fingerprint = "f2";
+    s.api.csvTarget.mockResolvedValue(t2);
+    s.api.csvTarget.mockClear();
+    await vi.advanceTimersByTimeAsync(PLAN_DELAY_MS);
+    expect(c.state()?.notice).toBe("table");
+    expect(s.api.csvTarget).toHaveBeenCalledWith("S1", 5, TABLE);
+    expect(c.state()?.target?.source.fingerprint).toBe("f2");
+    expect(c.state()?.mapping).toEqual(["id", "ad", null]);
+    await vi.advanceTimersByTimeAsync(PLAN_DELAY_MS);
+    expect(s.api.csvImportPlan).toHaveBeenCalledTimes(2);
+    expect(lastPlanRequest(s)).toMatchObject({ fingerprint: "f2", mapping: ["id", "ad", null] });
+    expect(c.state()?.plan).toEqual(planOk());
+    expect(c.state()?.notice).toBe("table");
+    c.dismissNotice();
+    expect(c.state()?.notice).toBeNull();
+  });
+
+  it("plan invalid_source → planError", async () => {
+    const { s, c } = await atStep3();
+    s.api.csvImportPlan.mockRejectedValueOnce(err("invalid_source", "Dosya okunamadı.", { hint: "açık" }));
+    c.setTruncate(true);
+    await vi.advanceTimersByTimeAsync(PLAN_DELAY_MS);
+    expect(c.state()?.planError).toEqual({ message: "Dosya okunamadı.", hint: "açık" });
+    expect(c.state()?.plan).toBeNull();
+    expect(c.state()?.planBusy).toBe(false);
+  });
+
+  it("plan not_connected → bir kez connect + yeniden deneme", async () => {
+    const { s, c } = await atStep3();
+    s.connect.mockClear();
+    s.api.csvImportPlan.mockRejectedValueOnce(err("not_connected"));
+    c.setTruncate(true);
+    await vi.advanceTimersByTimeAsync(PLAN_DELAY_MS);
+    expect(s.connect).toHaveBeenCalledTimes(1);
+    expect(s.api.csvImportPlan).toHaveBeenCalledTimes(2);
+    expect(c.state()?.plan).toEqual(planOk());
+  });
+
+  it("geri dönünce bekleyen plan isteği gönderilmez", async () => {
+    const { s, c } = await picked();
+    c.next();
+    c.back();
+    await vi.advanceTimersByTimeAsync(PLAN_DELAY_MS * 2);
+    expect(s.api.csvImportPlan).not.toHaveBeenCalled();
+    expect(c.state()?.planBusy).toBe(false);
+  });
+});
+
+describe("kilit süresi", () => {
+  it("0 → lockTimeoutMs 0", async () => {
+    const { s, c } = await atStep3();
+    c.setLockTimeoutSec(0);
+    await vi.advanceTimersByTimeAsync(PLAN_DELAY_MS);
+    expect(c.state()?.lockTimeoutMs).toBe(0);
+    expect(lastPlanRequest(s)?.lockTimeoutMs).toBe(0);
+  });
+
+  it("601 ve ondalık → alan uyarısı, plan gönderilmez, başlatma kapalı; geçerli değer uyarıyı kaldırır", async () => {
+    const { s, c } = await atStep3();
+    for (const bad of [601, 1.5, -1, Number.NaN]) {
+      c.setLockTimeoutSec(bad);
+      expect(c.state()?.lockTimeoutIssue).toBe(tc.options.lockTimeoutRange);
+      await vi.advanceTimersByTimeAsync(PLAN_DELAY_MS);
+      expect(s.api.csvImportPlan).not.toHaveBeenCalled();
+      c.setCheck("insert", true);
+      expect(c.gate().can).toBe(false);
+      expect(c.gate().input.formIssues).toBe(1);
+    }
+    c.setLockTimeoutSec(600);
+    expect(c.state()?.lockTimeoutIssue).toBeNull();
+    await vi.advanceTimersByTimeAsync(PLAN_DELAY_MS);
+    expect(lastPlanRequest(s)?.lockTimeoutMs).toBe(600000);
+  });
+});
+
+describe("eşleme düğmeleri", () => {
+  it("setMapping belirsiz işaretini kaldırır", async () => {
+    const s = setup();
+    s.api.csvInspect.mockResolvedValue(preview({ header: ["id", "id", "yas"] }));
+    const { c } = await atStep3(s);
+    expect(c.state()?.ambiguous).toEqual([0, 1]);
+    c.setMapping(0, "id");
+    expect(c.state()?.mapping).toEqual(["id", null, "yas"]);
+    expect(c.state()?.ambiguous).toEqual([1]);
+  });
+
+  it("remapByName başlıksızda etkisiz", async () => {
+    const s = setup();
+    s.api.csvInspect.mockResolvedValue(preview({ header: null }));
+    const { c } = await atStep3(s);
+    c.setMapping(0, null);
+    await vi.advanceTimersByTimeAsync(PLAN_DELAY_MS);
+    s.api.csvImportPlan.mockClear();
+    const before = c.state();
+    c.remapByName();
+    expect(c.state()).toBe(before);
+    await vi.advanceTimersByTimeAsync(PLAN_DELAY_MS);
+    expect(s.api.csvImportPlan).not.toHaveBeenCalled();
+  });
+
+  it("remapByName başlıkla otomatik eşlemeyi geri yükler", async () => {
+    const { s, c } = await atStep3();
+    c.setMapping(0, null);
+    c.setMapping(2, "ad");
+    c.remapByName();
+    expect(c.state()?.mapping).toEqual(["id", "ad", "yas"]);
+    await vi.advanceTimersByTimeAsync(PLAN_DELAY_MS);
+    expect(lastPlanRequest(s)?.mapping).toEqual(["id", "ad", "yas"]);
+  });
+
+  it("mapByOrderNow mapByOrder sonucunu yazar", async () => {
+    const s = setup();
+    s.api.csvInspect.mockResolvedValue(preview({ header: ["yas", "x", "id"] }));
+    const { c } = await atStep3(s);
+    expect(c.state()?.mapping).toEqual(["yas", null, "id"]);
+    c.mapByOrderNow();
+    expect(c.state()?.mapping).toEqual(["id", "ad", "yas"]);
+    expect(c.state()?.ambiguous).toEqual([]);
+    await vi.advanceTimersByTimeAsync(PLAN_DELAY_MS);
+    expect(lastPlanRequest(s)?.mapping).toEqual(["id", "ad", "yas"]);
+  });
+
+  it("yinelenen seçim duplicates'te ve gate kapalı", async () => {
+    const { c } = await atStep3();
+    c.setMapping(1, "id");
+    await vi.advanceTimersByTimeAsync(PLAN_DELAY_MS);
+    c.setCheck("insert", true);
+    const g = c.gate();
+    expect(g.input.mappingIssues).toBe(2);
+    expect(g.can).toBe(false);
+    expect(g.reason).toBe(tc.gate.reason.mapping);
+  });
+});
+
+describe("gate", () => {
+  it("onay kutusu işaretlenince başlatılabilir", async () => {
+    const { c } = await atStep3();
+    expect(c.gate().can).toBe(false);
+    expect(c.gate().reason).toBe(tc.gate.reason.insert);
+    c.setCheck("insert", true);
+    expect(c.gate()).toMatchObject({ can: true, reason: null });
+  });
+
+  it("üretim + TRUNCATE: silme onayı ve sunucu adı istenir", async () => {
+    const s = setup();
+    s.api.csvTarget.mockResolvedValue({ ...target(), production: true });
+    const { c } = await atStep3(s);
+    c.setTruncate(true);
+    await vi.advanceTimersByTimeAsync(PLAN_DELAY_MS);
+    c.setCheck("insert", true);
+    expect(c.gate().reason).toBe(tc.gate.reason.truncate);
+    c.setCheck("truncate", true);
+    expect(c.gate().reason).toBe(tc.gate.reason.name);
+    c.setTypedName("ana");
+    expect(c.gate().can).toBe(false);
+    c.setTypedName(" Ana ");
+    expect(c.gate()).toMatchObject({ can: true, reason: null });
+    expect(c.gate().input).toMatchObject({ production: true, truncate: true, serverName: "Ana" });
+  });
+
+  it("kilitli hedef: başlatma kapalı", async () => {
+    const s = setup();
+    const t = target();
+    t.source.locked = true;
+    s.api.csvTarget.mockResolvedValue(t);
+    const { c } = await atStep3(s);
+    c.setCheck("insert", true);
+    expect(c.gate().can).toBe(false);
+    expect(c.gate().reason).toBe(tc.gate.reason.locked);
+  });
+
+  it("3. adım dışında setCheck etkisiz", async () => {
+    const { c } = await picked();
+    c.setCheck("insert", true);
+    expect(c.state()?.checks).toEqual(EMPTY_CHECKS);
   });
 });

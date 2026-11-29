@@ -1,13 +1,16 @@
-// CSV içe aktarma diyaloğu (Plan 33b Karar 11–12): 1. adım dosya, 2. adım biçim ve önizleme. 3. adım (eşleme ve çalıştırma)
-// Task 4'te dolar. Kobalte Esc/× (`onOpenChange(false)`) → `requestClose()`.
+// CSV içe aktarma diyaloğu (Plan 33b Karar 11–12, 14): 1. adım dosya, 2. adım biçim ve önizleme, 3. adım eşleme,
+// seçenekler, plan ve onay. Başlatma Task 5'te bağlanır. Kobalte Esc/× (`onOpenChange(false)`) → `requestClose()`.
 import { For, Match, Show, Switch, type JSX } from "solid-js";
 import { tc } from "../../app/strings-csv";
 import { Button } from "../../ui/Button";
 import { Dialog } from "../../ui/Dialog";
+import { inputClass } from "../../ui/Field";
 import { CsvFormatFields } from "./CsvFormatFields";
 import { CsvPreviewGrid } from "./CsvPreviewGrid";
 import type { ImportController, ImportState, ImportStep } from "./csv-import-controller";
-import { formatBytes } from "./csv-format-text";
+import { baseName, formatBytes } from "./csv-format-text";
+import { issueSlot, needsName } from "./csv-gate-model";
+import { duplicates, targetColumns, unmappedColumns } from "./csv-mapping-model";
 
 const STEPS: { n: ImportStep; label: string }[] = [
   { n: 1, label: tc.step.file },
@@ -40,20 +43,29 @@ function Steps(props: { step: ImportStep }): JSX.Element {
 export function CsvImportDialog(props: { ctl: ImportController }): JSX.Element {
   const s = () => props.ctl.state();
   const ready = () => s()?.phase === "ready";
+  const step = () => s()?.step ?? 1;
   const canNext = () => {
     const st = s();
     if (!st || st.phase !== "ready" || !st.preview) return false;
     if (st.step === 1) return true;
-    return st.step === 2 && st.formIssues.length === 0 && st.preview.fieldCount > 0;
+    return st.step === 2 && st.formIssues.length === 0 && st.preview.fieldCount > 0 && !st.previewBusy && !st.previewError;
   };
+  const gate = () => props.ctl.gate();
 
   const footer = (
     <>
-      <Show when={ready() && (s()?.step ?? 1) > 1}>
+      <Show when={ready() && step() === 3 && gate().reason}>
+        {(r) => <span class="mr-auto text-[12px] text-muted">{r()}</span>}
+      </Show>
+      <Show when={ready() && step() > 1}>
         <Button onClick={() => props.ctl.back()}>{tc.step.back}</Button>
       </Show>
-      <Show when={ready() && (s()?.step ?? 1) < 3}>
+      <Show when={ready() && step() < 3}>
         <Button variant="primary" disabled={!canNext()} onClick={() => props.ctl.next()}>{tc.step.next}</Button>
+      </Show>
+      <Show when={ready() && step() === 3}>
+        {/* Task 5: `start()` bağlanır. */}
+        <Button variant="primary" disabled={!gate().can} title={gate().reason ?? undefined}>{tc.gate.start}</Button>
       </Show>
       <Button onClick={() => props.ctl.requestClose()}>{tc.close}</Button>
     </>
@@ -85,12 +97,16 @@ export function CsvImportDialog(props: { ctl: ImportController }): JSX.Element {
                 <Show when={st().target?.rlsActive}>
                   <p class="rounded border border-border bg-panel px-3 py-2 text-[13px] text-warn-text">{tc.notes.rls}</p>
                 </Show>
+                <Notice st={st()} ctl={props.ctl} />
                 <Switch>
                   <Match when={st().step === 1}>
                     <FileStep st={st()} ctl={props.ctl} />
                   </Match>
                   <Match when={st().step === 2}>
                     <FormatStep st={st()} ctl={props.ctl} />
+                  </Match>
+                  <Match when={st().step === 3}>
+                    <RunStep st={st()} ctl={props.ctl} />
                   </Match>
                 </Switch>
               </div>
@@ -102,15 +118,41 @@ export function CsvImportDialog(props: { ctl: ImportController }): JSX.Element {
   );
 }
 
-function PreviewError(props: { st: ImportState }): JSX.Element {
+function Notice(props: { st: ImportState; ctl: ImportController }): JSX.Element {
+  const text = () => (props.st.notice === "table" ? tc.result.tableChanged : props.st.notice === "file" ? tc.file.changed : null);
   return (
-    <Show when={props.st.previewError}>
+    <Show when={text()}>
+      {(t) => (
+        <div class="flex items-center gap-3 rounded border border-border bg-panel px-3 py-2 text-[13px] text-warn-text" role="status">
+          <span class="flex-1">{t()}</span>
+          <Button variant="ghost" onClick={() => props.ctl.dismissNotice()}>{tc.result.ok}</Button>
+        </div>
+      )}
+    </Show>
+  );
+}
+
+function ErrorBox(props: { error: { message: string; hint: string | null } | null }): JSX.Element {
+  return (
+    <Show when={props.error}>
       {(e) => (
         <div class="rounded border border-danger px-3 py-2 text-[13px]" role="alert">
           <p class="text-danger">{e().message}</p>
           <Show when={e().hint}>{(h) => <p class="text-muted">{h()}</p>}</Show>
         </div>
       )}
+    </Show>
+  );
+}
+
+/** Alanla eşleşmeyen sunucu hataları (`path`, `format` kökü, `object`, ayrıntısız). */
+function GeneralIssues(props: { st: ImportState }): JSX.Element {
+  const list = () => props.st.serverIssues.filter((i) => issueSlot(i.path).kind === "general");
+  return (
+    <Show when={list().length > 0}>
+      <ul class="flex flex-col gap-0.5 rounded border border-danger px-3 py-2 text-[13px] text-danger" role="alert">
+        <For each={list()}>{(i) => <li>{i.message}</li>}</For>
+      </ul>
     </Show>
   );
 }
@@ -133,7 +175,8 @@ function FileStep(props: { st: ImportState; ctl: ImportController }): JSX.Elemen
           {(p) => <span class="text-[12px] text-muted">{tc.file.size}: {formatBytes(p().fileSize)}</span>}
         </Show>
       </div>
-      <PreviewError st={props.st} />
+      <ErrorBox error={props.st.previewError} />
+      <GeneralIssues st={props.st} />
     </div>
   );
 }
@@ -149,7 +192,8 @@ function FormatStep(props: { st: ImportState; ctl: ImportController }): JSX.Elem
         headerLabel={tc.format.header}
         idPrefix="csv-import"
       />
-      <PreviewError st={props.st} />
+      <ErrorBox error={props.st.previewError} />
+      <GeneralIssues st={props.st} />
       <Show when={props.st.preview}>
         {(p) => (
           <CsvPreviewGrid
@@ -161,6 +205,224 @@ function FormatStep(props: { st: ImportState; ctl: ImportController }): JSX.Elem
           />
         )}
       </Show>
+    </div>
+  );
+}
+
+// ---- 3. adım ---------------------------------------------------------------------------------------------------
+
+const ID = "csv-import-run";
+
+function columnLabel(c: { name: string; typeDisplay: string; notNull: boolean }): string {
+  return `${c.name} · ${c.typeDisplay}${c.notNull ? ` · ${tc.mapping.notNull}` : ""}`;
+}
+
+function MappingSelect(props: { st: ImportState; ctl: ImportController; index: number; dup: boolean }): JSX.Element {
+  const cols = () => targetColumns(props.st.target?.source.columns ?? []);
+  const value = () => props.st.mapping[props.index] ?? null;
+  const ambiguous = () => props.st.ambiguous.includes(props.index);
+  const errors = () => {
+    const out = props.st.serverIssues
+      .filter((i) => {
+        const slot = issueSlot(i.path);
+        return slot.kind === "mappingAt" && slot.index === props.index;
+      })
+      .map((i) => i.message);
+    if (props.dup && !out.includes(tc.mapping.duplicate)) out.push(tc.mapping.duplicate);
+    return out;
+  };
+  const errId = `${ID}-map-${props.index}-err`;
+  return (
+    <div class="mt-1 flex min-w-[140px] flex-col gap-0.5 font-normal">
+      <div class="flex items-center gap-1">
+        <select
+          class={inputClass}
+          aria-label={tc.mapping.selectLabel(props.index + 1)}
+          aria-describedby={errors().length > 0 ? errId : undefined}
+          aria-invalid={errors().length > 0 ? true : undefined}
+          onChange={(e) => props.ctl.setMapping(props.index, e.currentTarget.value === "" ? null : e.currentTarget.value)}
+        >
+          <option value="" selected={value() === null}>{tc.mapping.skip}</option>
+          <For each={cols()}>{(c) => <option value={c.name} selected={c.name === value()}>{columnLabel(c)}</option>}</For>
+        </select>
+        <Show when={ambiguous()}>
+          <span class="text-warn-text" title={tc.mapping.ambiguous} aria-label={tc.mapping.ambiguous} role="img">⚠</span>
+        </Show>
+      </div>
+      <Show when={errors().length > 0}>
+        <p id={errId} class="whitespace-normal text-[11px] text-danger">{errors().join(" ")}</p>
+      </Show>
+    </div>
+  );
+}
+
+function RunStep(props: { st: ImportState; ctl: ImportController }): JSX.Element {
+  const st = () => props.st;
+  const dups = () => duplicates(st().mapping);
+  const issuesOf = (kind: "mapping" | "lockTimeout" | "format") =>
+    st().serverIssues.filter((i) => issueSlot(i.path).kind === kind).map((i) => i.message);
+  const unmapped = () => unmappedColumns(st().target?.source.columns ?? [], st().mapping);
+  const rel = () => {
+    const src = st().target?.source;
+    return src ? `${src.schema}.${src.name}` : "";
+  };
+  const lockErr = () => [...(st().lockTimeoutIssue !== null ? [st().lockTimeoutIssue!] : []), ...issuesOf("lockTimeout")];
+  const gateInput = () => props.ctl.gate().input;
+
+  return (
+    <div class="flex flex-col gap-4">
+      <Show when={st().formIssues.length > 0 || issuesOf("format").length > 0}>
+        <p class="rounded border border-danger px-3 py-2 text-[13px] text-danger" role="alert">
+          {tc.step.formatIssues} {issuesOf("format").join(" ")}
+        </p>
+      </Show>
+      <GeneralIssues st={st()} />
+
+      <section class="flex flex-col gap-2" aria-labelledby={`${ID}-mapping`}>
+        <div class="flex flex-wrap items-center gap-2">
+          <h3 id={`${ID}-mapping`} class="mr-auto text-[13px] font-semibold">{tc.step.mapping}</h3>
+          <Button onClick={() => props.ctl.remapByName()} disabled={st().preview?.header == null}>{tc.mapping.byName}</Button>
+          <Button onClick={() => props.ctl.mapByOrderNow()}>{tc.mapping.byOrder}</Button>
+        </div>
+        <Show when={issuesOf("mapping").length > 0}>
+          <ul class="flex flex-col gap-0.5 text-[12px] text-danger" role="alert">
+            <For each={issuesOf("mapping")}>{(m) => <li>{m}</li>}</For>
+          </ul>
+        </Show>
+        <Show when={st().preview}>
+          {(p) => (
+            <CsvPreviewGrid
+              preview={p()}
+              encoding={st().form.encoding}
+              busy={st().previewBusy}
+              dim={st().previewBusy}
+              highlight={st().highlight}
+              headerSlot={(i) => <MappingSelect st={st()} ctl={props.ctl} index={i} dup={dups().has(i)} />}
+            />
+          )}
+        </Show>
+        <Show when={unmapped().length > 0}>
+          <div class="flex flex-col gap-1">
+            <span class="text-xs text-muted">{tc.mapping.unmapped}</span>
+            <ul class="flex flex-col gap-0.5 text-[12px]">
+              <For each={unmapped()}>
+                {(u) => (
+                  <li>
+                    <span class="font-mono">{u.column.name} · {u.column.typeDisplay}</span>
+                    <Show when={u.warn === "notNull"}>
+                      <span class="text-danger"> — {tc.mapping.notNullNoDefault}</span>
+                    </Show>
+                    <Show when={u.warn === null && (u.column.hasDefault || u.column.identity !== "none")}>
+                      <span class="text-muted"> — {tc.mapping.hasDefault}</span>
+                    </Show>
+                  </li>
+                )}
+              </For>
+            </ul>
+          </div>
+        </Show>
+      </section>
+
+      <section class="flex flex-col gap-2" aria-labelledby={`${ID}-options`}>
+        <h3 id={`${ID}-options`} class="text-[13px] font-semibold">{tc.step.options}</h3>
+        <label class="flex items-center gap-1.5 text-[13px]">
+          <input type="checkbox" checked={st().truncate} onChange={(e) => props.ctl.setTruncate(e.currentTarget.checked)} />
+          {tc.options.truncate}
+        </label>
+        <div class="flex flex-col gap-1">
+          <label class="text-xs text-muted" for={`${ID}-lock`}>{tc.options.lockTimeout}</label>
+          <input
+            id={`${ID}-lock`}
+            type="number"
+            min="0"
+            max="600"
+            step="1"
+            class={`${inputClass} w-28`}
+            value={Number.isFinite(st().lockTimeoutSec) ? String(st().lockTimeoutSec) : ""}
+            aria-describedby={`${ID}-lock-hint${lockErr().length > 0 ? ` ${ID}-lock-err` : ""}`}
+            aria-invalid={lockErr().length > 0 ? true : undefined}
+            onInput={(e) => props.ctl.setLockTimeoutSec(e.currentTarget.value.trim() === "" ? Number.NaN : Number(e.currentTarget.value))}
+          />
+          <span id={`${ID}-lock-hint`} class="text-xs text-muted">{tc.options.lockTimeoutHint}</span>
+          <Show when={lockErr().length > 0}>
+            <p id={`${ID}-lock-err`} class="text-[12px] text-danger">{lockErr().join(" ")}</p>
+          </Show>
+        </div>
+      </section>
+
+      <section class="flex flex-col gap-2" aria-labelledby={`${ID}-plan`}>
+        <div class="flex items-center gap-2">
+          <h3 id={`${ID}-plan`} class="text-[13px] font-semibold">{tc.plan.statements}</h3>
+          <Show when={st().plan && st().plan!.errors.length === 0 && !st().planBusy}>
+            <span
+              class="rounded border px-1.5 text-[11px]"
+              classList={{
+                "border-danger text-danger": st().plan?.risk !== "safe",
+                "border-border text-muted": st().plan?.risk === "safe",
+              }}
+              title={tc.plan.risk}
+            >
+              {st().plan?.risk === "safe" ? tc.plan.safe : tc.plan.destructive}
+            </span>
+          </Show>
+        </div>
+        <Show when={st().planBusy}>
+          <p class="text-[12px] text-muted" role="status">{tc.plan.busy}</p>
+        </Show>
+        <ErrorBox error={st().planError} />
+        <Show when={st().plan && st().plan!.statements.length > 0}>
+          <pre
+            class="max-h-[200px] select-text overflow-auto whitespace-pre rounded border border-border bg-panel px-3 py-2 font-mono text-[12px]"
+            classList={{ "opacity-50": st().planBusy }}
+          >
+            {st().plan!.statements.join("\n")}
+          </pre>
+        </Show>
+        <Show when={(st().plan?.notes.length ?? 0) > 0}>
+          <div class="flex flex-col gap-1">
+            <span class="text-xs text-muted">{tc.plan.notes}</span>
+            <ul class="list-disc pl-5 text-[12px] text-warn-text">
+              <For each={st().plan!.notes}>{(n) => <li>{n}</li>}</For>
+            </ul>
+          </div>
+        </Show>
+      </section>
+
+      <section class="flex flex-col gap-2 rounded border border-border px-3 py-2">
+        <label class="flex items-start gap-1.5 text-[13px]">
+          <input
+            type="checkbox"
+            class="mt-0.5"
+            checked={st().checks.insert}
+            onChange={(e) => props.ctl.setCheck("insert", e.currentTarget.checked)}
+          />
+          <span>{tc.gate.insert(baseName(st().path ?? ""), formatBytes(st().preview?.fileSize ?? 0), rel())}</span>
+        </label>
+        <Show when={st().truncate}>
+          <label class="flex items-start gap-1.5 text-[13px] text-danger">
+            <input
+              type="checkbox"
+              class="mt-0.5"
+              checked={st().checks.truncate}
+              onChange={(e) => props.ctl.setCheck("truncate", e.currentTarget.checked)}
+            />
+            <span>{tc.gate.truncate}</span>
+          </label>
+        </Show>
+        <Show when={needsName(gateInput())}>
+          <div class="flex flex-col gap-1">
+            <label class="text-[13px]" for={`${ID}-name`}>{tc.gate.typeName(st().serverName)}</label>
+            <input
+              id={`${ID}-name`}
+              class={`${inputClass} max-w-[320px]`}
+              value={st().checks.typedName}
+              autocomplete="off"
+              spellcheck={false}
+              onInput={(e) => props.ctl.setTypedName(e.currentTarget.value)}
+            />
+          </div>
+        </Show>
+      </section>
     </div>
   );
 }

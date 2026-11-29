@@ -9,7 +9,7 @@ export const tc = {
   title: {
     import: "CSV'den içe aktar",
     export: "CSV'ye aktar",
-    importOf: (rel: string, server: string) => `CSV'den içe aktar — ${rel} (${server})`,
+    importOf: (rel: string, server: string) => (server ? `CSV'den içe aktar — ${rel} (${server})` : `CSV'den içe aktar — ${rel}`),
     exportOf: (rel: string) => `CSV'ye aktar — ${rel}`,
   },
   step: {
@@ -21,6 +21,7 @@ export const tc = {
     options: "Seçenekler",
     back: "Geri",
     next: "İleri",
+    formatIssues: "Biçim ayarlarında hata var; 2. adıma dönüp düzeltin.",
   },
   file: {
     pick: "Dosya seç…",
@@ -81,6 +82,7 @@ export const tc = {
     truncate: "Önce tabloyu boşalt (TRUNCATE)",
     lockTimeout: "Kilit bekleme süresi (sn)",
     lockTimeoutHint: "0 = sınırsız bekle",
+    lockTimeoutRange: "0 ile 600 arasında bir tam sayı girin.",
   },
   plan: {
     busy: "Plan hazırlanıyor…",
@@ -88,6 +90,7 @@ export const tc = {
     safe: "Güvenli",
     destructive: "Yıkıcı",
     notes: "Notlar",
+    risk: "Risk",
   },
   gate: {
     insert: (file: string, size: string, rel: string) => `${file} (${size}) içindeki kayıtlar ${rel} tablosuna eklenecek.`,
@@ -95,11 +98,18 @@ export const tc = {
     typeName: (name: string) => `Onaylamak için sunucu adını yazın: ${name}`,
     start: "İçe aktar",
     startExport: "Dışa aktar",
-    missingPlan: "Plan henüz hazır değil.",
-    missingForm: "Biçim ayarlarında hata var.",
-    missingMapping: "Eşlemede hata var.",
-    missingConfirm: "Onay kutularını işaretleyin.",
-    missingName: "Sunucu adını yazın.",
+    /** `gateReason` metinleri (Task 4 brief sırası; `options`/`noPlan` ek koşullar). */
+    reason: {
+      planBusy: "Plan hazırlanıyor…",
+      planErrors: "Plan hataları var.",
+      options: "Ayarlarda hata var.",
+      mapping: "Eşleme hataları var.",
+      noPlan: "Plan henüz hazır değil.",
+      insert: "Onay kutusunu işaretleyin.",
+      truncate: "Silme onayını işaretleyin.",
+      name: "Sunucu adını yazın.",
+      locked: "Sunucu salt okunur kilitli.",
+    },
     locked: "Sunucu kilitli; içe aktarma kapalı.",
   },
   notes: {

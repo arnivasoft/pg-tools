@@ -23,10 +23,12 @@ function Cell(props: { cell: CsvPreviewCell | undefined }): JSX.Element {
     return c.truncated ? `${v}…` : v;
   };
   return (
-    <td class="max-w-[240px] truncate border-b border-r border-border px-2 py-0.5 font-mono" title={props.cell?.null ? undefined : text()}>
-      <Show when={!props.cell?.null} fallback={<span class="italic text-muted">{tc.preview.nullCell}</span>}>
-        {text()}
-      </Show>
+    <td class="border-b border-r border-border px-2 py-0.5 font-mono" title={props.cell?.null ? undefined : text()}>
+      <div class="max-w-[240px] truncate">
+        <Show when={!props.cell?.null} fallback={<span class="italic text-muted">{tc.preview.nullCell}</span>}>
+          {text()}
+        </Show>
+      </div>
     </td>
   );
 }
