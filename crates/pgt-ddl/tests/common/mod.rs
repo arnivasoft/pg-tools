@@ -166,7 +166,7 @@ pub async fn cleanup_replication(ts: &TestServer, prefix: &str, tags: &[&str]) {
 }
 
 /// Tablespace Docker testlerinin kök dizini (`PGT_TEST_TS_ROOT`; sunucu kapsayıcısı içindeki, `postgres` kullanıcısına
-/// ait boş alt dizinleri `ts1`…`ts8` barındırır — `scripts/test-matrix.ps1` hazırlar). Tanımlı değilse `None`: tablespace
+/// ait boş alt dizinleri `ts1`…`ts9` barındırır (ts9: pgt-catalog deps testi) — `scripts/test-matrix.ps1` hazırlar). Tanımlı değilse `None`: tablespace
 /// testleri atlanır (başarısız sayılmaz). Her test kendi alt dizinini kullanır; aynı dizin iki testte paylaşılmaz.
 pub fn ts_root() -> Option<String> {
     let v = std::env::var("PGT_TEST_TS_ROOT").ok().filter(|v| !v.is_empty());

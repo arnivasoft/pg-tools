@@ -207,6 +207,8 @@ pub(crate) struct StepRow {
     pub key: Key,
     pub code: String,
     pub keep: bool,
+    /// Yaprak: listelenir ama genişletilmez (kolon default'u düşer, kolonun kendisi düşmez).
+    pub leaf: bool,
 }
 
 /// Gezinmede bulunan nesne; `depth` başlangıçtan uzaklıktır.
@@ -230,12 +232,15 @@ pub(crate) struct Walk {
 }
 
 /// Düzey düzey (BFS) gezinir; her düzey için `step` bir kez çağrılır. Bellek içi grafla sınanabilsin diye saftır.
+/// Yaprak satır `found`'a girer ama sınıra girmez; aynı nesne sonra yaprak olmayan bir satırla gelirse genişletilir
+/// (yeni satır eklenmez).
 pub(crate) async fn walk<F, Fut>(start: Key, max_depth: u16, max_rows: usize, mut step: F) -> Result<Walk>
 where
     F: FnMut(Vec<Key>) -> Fut,
     Fut: std::future::Future<Output = Result<Vec<StepRow>>>,
 {
-    let mut seen = std::collections::HashSet::from([start]);
+    // Değer: nesne genişletildi mi (yaprak olarak bulunanlar `false`).
+    let mut seen: HashMap<Key, bool> = HashMap::from([(start, true)]);
     let mut frontier = vec![start];
     let mut found: Vec<Found> = Vec::new();
     let mut depth: u16 = 0;
@@ -248,19 +253,43 @@ where
         rows.sort_by(|a, b| a.key.cmp(&b.key).then_with(|| a.code.cmp(&b.code)));
         let mut next = Vec::new();
         for r in rows {
-            if !seen.insert(r.key) {
-                continue;
+            match seen.get(&r.key) {
+                Some(true) => continue,
+                Some(false) => {
+                    if !r.leaf {
+                        seen.insert(r.key, true);
+                        next.push(r.key);
+                    }
+                    continue;
+                }
+                None => {}
             }
             if found.len() == max_rows {
                 // Erken dönüşte `frontier_left` bilerek `true`: işlenmemiş nesne kaldı.
                 return Ok(Walk { found, rows_cut: true, frontier_left: true, steps });
             }
+            seen.insert(r.key, !r.leaf);
+            if !r.leaf {
+                next.push(r.key);
+            }
             found.push(Found { key: r.key, src: Src::Depend, code: r.code, keep: r.keep, depth });
-            next.push(r.key);
         }
         frontier = next;
     }
     Ok(Walk { found, rows_cut: false, frontier_left: !frontier.is_empty(), steps })
+}
+
+/// Tekilleştirme (sıra korunur, ilk satır kalır): `pg_depend` satırları anahtara, `pg_shdepend` satırları
+/// (anahtar, kod) çiftine göre. Böylece aynı rol hem sahip hem yetki olarak iki satır görünebilir.
+pub(crate) fn dedup(rows: impl IntoIterator<Item = Found>) -> Vec<Found> {
+    let mut by_key = HashSet::new();
+    let mut by_code = HashSet::new();
+    rows.into_iter()
+        .filter(|f| match f.src {
+            Src::Depend => by_key.insert(f.key),
+            Src::Shdepend => by_code.insert((f.key, f.code.clone())),
+        })
+        .collect()
 }
 
 /// Başka veritabanlarındaki bağımlılıklar için veritabanı başına tek özet satırı (spec §2.4).
@@ -305,7 +334,11 @@ pub fn catalog_oids() -> &'static [(u32, &'static str)] {
 // ---- SQL ----
 
 static DEPENDENCIES: VersionedSql = VersionedSql(&[(10, include_str!("sql/deps_dependencies.sql"))]);
-static DEPENDENTS_STEP: VersionedSql = VersionedSql(&[(10, include_str!("sql/deps_dependents_step.sql"))]);
+/// PG 12+ varyantı üretilmiş kolonun default'unu yaprak saymaz (`attgenerated`; PG 10–11'de üretilmiş kolon yok).
+static DEPENDENTS_STEP: VersionedSql = VersionedSql(&[
+    (10, include_str!("sql/deps_dependents_step.pg10.sql")),
+    (12, include_str!("sql/deps_dependents_step.sql")),
+]);
 static SHARED_DEPENDENTS: VersionedSql = VersionedSql(&[(10, include_str!("sql/deps_shared_dependents.sql"))]);
 const RESOLVE_PG10: &str = include_str!("sql/deps_resolve.pg10.sql");
 const RESOLVE_PG11: &str = include_str!("sql/deps_resolve.sql");
@@ -461,17 +494,11 @@ impl Catalog {
         self.deps_exists(server, conn, key).await?;
         let rows = query(&self.mgr, server, conn, &DEPENDENCIES, p![key.class, key.oid, key.sub]).await?;
         let mut truncated = rows.len() > DEPENDENCIES_LIMIT;
-        let mut seen = HashSet::new();
-        let mut found = Vec::new();
-        // Sorgu belirlenimci sıralıdır (`'d'` önce): anahtar başına ilk satır tutulur.
-        for r in rows.iter().take(DEPENDENCIES_LIMIT) {
-            let key = key_of(r);
-            if !seen.insert(key) {
-                continue;
-            }
+        // Sorgu zaten tekilleştirir ve belirlenimci sıralıdır (`'d'` önce); `dedup` savunma amaçlıdır.
+        let mut found = dedup(rows.iter().take(DEPENDENCIES_LIMIT).map(|r| {
             let src = if lossy(r, "src") == "s" { Src::Shdepend } else { Src::Depend };
-            found.push(Found { key, src, code: lossy(r, "code"), keep: r.get::<_, bool>("keep"), depth: 1 });
-        }
+            Found { key: key_of(r), src, code: lossy(r, "code"), keep: r.get::<_, bool>("keep"), depth: 1 }
+        }));
         truncated |= found.len() > MAX_ROWS;
         found.truncate(MAX_ROWS);
         let mut out = self.deps_resolve(server, conn, major, &found).await?;
@@ -509,7 +536,12 @@ impl Catalog {
                         }
                         Ok(rows
                             .iter()
-                            .map(|r| StepRow { key: key_of(r), code: lossy(r, "code"), keep: r.get::<_, bool>("keep") })
+                            .map(|r| StepRow {
+                                key: key_of(r),
+                                code: lossy(r, "code"),
+                                keep: r.get::<_, bool>("keep"),
+                                leaf: r.get::<_, bool>("leaf"),
+                            })
                             .collect())
                     }
                 })
@@ -520,15 +552,17 @@ impl Catalog {
             DepTarget::Shared { .. } => {
                 let rows = query(&self.mgr, server, conn, &SHARED_DEPENDENTS, p![key.class, key.oid]).await?;
                 let mut truncated = rows.len() > STEP_LIMIT;
-                let mut found = Vec::new();
+                let mut local = Vec::new();
                 let mut others = Vec::new();
                 for r in rows.iter().take(STEP_LIMIT) {
                     if r.get::<_, bool>("local") {
-                        found.push(Found { key: key_of(r), src: Src::Shdepend, code: lossy(r, "code"), keep: false, depth: 1 });
+                        local.push(Found { key: key_of(r), src: Src::Shdepend, code: lossy(r, "code"), keep: false, depth: 1 });
                     } else {
                         others.push(lossy_opt(r, "datname"));
                     }
                 }
+                // Bölümlü tablo tablespace'te hem `pg_shdepend` hem `reltablespace` ile gelebilir: (anahtar, kod) başına bir satır.
+                let mut found = dedup(local);
                 truncated |= found.len() > MAX_ROWS;
                 found.truncate(MAX_ROWS);
                 let mut out = self.deps_resolve(server, conn, major, &found).await?;
@@ -704,7 +738,8 @@ mod tests {
             let mut rows: Vec<StepRow> = keys
                 .iter()
                 .flat_map(|key| g.get(key).cloned().unwrap_or_default())
-                .map(|(key, c)| StepRow { key, code: c.into(), keep: false })
+                // Test grafında `"leaf"` kodu yaprak kenarı demektir.
+                .map(|(key, c)| StepRow { key, code: c.into(), keep: false, leaf: c == "leaf" })
                 .collect();
             if rev {
                 rows.reverse();
@@ -776,6 +811,65 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn walk_leaf_is_listed_but_not_expanded() {
+        // 1 → 2 yaprak (kolon default'u), 2 → 3: 3 gelmemeli.
+        let mut g = graph(&[(2, 3)]);
+        g.entry(kk(1)).or_default().push((kk(2), "leaf"));
+        let (w, calls) = run(&g, 1, MAX_DEPTH, 100, false).await;
+        assert_eq!(depths(&w), vec![(2, 1)]);
+        assert!(!w.frontier_left && !w.rows_cut);
+        assert_eq!((w.steps, calls), (1, 1), "yaprak sınıra girmemeli");
+    }
+
+    #[tokio::test]
+    async fn walk_leaf_upgraded_by_later_real_edge() {
+        // 1 → 2 yaprak, 1 → 4 → 2 gerçek: 2 bir kez listelenir (derinlik 1) ama genişletilir, 3 derinlik 3'te gelir.
+        let mut g = graph(&[(1, 4), (4, 2), (2, 3)]);
+        g.entry(kk(1)).or_default().push((kk(2), "leaf"));
+        let (w, _) = run(&g, 1, MAX_DEPTH, 100, false).await;
+        assert_eq!(depths(&w), vec![(2, 1), (4, 1), (3, 3)]);
+        // Aynı düzeyde hem yaprak hem gerçek satır: tek satır, genişletilir.
+        let mut g = graph(&[(1, 2), (2, 3)]);
+        g.entry(kk(1)).or_default().push((kk(2), "leaf"));
+        for rev in [false, true] {
+            let (w, _) = run(&g, 1, MAX_DEPTH, 100, rev).await;
+            assert_eq!(depths(&w), vec![(2, 1), (3, 2)], "rev={rev}");
+        }
+    }
+
+    #[test]
+    fn dedup_rules() {
+        let f = |src, oid, code: &str| Found { key: kk(oid), src, code: code.into(), keep: false, depth: 1 };
+        let rows = vec![
+            f(Src::Depend, 1, "n"),
+            f(Src::Depend, 1, "a"),
+            f(Src::Shdepend, 2, "o"),
+            f(Src::Shdepend, 2, "a"),
+            f(Src::Shdepend, 2, "o"),
+            f(Src::Depend, 3, "n"),
+        ];
+        let got: Vec<(u32, String)> = dedup(rows).into_iter().map(|x| (x.key.oid, x.code)).collect();
+        let want: Vec<(u32, String)> = [(1, "n"), (2, "o"), (2, "a"), (3, "n")].iter().map(|(o, c)| (*o, (*c).to_string())).collect();
+        assert_eq!(got, want);
+    }
+
+    #[test]
+    fn step_sql_per_version() {
+        let pg10 = DEPENDENTS_STEP.pick(PgVersion(100_000));
+        let pg11 = DEPENDENTS_STEP.pick(PgVersion(110_000));
+        let pg12 = DEPENDENTS_STEP.pick(PgVersion(120_000));
+        assert_eq!(pg10, pg11);
+        assert!(!pg10.contains("attgenerated") && pg12.contains("attgenerated"));
+        assert_eq!(DEPENDENTS_STEP.pick(PgVersion(180_000)), pg12);
+        for sql in [pg10, pg12, DEPENDENCIES.0[0].1] {
+            assert!(sql.contains("GROUP BY") && sql.contains("bool_or("), "tekilleştirme sorguda");
+        }
+        for sql in [pg10, pg12] {
+            assert!(sql.contains("bool_and(s.leaf) AS leaf") && sql.contains("LIMIT 20001"));
+        }
+    }
+
+    #[tokio::test]
     async fn walk_propagates_step_error() {
         let r = walk(kk(1), 5, 10, |_| async { Err::<Vec<StepRow>, _>(Error::Invalid("x".into())) }).await;
         assert!(matches!(r, Err(Error::Invalid(_))));
@@ -841,7 +935,7 @@ mod tests {
 
     #[test]
     fn pin_rows_filtered_everywhere() {
-        for sql in [DEPENDENCIES.0[0].1, DEPENDENTS_STEP.0[0].1, SHARED_DEPENDENTS.0[0].1] {
+        for sql in [DEPENDENCIES.0[0].1, DEPENDENTS_STEP.0[0].1, DEPENDENTS_STEP.0[1].1, SHARED_DEPENDENTS.0[0].1] {
             assert!(sql.contains("deptype <> 'p'"));
         }
         // bağımlılıklar hem pg_depend hem pg_shdepend'de süzer

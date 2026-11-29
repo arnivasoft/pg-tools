@@ -361,6 +361,173 @@ async fn generated_column_depends_on_source_column() {
     }
 }
 
+/// `relname`'in `attname` kolonu var mı (silinmemiş).
+async fn column_exists(db: &tokio_postgres::Client, rel: &str, att: &str) -> bool {
+    let sql = "SELECT EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid = $1::text::regclass AND attname = $2 AND NOT attisdropped)";
+    db.query_one(sql, &[&rel, &att]).await.unwrap().get(0)
+}
+
+async fn relation_exists(db: &tokio_postgres::Client, rel: &str) -> bool {
+    db.query_one("SELECT to_regclass($1::text) IS NOT NULL", &[&rel]).await.unwrap().get(0)
+}
+
+#[tokio::test]
+async fn sequence_cascade_stops_at_column_default() {
+    for fx in deps_fixtures().await {
+        let c = ctx(&fx).await;
+        let seq = c.node(&c.schema, Coll::Sequences, "base_id_seq").await;
+        let r = c.dents(&seq, true).await;
+        assert_eq!(row(&r, "dep_a.base.id").type_label, "table column");
+        for gone in ["dep_a.v1", "dep_a.v2"] {
+            assert!(!has(&r, gone), "{gone} listelenmemeli: {:?}", idents(&r));
+        }
+        assert_eq!(count_prefix(&r, "base_pkey "), 0, "{:?}", idents(&r));
+        assert!(!has(&r, "dep_a.base_pkey"), "{:?}", idents(&r));
+        assert_eq!(count_prefix(&r, "child_base_id_fkey "), 0, "{:?}", idents(&r));
+        assert!(!r.truncated);
+
+        // PostgreSQL'in kendisi de yalnız default'u siler: ayrı bir tabloda gerçekten düşürülür.
+        let db = admin_client(&fx.ts, DB).await;
+        db.batch_execute(
+            "DROP TABLE IF EXISTS dep_a.seq_probe CASCADE;
+             CREATE TABLE dep_a.seq_probe (id serial PRIMARY KEY);
+             CREATE VIEW dep_a.seq_probe_v AS SELECT id FROM dep_a.seq_probe;",
+        )
+        .await
+        .unwrap();
+        let seq = c.node(&c.schema, Coll::Sequences, "seq_probe_id_seq").await;
+        let r = c.dents(&seq, true).await;
+        // PG 10'da sequence'ın iç (gizli) satır tipi de listelenir; görünür satır yalnız kolondur.
+        let shown: Vec<_> = r.rows.iter().filter(|x| !x.hidden).map(|x| (x.type_label.as_str(), x.identity.as_str())).collect();
+        assert_eq!(shown, [("table column", "dep_a.seq_probe.id")], "{:?}", r.rows);
+        db.batch_execute("DROP SEQUENCE dep_a.seq_probe_id_seq CASCADE").await.unwrap();
+        assert!(column_exists(&db, "dep_a.seq_probe", "id").await);
+        assert!(relation_exists(&db, "dep_a.seq_probe_v").await, "görünüm düşmemeli");
+        assert!(relation_exists(&db, "dep_a.seq_probe_pkey").await, "PK düşmemeli");
+        let has_default: bool = db
+            .query_one("SELECT EXISTS (SELECT 1 FROM pg_attrdef WHERE adrelid = 'dep_a.seq_probe'::regclass)", &[])
+            .await
+            .unwrap()
+            .get(0);
+        assert!(!has_default, "default düşmeli");
+        db.batch_execute("DROP TABLE dep_a.seq_probe CASCADE").await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn function_default_cascade_stops_at_column() {
+    for fx in deps_fixtures().await {
+        let c = ctx(&fx).await;
+        let f = c.node(&c.schema, Coll::Functions, "f_default()").await;
+        let r = c.dents(&f, true).await;
+        assert_eq!(row(&r, "dep_a.uses_fn.v").depth, 1);
+        assert!(!has(&r, "dep_a.uses_fn_view"), "zincir kolonda durmalı: {:?}", idents(&r));
+        assert!(r.rows.iter().all(|x| x.depth == 1), "{:?}", idents(&r));
+        assert!(!r.truncated);
+    }
+}
+
+#[tokio::test]
+async fn generated_column_cascade_and_dependencies() {
+    for fx in deps_fixtures().await {
+        let c = ctx(&fx).await;
+        if c.major < 12 {
+            continue;
+        }
+        let r = c.dents(&c.column("gen", "a").await, true).await;
+        assert_eq!(row(&r, "dep_a.gen.b").type_label, "table column");
+        // M3: kolon hedefinde aynı tablonun başka kolonu görünür.
+        let r = c.deps(&c.column("gen", "b").await).await;
+        assert_eq!(row(&r, "dep_a.gen.a").type_label, "table column");
+        assert!(!has(&r, "dep_a.gen.b"), "kolon kendine bağımlı görünmemeli: {:?}", idents(&r));
+
+        // PostgreSQL gerçeği: kaynak kolon düşünce üretilmiş kolon (ve ona dayanan görünüm) da düşer.
+        let db = admin_client(&fx.ts, DB).await;
+        db.batch_execute(
+            "DROP TABLE IF EXISTS dep_a.gen_probe CASCADE;
+             CREATE TABLE dep_a.gen_probe (a int, b int GENERATED ALWAYS AS (a * 2) STORED);
+             CREATE VIEW dep_a.gen_probe_v AS SELECT b FROM dep_a.gen_probe;",
+        )
+        .await
+        .unwrap();
+        // Kaynak kolona hangi kayıt bağlı (bilgi amaçlı): matriste PG 12–14 `pg_class:2:a` (kolon → kolon),
+        // PG 15–18 `pg_attrdef:0:n` (attrdef → kolon; Ruling 4 istisnası bu yüzden gerekli).
+        let shape: Vec<String> = db
+            .query(
+                "SELECT d.classid::regclass::text || ':' || d.objsubid || ':' || d.deptype::text FROM pg_depend d
+                 WHERE d.refclassid = 1259 AND d.refobjid = 'dep_a.gen_probe'::regclass AND d.refobjsubid = 1
+                 ORDER BY 1",
+                &[],
+            )
+            .await
+            .unwrap()
+            .iter()
+            .map(|x| x.get(0))
+            .collect();
+        eprintln!("PGT_GEN_SHAPE pg{} {:?}", c.major, shape);
+        let r = c.dents(&c.column("gen_probe", "a").await, true).await;
+        assert!(has(&r, "dep_a.gen_probe.b") && has(&r, "dep_a.gen_probe_v"), "{:?}", idents(&r));
+        db.batch_execute("ALTER TABLE dep_a.gen_probe DROP COLUMN a CASCADE").await.unwrap();
+        assert!(!column_exists(&db, "dep_a.gen_probe", "b").await, "üretilmiş kolon düşmeli");
+        assert!(!relation_exists(&db, "dep_a.gen_probe_v").await, "görünüm düşmeli");
+        db.batch_execute("DROP TABLE dep_a.gen_probe CASCADE").await.unwrap();
+    }
+}
+
+/// `PGT_TEST_TS_ROOT` (bkz. `pgt-ddl/tests/common/mod.rs` `ts_root`); yoksa tablespace testi atlanır.
+fn ts_root() -> Option<String> {
+    let v = std::env::var("PGT_TEST_TS_ROOT").ok().filter(|v| !v.is_empty());
+    if v.is_none() {
+        eprintln!("PGT_TEST_TS_ROOT tanımlı değil, tablespace testi atlanıyor");
+    }
+    v
+}
+
+#[tokio::test]
+async fn tablespace_dependents_listed_once() {
+    let Some(root) = ts_root() else { return };
+    for fx in deps_fixtures().await {
+        let admin = admin_client(&fx.ts, &fx.ts.config.maintenance_db).await;
+        let major = fx.major().await;
+        admin.batch_execute("DROP TABLE IF EXISTS public.pgt_dep_ts_tbl, public.pgt_dep_ts_part").await.unwrap();
+        admin.batch_execute("DROP TABLESPACE IF EXISTS pgt_dep_ts").await.unwrap();
+        // ts9 bu teste ayrılmıştır (ts1…ts8 pgt-ddl testlerinde).
+        admin.batch_execute(&format!("CREATE TABLESPACE pgt_dep_ts LOCATION '{root}/ts9'")).await.unwrap();
+        admin.batch_execute("CREATE TABLE public.pgt_dep_ts_tbl (i int) TABLESPACE pgt_dep_ts").await.unwrap();
+        if major >= 12 {
+            // Bölümlü tablo depolamasızdır; bazı sürümler onu `pg_shdepend` ile de kaydeder (çift satır adayı).
+            admin.batch_execute("CREATE TABLE public.pgt_dep_ts_part (i int) PARTITION BY RANGE (i) TABLESPACE pgt_dep_ts").await.unwrap();
+        }
+        let ts = fx.child_of(&fx.server_id(), Coll::Tablespaces, "pgt_dep_ts").await;
+        let r = fx.catalog.dependents(&ts, false).await;
+        admin.batch_execute("DROP TABLE IF EXISTS public.pgt_dep_ts_tbl, public.pgt_dep_ts_part").await.unwrap();
+        admin.batch_execute("DROP TABLESPACE pgt_dep_ts").await.unwrap();
+        let r = r.unwrap();
+        let mut want = vec!["public.pgt_dep_ts_tbl"];
+        if major >= 12 {
+            want.push("public.pgt_dep_ts_part");
+        }
+        for name in want {
+            let n = r.rows.iter().filter(|x| x.identity == name).count();
+            assert_eq!(n, 1, "{name} bir kez görünmeli: {:?}", idents(&r));
+            assert_eq!(row(&r, name).deptype, DepType::Tablespace);
+        }
+    }
+}
+
+#[tokio::test]
+async fn extension_member_language() {
+    for fx in deps_fixtures().await {
+        let c = ctx(&fx).await;
+        let ext = c.node(&c.db, Coll::Extensions, "plpgsql").await;
+        let r = c.dents(&ext, false).await;
+        let lang = r.rows.iter().find(|x| x.type_label == "language" && x.identity == "plpgsql");
+        let lang = lang.unwrap_or_else(|| panic!("language plpgsql yok: {:?}", idents(&r)));
+        assert_eq!(lang.deptype, DepType::Extension);
+        assert!(lang.hit.is_none());
+    }
+}
+
 #[tokio::test]
 async fn deleted_object_is_not_found() {
     for fx in deps_fixtures().await {

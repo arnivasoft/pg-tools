@@ -62,9 +62,9 @@ try {
         }
         if (-not $ready) { throw "$name hazır olmadı" }
     }
-    # Tablespace testleri: her kapsayıcıda `postgres` kullanıcısına ait boş ts1…ts8 dizinleri (her test kendi dizinini kullanır).
+    # Tablespace testleri: her kapsayıcıda `postgres` kullanıcısına ait boş ts1…ts9 dizinleri (her test kendi dizinini kullanır; ts9: pgt-catalog deps).
     foreach ($name in $names) {
-        docker exec $name sh -c "mkdir -p $tsRoot/ts1 $tsRoot/ts2 $tsRoot/ts3 $tsRoot/ts4 $tsRoot/ts5 $tsRoot/ts6 $tsRoot/ts7 $tsRoot/ts8 && chown -R postgres:postgres $tsRoot" | Out-Null
+        docker exec $name sh -c "mkdir -p $tsRoot/ts1 $tsRoot/ts2 $tsRoot/ts3 $tsRoot/ts4 $tsRoot/ts5 $tsRoot/ts6 $tsRoot/ts7 $tsRoot/ts8 $tsRoot/ts9 && chown -R postgres:postgres $tsRoot" | Out-Null
         if ($LASTEXITCODE -ne 0) { throw "$name tablespace dizinleri hazırlanamadı" }
     }
     # Resmi imaj ilk başlatmada geçici bir sunucu açıp kapatır; kalıcı sunucunun ayağa kalkması için kısa bekleme.

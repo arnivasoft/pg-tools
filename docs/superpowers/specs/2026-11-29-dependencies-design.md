@@ -304,3 +304,12 @@ Plan 41 (arka uç) `crates/pgt-catalog/src/deps.rs` içinde uygulandı. Spec tas
 - **Takip adayı:** aramanın bölüm parçası bölüm indekslerini de `partition` olarak etiketler (aramada değiştirilmedi).
 - **Matris:** PG 10–18 (9 sürüm) yeşil; deps entegrasyon testleri 16/16. SQL'de düzeltme gerekmedi.
 - **§4 performans ölçümü:** CASCADE ayrıca ölçülmedi (tüm deps test ikilisi 9 sunucuda yaklaşık 20 sn). Ölçüm Plan 42 smoke'unda yapılacak.
+
+Son inceleme düzeltmeleri:
+
+- **Kolon default'u yaprak (I1):** adım sorgusu `leaf` döndürür. `pg_attrdef`'ten kolona çevrilen satır yapraktır: listelenir ama CASCADE'de genişletilmez (`DROP SEQUENCE … CASCADE` yalnız default'u siler; kolona dayanan PK/FK/görünüm listelenmez). PG 12+ varyantı üretilmiş kolonun (`attgenerated <> ''`) default'unu yaprak saymaz. Matriste doğrulandı: PG 12–14 üretilmiş kolonun kaynak bağımlılığını kolonun kendisine yazar (`pg_class` kolon → kolon, `a`); PG 15–18 attrdef'e yazar (`pg_attrdef` → kolon, `n`). İki durumda da üretilmiş kolon genişletilir ve `DROP COLUMN … CASCADE` gerçekten üretilmiş kolonu ve ona dayanan görünümü düşürür. Aynı nesne önce yaprak, sonra gerçek bir bağımlılıkla gelirse yeni satır eklenmeden genişletilir.
+- **Adım tekilleştirmesi (I2):** adım ve bağımlılık sorguları çeviri ve kendi-satır süzgecinden sonra `GROUP BY classid, objid, objsubid` ile tekilleştirir (`min(code)`, `bool_or(keep)`, `bool_and(leaf)`); `LIMIT` tekil satırlara uygulanır. Görünümün `_RETURN` kuralının kolon başına satırları sınırı yemez.
+- **Üretilmiş kolon kaynağı (M3):** kolon hedefinde kendi-satır süzgeci yalnız tablonun kendisini ve hedef kolonu atar; aynı tablonun başka kolonu (`gen.b` → `gen.a`) görünür.
+- **Tablespace çift satırı (M4):** paylaşılan nesnenin yerel satırları `(anahtar, kod)` başına bir kez listelenir (bölümlü tablo hem `pg_shdepend` hem `reltablespace` ile gelebilir). Tablespace testi `PGT_TEST_TS_ROOT/ts9` kullanır; eklenti üyesi (`language plpgsql`, `Extension`) testi eklendi.
+- **Paylaşılan çoklu türler (M6):** `dependencies`'te `pg_depend` satırları anahtara, `pg_shdepend` satırları `(anahtar, kod)` çiftine göre tekilleşir; aynı rol sahip ve yetki olarak iki satır görünebilir (dependents ile tutarlı).
+- **PG 10–13 yarışı (M5):** PG < 14'te `pg_identify_object` silinmiş nesnede hata verir; adım ile çözüm arasında nesne düşerse kullanıcı sorgu hatası görür (geçici; yeniden yükleme düzeltir). PG 14+'ta satır atlanır.
