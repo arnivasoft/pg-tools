@@ -684,3 +684,14 @@ Tauri katmanı `src-tauri/src/csv.rs` içinde test edilir (`error_codes_match_sp
   - `git diff main --stat -- src/ ':!src/ipc/bindings'` boştur.
 
 Elle kontrol: `docs/smoke-test.md` "CSV içe/dışa aktarma arka ucu (Plan 33a)". GUI maddeleri Plan 33b'dedir.
+
+## CSV içe/dışa aktarma ön yüz testleri (Plan 33b)
+
+Hepsi vitest'tir (`npm run test`), Docker gerektirmez; bileşen DOM testi yoktur (jsdom/happy-dom yok), GUI davranışı `docs/smoke-test.md` "CSV içe/dışa aktarma (Plan 33b)" bölümündedir. Sözleşme: spec `2026-11-28-csv-import-export-design.md` §13 ve §14.
+
+- **Model dosyaları (saf, Solid içe aktarmaz):** `src/features/csv/csv-format-model.test.ts` (Rust `validate_format` aynası, ileti ve öncelik sırası, `\`/`.` ayırıcı, NULL kuralları, `validateExport` BOM kuralı), `csv-mapping-model.test.ts`, `csv-gate-model.test.ts` (`canStart`, `startFlags`, `gateKey`, gerekçe sırası), `csv-result-model.test.ts` (içe/dışa aktarma sonuç görünümleri, hatalı kayıt paneli, geç iptal metni), `csv-live.test.ts`, `csv-format-text.test.ts`, `csv-commands.test.ts` (IPC bağımsız değişken adları), `csv-memory.test.ts`.
+- **Denetleyiciler (Solid sinyalli; dosya başında `vi.mock("solid-js", …)` ve sahte zamanlayıcı):** `csv-import-controller.test.ts` (açılış, `pickFile` ve öneri, 200 ms gecikmeli önizleme ve nesil sayacı, eşleme kurulumu, 150 ms plan, onay sıfırlama, her başlatmada yeni `jobId`, `not_connected` yeniden denemesi, `file_changed` / `plan_changed`, ön iptal, kapatma sorusu, `dispose`) ve `csv-export-controller.test.ts`.
+- **Ortak eşleme vakaları:** `csv-mapping-model.test.ts` `crates/pgt-csv/tests/fixtures/mapping_cases.json` dosyasını **kopyalamadan** (`?raw` içe aktarımı; `@types/node` yoktur) okur ve 13 vakanın hepsini `autoMapByName` / `mapByOrder` ile Rust `mapping.rs`'in beklentileriyle karşılaştırır; vaka sayısı 13'ten azsa başarısızdır. Fikstürü değiştiren Rust PR'ı vitest'i de çalıştırmalıdır.
+- **Eşlik testleri (kopyalanan yardımcılar özgünlerine bağlıdır; rolldown parça düzeni nedeniyle kopyadırlar, spec §14.2):** `csv-file-name.test.ts` ↔ `src/features/query/export.ts` (`defaultFileName` / `sanitizeFileBase`; aynı tablo girdi/çıktıları ve 10+ girdide çıktı eşitliği), `csv-visible.test.ts` ↔ `src/features/data/data-apply-model.ts` (`visibleControls`). Özgün modüller yalnız test dosyasından içe aktarılır.
+- **Menü ve yönlendirme (ana paket):** `src/features/explorer/actions.test.ts` (tablo, sistem dışı, bölüm altında da; kilitte içe aktarma kapalı, dışa aktarma açık; görünüm / MV / yabancı tablo / sistem tablosunda yok), `menu-labels.test.ts`, `src/features/backup/job-route.test.ts` (`routeJob`: tam olarak bir diyalog açık), `src/features/search/search-reveal.test.ts` (telafi A: taşınan 6 `reveal` testi + `ROOT === ""` sabitlemesi).
+- **Paket:** `npm run bundle:check` (tavanlar 124,734 / 152,407; `__vite__mapDeps` 44) ve spec §14.2'deki kapanış grep'leri.
