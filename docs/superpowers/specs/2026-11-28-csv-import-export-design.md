@@ -614,3 +614,39 @@ Bu bölüm Plan 33a uygulandıkça doldurulur (tam yapı Task 10'dadır). Gönde
   - **Özet:** `bytes` yazılan bayttır (BOM dahil) ve başarıda dosya boyuna eşittir. `outputPath` yalnız `success`'te doludur. 42501 → `HINT_EXPORT_SELECT`; 22P05 → `HINT_EXPORT_ENCODING`. Bayraksız 57014 ipucusuz `failed` olur (B8).
   - **Docker (PG 10–18):** gidiş-dönüş fikstürü (12 tip, `float8` uç değerleri ve 15 haneyi aşan değerler, CR/LF/CRLF/`\.`/bidi/`'`/`''`, tümü NULL satır) ve 12 seçenek temsilcisi iki yönlü `EXCEPT ALL` ile eşittir. `float8` metin gösterimi de eşittir (`-0` dahil; PG 10–11'de `extra_float_digits = 3` sayesinde). WIN1254 baytları `F0 FC FE DD FD` olur. LATIN5'te `€` 22P05 verir; `.tmp` ve hedef kalmaz. Dosyada kayıt sonu `\n`'dir, `\r\n` yalnız tırnaklı veridedir, NULL boş ve tırnaksız, `''` → `""` olur. `ONLY` çocuk satırlarını dışlar; bölümlü tablo tüm bölümleri verir. Üretilmiş kolon (12+, 18'de `VIRTUAL` dahil) dışa aktarılır. 2 M satırda ilk `progress`'te iptal: `cancelled`, `.tmp` yok, var olan hedef aynı, oturum kalmaz. İş sırasında `pg_stat_activity`'de tek `pg-tools csv` oturumu görünür.
   - **Test yardımcıları:** `Fx`, `manager`, `RecSink` (+ `on_first_progress` kancası), oturum ve rol yardımcıları ile içe aktarma isteği yardımcıları `tests/common/mod.rs`'e taşındı. `tests/import.rs` ve `tests/export.rs` bunları paylaşır.
+- **Task 9 — ek Docker matrisi (`tests/matrix_extra.rs`, `tests/logging.rs`; PG 10–18).**
+  - **INSERT yetkisiz rol sunucuya gitmez (spec §8 sapması).**
+    - `load_source` kolonları rolün `INSERT` yetkisine göre `insertable = false` yükler; doğrulayıcı eşlenen kolonda `MAPPING_NO_PRIVILEGE_MSG` verir.
+    - Bu yüzden tablo yetkisi olmayan rolde `csv_import_start` bağlantı açmadan `invalid_request` (`detail = mapping[0]`) komut hatası döner; 42501 + `HINT_42501` gelmez. Bu daha erken bir kapıdır; kod değişmedi.
+    - Sunucu 42501'i (Copy evresi, `HINT_42501`) Docker'da şöyle sabitlendi: eşlenmemiş `serial` kolonunun sequence'ında `USAGE` olmayan rol. COPY `nextval`'da reddedilir, hatalı kayıt bulunur, tablo boş kalır.
+    - TRUNCATE yetkisiz (INSERT'li) rol: plan notu `NOTE_NO_TRUNCATE_PRIV`; Truncate evresinde 42501 + `HINT_42501`; tablo değişmez. Aynı rol TRUNCATE'siz yükleyebilir.
+  - **RLS:** sahip olmayan rol, `USING (true) WITH CHECK (true)` politikası. Sonuç: `rlsActive`, plan notu `NOTE_RLS`, COPY açılışında 0A000 + `HINT_RLS`, tablo boş.
+  - **Kilit:** yönetici `ACCESS SHARE` tutarken TRUNCATE'li iş (`lockTimeoutMs = 500`) Truncate evresinde 55P03 + `HINT_55P03` ile 5 s'den kısa sürede biter. Kilit bırakılınca aynı istek başarılıdır.
+  - **Salt okunur veritabanı varsayılanı:**
+    - `ALTER DATABASE … SET default_transaction_read_only = on` yalnız test veritabanına yazılır. Yeni oturumda INSERT'in 25006 verdiği doğrulanır.
+    - `Transfer` oturumunun `-c default_transaction_read_only=off` başlangıç seçeneği bu varsayılanı ezer; içe aktarma başarılıdır. 25006 ipucu yalnız saf testtedir.
+  - **Kodlama:**
+    - LATIN1 `çöü` ve WIN1254 `ğüşıöçİĞŞ` doğru metne dönüşür.
+    - WIN1254 dosyası + UTF8 → 22021 + `HINT_ENCODING`, tablo boş.
+    - WIN1252'de tanımsız 0x81 (çözücü tablosunda `None`) → PG dönüşümü **22P05** + `HINT_ENCODING`, tablo boş (PG 10–18 aynı).
+  - **`\.` satırları:** PG 10–18'in hepsinde 4 satır yüklenir; değerler `\.` dizgesidir. Denenen iki dosya:
+    - K = 1: `a`, `\.`, `b`, son satırda satır sonsuz `\.`.
+    - K = 2: tek seçili kolonda `\.`.
+  - **Hedef türleri:** bölümlü tabloya yönlendirme doğru bölüme yazar. Bölüme doğrudan yüklemede aralık dışı satır **23514** (bölüm kısıtı) + `HINT_23514` verir; hatalı kayıt (`record 2`, `line 3`) bulunur; tablo boş kalır.
+  - **Karşılaştırmalı bölücü (§9.2 riski kapandı):**
+    - İki zor fikstür kullanıldı. Fikstür 1: `,` / `"` / `'` kaçış. Fikstür 2: `;` / `"` / `\` kaçış.
+    - İkisinde de NULL `\N`, alan ortasında tırnak, e ≠ q iken `""`, tırnak içi LF, boş ve tırnaklı boş alan, tırnaklı `\N` vardır.
+    - Her fikstür `import_start` ile ve ham baytların doğrudan `copy_in` (`COPY … FROM STDIN WITH (FORMAT csv, HEADER true, …)`) ile yüklendi.
+    - Sonuç (PG 10–18): satır sayıları eşit, `EXCEPT ALL` iki yönde boş, NULL sayıları eşit.
+  - **Yerelleştirilmiş CONTEXT denenemedi.**
+    - `postgres:10`…`18` imajlarında PG'nin Türkçe `.mo` dosyaları vardır. Ama `locale -a` yalnız `C`, `C.UTF-8`, `en_US.utf8` ve `POSIX` verir; `lc_messages` İngilizce dışı bir yerele ayarlanamaz.
+    - Test aday yerelleri (`tr_TR`, `de_DE`, `fr_FR`) dener. Bulamazsa `ALTER DATABASE … SET lc_messages = 'C'` ile koşar ve çok satırlı kayıttan sonraki hatalı kaydı (`record 3`, `line 5`, `column id`) bulur.
+    - Türkçe `CONTEXT` metnini yalnız `parse_copy_context` birim testi (`satır`/`sütun`) kapsar. Ayrıştırıcı sözcükleri okumadığı için risk düşüktür.
+  - **Günlük gizliliği (`tests/logging.rs`):**
+    - Ayrı ikilidir ve tek test içerir; süreç çapında yakalayıcı kullanır.
+    - Çalıştırılanlar: önizleme, hedef, plan, başarılı içe aktarma, 23505'li içe aktarma (DETAIL değeri içerir), `csv_shape`'li içe aktarma, komut hatası, iptal edilmiş içe aktarma ve dışa aktarma.
+    - Yakalanan metinde tablo, kolon, yol ve değer işaretleri ile `COPY ` yoktur. `kind=csv_import`, `kind=csv_export`, `outcome=`, `sqlstate=23505`, `records=` ve `elapsed_ms=` vardır.
+    - Aynı istek, hedef, plan, özet, olay ve hata nesnelerinin `Debug` çıktısında da işaret yoktur (`object` yalnız tür ve oid yazar).
+  - **Test iletileri:**
+    - `tests/common/mod.rs` `db_message` artık yalnız SQLSTATE yazar. PG sorgularında `unwrap()` yerine SQLSTATE yazan `PgOk::pg` kullanılır.
+    - `tests/import.rs` doğrulama iletileri not dizisi, hata JSON'u ve fikstür adı yerine sayı ve tür yazar.

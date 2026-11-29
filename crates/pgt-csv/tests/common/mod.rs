@@ -62,15 +62,27 @@ impl<F: Future> Future for CatchUnwind<F> {
     }
 }
 
-/// `tokio_postgres::Error` yalnız "db error" yazar; sunucu iletisini ve SQLSTATE'i çıkarır.
+/// Panik iletisi için yalnız SQLSTATE (Task 9): PG iletisi, DETAIL ve CONTEXT değer, ad ve SQL parçası taşıyabilir;
+/// `tokio_postgres::Error`'ın `Debug`/`Display`'i de onları yazar. SQLSTATE'siz hata "yok" olur.
 pub fn db_message(e: &tokio_postgres::Error) -> String {
-    e.as_db_error().map(|d| format!("{} ({})", d.message(), d.code().code())).unwrap_or_else(|| e.to_string())
+    format!("SQLSTATE {}", e.code().map_or("yok", |c| c.code()))
+}
+
+/// `Result<T, tokio_postgres::Error>`'ı yalnız SQLSTATE yazan panikle açar (`unwrap()` PG iletisini yazardı).
+pub trait PgOk<T> {
+    fn pg(self, what: &str) -> T;
+}
+
+impl<T> PgOk<T> for Result<T, tokio_postgres::Error> {
+    fn pg(self, what: &str) -> T {
+        self.unwrap_or_else(|e| panic!("{what}: {}", db_message(&e)))
+    }
 }
 
 /// `server_version_num` (ör. 160004).
 pub async fn version_num(ts: &TestServer) -> u32 {
     let admin = admin_client(ts, &ts.config.maintenance_db).await;
-    let v: i32 = admin.query_one("SELECT current_setting('server_version_num')::int4", &[]).await.unwrap().get(0);
+    let v: i32 = admin.query_one("SELECT current_setting('server_version_num')::int4", &[]).await.pg("sürüm").get(0);
     v as u32
 }
 
@@ -92,7 +104,7 @@ pub async fn create_db(ts: &TestServer, tag: &str) -> String {
     admin
         .batch_execute(&format!("CREATE DATABASE {name} ENCODING 'UTF8' TEMPLATE template0"))
         .await
-        .unwrap_or_else(|e| panic!("{name} kurulamadı: {}", db_message(&e)));
+        .unwrap_or_else(|e| panic!("test veritabanı kurulamadı: {}", db_message(&e)));
     name
 }
 
@@ -164,12 +176,12 @@ pub async fn sql(c: &Client, sql: &str) {
 }
 
 pub async fn oid_of(c: &Client, name: &str) -> u32 {
-    c.query_one("SELECT $1::text::regclass::oid", &[&name]).await.unwrap_or_else(|e| panic!("{name}: {}", db_message(&e))).get(0)
+    c.query_one("SELECT $1::text::regclass::oid", &[&name]).await.pg("regclass").get(0)
 }
 
 pub async fn db_oid(ts: &TestServer, db: &str) -> u32 {
     let admin = admin_client(ts, &ts.config.maintenance_db).await;
-    admin.query_one("SELECT oid FROM pg_database WHERE datname = $1::text", &[&db]).await.unwrap().get(0)
+    admin.query_one("SELECT oid FROM pg_database WHERE datname = $1::text", &[&db]).await.pg("pg_database").get(0)
 }
 
 pub fn role(tag: &str, suffix: &str) -> String {
@@ -181,7 +193,7 @@ pub async fn cleanup_with_roles(ts: &TestServer, tag: &str, roles: &[String]) {
     let admin = admin_client(ts, &ts.config.maintenance_db).await;
     drop_database(&admin, &format!("pgt_csv_{}_{tag}", major(ts).await)).await;
     for r in roles {
-        admin.batch_execute(&format!("DROP ROLE IF EXISTS {}", quote_ident(r))).await.unwrap();
+        admin.batch_execute(&format!("DROP ROLE IF EXISTS {}", quote_ident(r))).await.pg("DROP ROLE");
     }
 }
 
@@ -275,13 +287,13 @@ impl Fx {
 }
 
 pub async fn count(c: &Client, from: &str) -> i64 {
-    c.query_one(&format!("SELECT count(*) FROM {from}"), &[]).await.unwrap_or_else(|e| panic!("{}", db_message(&e))).get(0)
+    c.query_one(&format!("SELECT count(*) FROM {from}"), &[]).await.pg("count").get(0)
 }
 
 pub async fn ids(c: &Client, from: &str) -> Vec<i32> {
     c.query(&format!("SELECT id FROM {from} ORDER BY id"), &[])
         .await
-        .unwrap_or_else(|e| panic!("{}", db_message(&e)))
+        .pg("ids")
         .iter()
         .map(|r| r.get(0))
         .collect()
@@ -296,7 +308,7 @@ pub async fn csv_sessions(admin: &Client, db: &str, waiting: bool) -> i64 {
             &[&APP, &db, &waiting],
         )
         .await
-        .unwrap()
+        .pg("pg_stat_activity")
         .get(0)
 }
 

@@ -13,7 +13,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use common::{
-    RecSink, assert_no_sessions, cleanup_with_roles, client, connected, count, create_db, csv_sessions, db_oid,
+    PgOk, RecSink, assert_no_sessions, cleanup_with_roles, client, connected, count, create_db, csv_sessions, db_oid,
     each_server, guarded, ids, login_as, major, manager, oid_of, role, servers, sql, write_csv,
 };
 use pgt_core::ErrorPayload;
@@ -92,7 +92,7 @@ async fn csv_target_kinds_flags_and_roles() {
             for (kind, name) in
                 [(ObjectKind::View, "v_t"), (ObjectKind::MaterializedView, "mv_t"), (ObjectKind::ForeignTable, "ft")]
             {
-                assert_eq!(f.err(kind, oid_of(&c, name).await).await, only_table, "{name}");
+                assert_eq!(f.err(kind, oid_of(&c, name).await).await, only_table, "tür {kind:?}");
             }
             // Yabancı tablo `Table` türüyle gelse de `relkind` reddeder; tablo olmayan tür yüklenmeden reddedilir.
             assert_eq!(f.err(ObjectKind::Table, oid_of(&c, "ft").await).await, only_table);
@@ -193,12 +193,12 @@ async fn import_basic_identity_and_generated() {
         assert_eq!((s.outcome, s.records, s.rows, s.truncated), (CsvOutcome::Success, 3, Some(3), false));
         assert_eq!((s.error.as_ref(), s.failed_record.as_ref(), s.hint.as_ref()), (None, None, None));
         assert_eq!(s.bytes, body.len() as u64);
-        assert!(s.notes.is_empty(), "{:?}", s.notes);
+        assert!(s.notes.is_empty(), "{} not", s.notes.len());
         assert_eq!(shape, ["started", "Copy", "P", "Commit", "finished"]);
         let rows = c
             .query("SELECT id, v, d = current_date, s FROM t ORDER BY id", &[])
             .await
-            .unwrap()
+            .pg("satırlar")
             .iter()
             .map(|r| (r.get::<_, i32>(0), r.get::<_, String>(1), r.get::<_, bool>(2), r.get::<_, i32>(3)))
             .collect::<Vec<_>>();
@@ -212,7 +212,7 @@ async fn import_basic_identity_and_generated() {
         let path = write_csv(dir.path(), "kimlik.csv", b"id,v\n100,a\n200,b\n");
         let req = fx.request(&c, "ti", &path, header(), &[Some("id"), Some("v")], false).await;
         let plan = fx.csv.import_plan(fx.server, fx.db, &req).await.unwrap();
-        assert!(plan.notes.contains(&NOTE_IDENTITY_ALWAYS.replace("{ad}", "id")), "{:?}", plan.notes);
+        assert!(plan.notes.contains(&NOTE_IDENTITY_ALWAYS.replace("{ad}", "id")), "{} not", plan.notes.len());
         let (s, _) = fx.run(req).await;
         assert_eq!((s.outcome, s.rows), (CsvOutcome::Success, Some(2)));
         assert_eq!(ids(&c, "ti").await, [100, 200]);
@@ -253,7 +253,7 @@ async fn import_failed_record_and_sqlstates() {
         let json = serde_json::to_value(&error).unwrap();
         let keys: Vec<&String> = json.as_object().unwrap().keys().collect();
         assert_eq!(keys, ["detail", "hint", "message", "sqlstate"]);
-        assert!(!json.to_string().contains("line 1234"), "{json}");
+        assert!(!json.to_string().contains("line 1234"), "hata JSON'unda CONTEXT satırı var");
         let f = s.failed_record.clone().expect("hatalı kayıt bulunmalı");
         assert_eq!((f.record, f.line, f.column.as_deref()), (1234, lines[1233], Some("id")));
         assert!(f.raw.starts_with("x,") && !f.raw_truncated, "{f:?}");
@@ -288,7 +288,7 @@ async fn import_failed_record_and_sqlstates() {
         let path = write_csv(dir.path(), "notnull.csv", b"id\n1\n");
         let req = fx.request(&c, "tn", &path, header(), &[Some("id")], false).await;
         let plan = fx.csv.import_plan(fx.server, fx.db, &req).await.unwrap();
-        assert!(plan.notes.contains(&NOTE_NOT_NULL_UNMAPPED.replace("{ad}", "n")), "{:?}", plan.notes);
+        assert!(plan.notes.contains(&NOTE_NOT_NULL_UNMAPPED.replace("{ad}", "n")), "{} not", plan.notes.len());
         let (s, _) = fx.run(req).await;
         let sqlstate = s.error.as_ref().and_then(|e| e.sqlstate.clone());
         assert_eq!((s.outcome, sqlstate.as_deref(), s.hint.as_deref()), (CsvOutcome::Failed, Some("23502"), Some(HINT_23502)));
