@@ -1,6 +1,6 @@
 // Bağımlılıklar / Bağımlı nesneler sekmesi (tembel parça; Plan 42 Karar 3). İçe aktarımlar Karar 8 listesiyle sınırlıdır:
 // Inspector, app/strings, arama ve ağaç modülü değerleri içe aktarılmaz (ortak parça doğmasın diye).
-import { For, Match, Show, Switch, createEffect, createMemo, createResource, createSignal, on } from "solid-js";
+import { For, Match, Show, Switch, createComputed, createEffect, createMemo, createResource, createSignal, on } from "solid-js";
 import { copyText } from "../../app/clipboard";
 import type { ToastKind } from "../../app/toast-model";
 import type { DepRow } from "../../ipc/bindings/DepRow";
@@ -14,10 +14,12 @@ import {
   type DepsMode,
   canReveal,
   cascadeAllowed,
+  cascadeOn,
   current,
   depText,
   hiddenCount,
   hiddenPref,
+  keyAction,
   moveSel,
   nameText,
   notes,
@@ -54,7 +56,6 @@ function ErrorView(props: { error: unknown }) {
 
 const Muted = (props: { text: string }) => <p class="p-3 text-muted">{props.text}</p>;
 
-const NAV_KEYS = new Set(["ArrowDown", "ArrowUp", "Home", "End"]);
 const CELL = "border-b border-border px-3 py-1";
 
 export default function DepsView(props: DepsViewProps) {
@@ -65,7 +66,10 @@ export default function DepsView(props: DepsViewProps) {
   // CASCADE kutusu işaretlendiği düğüme bağlıdır: başka düğüm seçilince aynı anda kapalı sayılır (sıfırlama etkisi
   // olsaydı kaynak yeni düğüm için bir kez CASCADE isteği atardı; rol/tablespace'te `invalid`).
   const [cascadeFor, setCascadeFor] = createSignal<string | null>(null);
-  const cascade = () => cascadeFor() === id() && cascadeAllowed(kind());
+  const cascade = () => cascadeOn(cascadeFor(), id(), kind());
+  // Temizlik: düğüm değişince işaret bırakılır (eski düğüme dönünce kutu kapalı gelir). `cascade()` zaten aynı turda
+  // false olduğundan bu yalnız durumu sıfırlar, yeni düğüm için CASCADE isteği doğurmaz.
+  createComputed(on(id, () => setCascadeFor(null), { defer: true }));
 
   const [res] = createResource(
     () => (need() ? ([id(), props.rev, cascade()] as const) : undefined),
@@ -94,34 +98,29 @@ export default function DepsView(props: DepsViewProps) {
     const serverId = serverIdOf(state(), id());
     if (serverId === null) return props.notify(td.notFound, "error");
     try {
-      if (!(await revealNode(props.explorer.controller, state, serverId, hit.path, hit.id))) props.notify(td.notFound, "error");
+      if (!(await revealNode(props.explorer.controller, state, serverId, hit.path, hit.id))) return props.notify(td.notFound, "error");
+      // Arama diyaloğundaki `onRevealed` ile parite: gösterilen düğüm ağaçta klavyeyle sürdürülebilsin. `tabindex`:
+      // Explorer ağacı (TreeView); odaklanamayan EXPLAIN ağacı (PlanView, role="tree") seçilmesin.
+      document.querySelector<HTMLElement>('[role="tree"][tabindex="0"]')?.focus();
     } catch (e) {
       props.notify(toPayload(e).message, "error");
     }
   };
 
   const onKeyDown = (ev: KeyboardEvent) => {
-    // IME bileşimi sırasında tuşlar yutulmaz.
-    if (ev.isComposing || ev.keyCode === 229) return;
     const row = rows()[sel()];
-    if (ev.ctrlKey && !ev.altKey && !ev.shiftKey && !ev.metaKey && ev.key.toLowerCase() === "c") {
-      if (!row) return;
-      ev.preventDefault();
-      copyText(row.identity).catch(() => undefined);
-      return;
-    }
-    if (ev.ctrlKey || ev.altKey || ev.metaKey || ev.shiftKey) return;
-    if (ev.key === "Enter") {
-      if (!row) return;
-      ev.preventDefault();
-      void reveal(row);
-      return;
-    }
-    if (!NAV_KEYS.has(ev.key)) return;
+    const text = !!window.getSelection()?.toString();
+    // IME bileşimi (keyCode 229 dahil) ve fareyle metin seçiliyken Ctrl+C keyAction'da elenir.
+    const act = keyAction(ev.key, ev.ctrlKey, ev.altKey, ev.metaKey, ev.shiftKey, ev.isComposing || ev.keyCode === 229, !!row, text);
+    if (!act) return;
     ev.preventDefault();
-    const next = moveSel(sel(), rows().length, ev.key);
-    setSel(next);
-    body?.children[next]?.scrollIntoView({ block: "nearest" });
+    if (act === "copy") copyText(row.identity).catch(() => undefined);
+    else if (act === "reveal") void reveal(row);
+    else {
+      const next = moveSel(sel(), rows().length, ev.key);
+      setSel(next);
+      body?.children[next]?.scrollIntoView({ block: "nearest" });
+    }
   };
 
   return (

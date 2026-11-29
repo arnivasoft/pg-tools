@@ -12,6 +12,29 @@ export const requestNeeded = (mode: DepsMode, kind: NodeKind): boolean => !(mode
 /** CASCADE etkisi veritabanı, rol ve tablespace için hesaplanmaz (arka uç `invalid` ile reddeder). */
 export const cascadeAllowed = (kind: NodeKind): boolean => kind !== "database" && kind !== "role" && kind !== "tablespace";
 
+/** CASCADE kutusu işaretlendiği düğüme bağlıdır: başka düğümde (aynı turda) kapalı sayılır; uygun olmayan türde hep kapalı. */
+export const cascadeOn = (cascadeFor: string | null, id: string, kind: NodeKind): boolean =>
+  cascadeFor === id && cascadeAllowed(kind);
+
+const NAV_KEYS = new Set(["ArrowDown", "ArrowUp", "Home", "End"]);
+/** Izgara tuşları. IME bileşiminde hiçbiri; Ctrl+C metin seçiliyken tarayıcıya kalır; diğer değiştiricilerle hiçbiri. */
+export function keyAction(
+  key: string,
+  ctrl: boolean,
+  alt: boolean,
+  meta: boolean,
+  shift: boolean,
+  composing: boolean,
+  hasSel: boolean,
+  textSelected: boolean,
+): "move" | "reveal" | "copy" | null {
+  if (composing) return null;
+  if (ctrl && !alt && !shift && !meta && key.toLowerCase() === "c") return hasSel && !textSelected ? "copy" : null;
+  if (ctrl || alt || meta || shift) return null;
+  if (key === "Enter") return hasSel ? "reveal" : null;
+  return NAV_KEYS.has(key) ? "move" : null;
+}
+
 /** Yanıt yalnız aynı düğüm ve aynı `cascade` için geçerlidir; hızlı seçim değişiminde eski yanıt gösterilmez. */
 export function current<T>(e: { id: string; cascade: boolean; value: T } | undefined, id: string, cascade: boolean): T | undefined {
   return e && e.id === id && e.cascade === cascade ? e.value : undefined;

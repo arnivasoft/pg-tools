@@ -36,6 +36,13 @@ function ErrorView(props: { error: unknown }) {
 
 const Muted = (props: { text: string }) => <p class="p-3 text-muted">{props.text}</p>;
 
+// Sabit sekme nesneleri: TabStrip'in `For`'u öğeleri kimlikle karşılaştırır; seçim değişince düğmeler (ve odak) korunur.
+const TABS = [
+  { value: "properties", label: t.inspector.properties },
+  { value: "ddl", label: t.inspector.ddl },
+];
+const TABS_DEPS = [...TABS, { value: "deps", label: t.inspector.deps }, { value: "dependents", label: t.inspector.dependents }];
+
 export function Inspector(props: { explorer: Explorer; notify: (text: string, kind: ToastKind) => void }) {
   const [tab, setTab] = createSignal("properties");
   const selected = createDebounced(() => props.explorer.selectedNode(), 150);
@@ -110,16 +117,7 @@ export function Inspector(props: { explorer: Explorer; notify: (text: string, ki
             value={shownTab(tab(), node().kind)}
             onChange={setTab}
             class="min-h-0 flex-1"
-            tabs={[
-              { value: "properties", label: t.inspector.properties },
-              { value: "ddl", label: t.inspector.ddl },
-              ...(hasDeps(node().kind)
-                ? [
-                    { value: "deps", label: t.inspector.deps },
-                    { value: "dependents", label: t.inspector.dependents },
-                  ]
-                : []),
-            ]}
+            tabs={hasDeps(node().kind) ? TABS_DEPS : TABS}
           >
             <TabStripPanel value="properties" class="min-h-0 flex-1 overflow-auto">
               <Suspense fallback={<Muted text={t.inspector.loading} />}>

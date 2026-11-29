@@ -5,10 +5,12 @@ import type { SearchHit } from "../../ipc/bindings/SearchHit";
 import {
   canReveal,
   cascadeAllowed,
+  cascadeOn,
   current,
   depText,
   hiddenCount,
   hiddenPref,
+  keyAction,
   moveSel,
   nameText,
   notes,
@@ -16,6 +18,7 @@ import {
   typeText,
   visibleRows,
 } from "./deps-model";
+import { ALL_KINDS } from "./all-kinds.test-helper";
 import { td } from "./strings-deps";
 
 const row = (p: Partial<DepRow> = {}): DepRow => ({
@@ -137,5 +140,65 @@ describe("hiddenPref", () => {
       hiddenPref.set("dependents", false);
     }
     expect(hiddenPref.get("dependents")).toBe(false);
+  });
+});
+
+describe("requestNeeded / cascadeAllowed: 53 türün tamamı", () => {
+  const noCascade = new Set(["database", "role", "tablespace"]);
+  it("cascadeAllowed yalnız database/role/tablespace için false", () => {
+    for (const k of ALL_KINDS) expect(cascadeAllowed(k), k).toBe(!noCascade.has(k));
+  });
+  it("requestNeeded: dependents yalnız database'de false, dependencies hep true", () => {
+    for (const k of ALL_KINDS) {
+      expect(requestNeeded("dependents", k), k).toBe(k !== "database");
+      expect(requestNeeded("dependencies", k), k).toBe(true);
+    }
+  });
+});
+
+describe("cascadeOn", () => {
+  it("farklı kimlikte ya da işaretsizken false", () => {
+    expect(cascadeOn("a", "b", "table")).toBe(false);
+    expect(cascadeOn(null, "a", "table")).toBe(false);
+  });
+  it("aynı kimlik + database/role/tablespace false", () => {
+    for (const k of ["database", "role", "tablespace"] as const) expect(cascadeOn("a", "a", k), k).toBe(false);
+  });
+  it("aynı kimlik + table true", () => {
+    expect(cascadeOn("a", "a", "table")).toBe(true);
+  });
+});
+
+describe("keyAction", () => {
+  // [key, ctrl, alt, meta, shift, composing, hasSel, textSelected] → beklenen
+  const cases: [string, boolean, boolean, boolean, boolean, boolean, boolean, boolean, ReturnType<typeof keyAction>][] = [
+    ["ArrowDown", false, false, false, false, true, true, false, null],
+    ["Enter", false, false, false, false, true, true, false, null],
+    ["c", true, false, false, false, true, true, false, null],
+    ["ArrowDown", false, false, false, false, false, false, false, "move"],
+    ["ArrowUp", false, false, false, false, false, true, false, "move"],
+    ["Home", false, false, false, false, false, true, false, "move"],
+    ["End", false, false, false, false, false, false, false, "move"],
+    ["ArrowDown", false, false, false, true, false, true, false, null],
+    ["ArrowDown", true, false, false, false, false, true, false, null],
+    ["Home", false, true, false, false, false, true, false, null],
+    ["End", false, false, true, false, false, true, false, null],
+    ["Enter", false, false, false, false, false, true, false, "reveal"],
+    ["Enter", false, false, false, false, false, false, false, null],
+    ["Enter", true, false, false, false, false, true, false, null],
+    ["Enter", false, false, false, true, false, true, false, null],
+    ["c", true, false, false, false, false, true, false, "copy"],
+    ["C", true, false, false, false, false, true, false, "copy"],
+    ["c", true, false, false, false, false, false, false, null],
+    ["c", true, false, false, false, false, true, true, null],
+    ["c", true, false, false, true, false, true, false, null],
+    ["c", true, true, false, false, false, true, false, null],
+    ["c", true, false, true, false, false, true, false, null],
+    ["c", false, false, false, false, false, true, false, null],
+    ["a", false, false, false, false, false, true, false, null],
+    ["PageDown", false, false, false, false, false, true, false, null],
+  ];
+  it.each(cases)("%s ctrl=%s alt=%s meta=%s shift=%s ime=%s sel=%s metin=%s → %s", (k, c, a, m, s, ime, sel, txt, want) => {
+    expect(keyAction(k, c, a, m, s, ime, sel, txt)).toBe(want);
   });
 });

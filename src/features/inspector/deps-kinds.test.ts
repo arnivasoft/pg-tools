@@ -1,65 +1,6 @@
 import { describe, expect, it } from "vitest";
-import type { NodeKind } from "../../ipc/bindings/NodeKind";
+import { ALL_KINDS as ALL, ALL_KINDS_EXHAUSTIVE as _x } from "./all-kinds.test-helper";
 import { hasDeps, shownTab } from "./deps-kinds";
-
-// NodeKind'ın tamamı (bindings sırasıyla); aşağıdaki tür denetimi listenin eksiksizliğini sabitler.
-const ALL = [
-  "serverGroup",
-  "server",
-  "databaseCollection",
-  "database",
-  "schemaCollection",
-  "schema",
-  "tableCollection",
-  "table",
-  "columnCollection",
-  "column",
-  "constraintCollection",
-  "constraint",
-  "indexCollection",
-  "index",
-  "triggerCollection",
-  "trigger",
-  "policyCollection",
-  "policy",
-  "partitionCollection",
-  "viewCollection",
-  "view",
-  "materializedViewCollection",
-  "materializedView",
-  "functionCollection",
-  "function",
-  "procedureCollection",
-  "procedure",
-  "triggerFunctionCollection",
-  "triggerFunction",
-  "sequenceCollection",
-  "sequence",
-  "typeCollection",
-  "type",
-  "domainCollection",
-  "domain",
-  "extensionCollection",
-  "extension",
-  "roleCollection",
-  "role",
-  "tablespaceCollection",
-  "tablespace",
-  "foreignDataWrapperCollection",
-  "foreignDataWrapper",
-  "foreignServerCollection",
-  "foreignServer",
-  "userMappingCollection",
-  "userMapping",
-  "foreignTableCollection",
-  "foreignTable",
-  "publicationCollection",
-  "publication",
-  "subscriptionCollection",
-  "subscription",
-] as const satisfies readonly NodeKind[];
-type _Exhaustive = Exclude<NodeKind, (typeof ALL)[number]> extends never ? true : never;
-const _x: _Exhaustive = true;
 
 describe("hasDeps", () => {
   it("liste 53 türü kapsar", () => {
