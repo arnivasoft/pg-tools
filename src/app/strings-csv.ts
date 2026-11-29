@@ -2,8 +2,6 @@
 // Ana pakette durmasın diye ayrı modüldedir (başka bir içe aktarıcı eklenirse Rolldown bu modülü ayrı parçaya böler).
 // Rust sabitlerinden kopyalanan metinlerin yanında kaynak sabitin adı yorumla yazılır (crates/pgt-csv/src/validate.rs).
 export const tc = {
-  importTitle: "CSV'den içe aktar",
-  exportTitle: "CSV'ye aktar",
   preparing: "Hazırlanıyor…",
   close: "Kapat",
   title: {
@@ -30,7 +28,7 @@ export const tc = {
     size: "Boyut",
     filterCsv: "CSV",
     filterAll: "Tüm dosyalar",
-    changed: "Dosya değişti; önizleme yenilendi. Ayarları denetleyip yeniden başlatın.",
+    changed: "Dosya önizlemeden sonra değişti; önizleme yenileniyor.",
   },
   format: {
     delimiter: "Ayırıcı",
@@ -77,6 +75,7 @@ export const tc = {
     unmapped: "Eşlenmeyen tablo kolonları",
     hasDefault: "varsayılan değer",
     notNullNoDefault: "NOT NULL, varsayılansız — yükleme hata verebilir",
+    noPrivilege: "yetki yok",
   },
   options: {
     truncate: "Önce tabloyu boşalt (TRUNCATE)",
@@ -109,8 +108,11 @@ export const tc = {
       truncate: "Silme onayını işaretleyin.",
       name: "Sunucu adını yazın.",
       locked: "Sunucu salt okunur kilitli.",
+      noInsert: "Bu tabloya INSERT yetkiniz yok; içe aktarma yapılamaz.",
     },
     locked: "Sunucu kilitli; içe aktarma kapalı.",
+    /** I1: hedefte INSERT yetkisi yok (`canInsert === false` ya da insertable kolon yok). */
+    noInsert: "Bu tabloya INSERT yetkiniz yok; içe aktarma yapılamaz.",
   },
   notes: {
     rls: "Tabloda satır düzeyi güvenlik (RLS) etkin; COPY ile yükleme sunucuca reddedilecek.", // NOTE_RLS (plan.rs) birebir
@@ -134,7 +136,7 @@ export const tc = {
     bytesDone: (done: string) => `${done} işlendi`,
   },
   result: {
-    imported: (n: number, elapsed: string) => `${n} satır içe aktarıldı (${elapsed})`,
+    imported: (n: number, elapsed: string) => `${n.toLocaleString("tr-TR")} satır içe aktarıldı (${elapsed})`,
     truncated: "Tablo önce boşaltıldı.",
     cancelled: "İptal edildi; tablo değişmedi.",
     unknownHint: "Bağlantı COMMIT sırasında koptu; satırların eklenip eklenmediğini tabloyu sorgulayarak denetleyin.",

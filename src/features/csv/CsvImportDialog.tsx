@@ -89,7 +89,8 @@ export function CsvImportDialog(props: { ctl: ImportController }): JSX.Element {
           {tc.gate.start}
         </Button>
       </Show>
-      <Show when={s()?.phase === "done"}>
+      {/* Başarıdan sonra sunulmaz: aynı dosya ve eşlemeyle yeniden yükleme satırları çoğaltır (M2). */}
+      <Show when={s()?.phase === "done" && s()?.summary?.outcome !== "success"}>
         <Button onClick={() => props.ctl.backToSettings()}>{tc.result.backToSettings}</Button>
       </Show>
       <Button onClick={() => props.ctl.requestClose()}>{tc.close}</Button>
@@ -143,6 +144,9 @@ export function CsvImportDialog(props: { ctl: ImportController }): JSX.Element {
                 <Steps step={st().step} />
                 <Show when={st().target?.source.locked}>
                   <p class="rounded border border-danger px-3 py-2 text-[13px] text-danger">{tc.gate.locked}</p>
+                </Show>
+                <Show when={gate().input.noInsert}>
+                  <p class="rounded border border-danger px-3 py-2 text-[13px] text-danger">{tc.gate.noInsert}</p>
                 </Show>
                 <Show when={st().target?.rlsActive}>
                   <p class="rounded border border-border bg-panel px-3 py-2 text-[13px] text-warn-text">{tc.notes.rls}</p>
@@ -360,6 +364,8 @@ function RunStep(props: { st: ImportState; ctl: ImportController }): JSX.Element
   };
   const lockErr = () => [...(st().lockTimeoutIssue !== null ? [st().lockTimeoutIssue!] : []), ...issuesOf("lockTimeout")];
   const gateInput = () => props.ctl.gate().input;
+  // Plan gelince `gateKey` değişip onaylar sıfırlanır; arada yapılan işaret sessizce kaybolmasın diye kapalı (M3).
+  const confirmOff = () => st().planBusy || st().plan === null;
   // Kilit süresinin ham metni yerelde tutulur ("1." yazılırken yeniden yazılmasın); denetleyiciden yalnız bağlanışta
   // (3. adıma giriş, sonuçtan dönüş — RunStep her seferinde yeniden kurulur) okunur.
   const initialLock = props.st.lockTimeoutSec;
@@ -372,6 +378,7 @@ function RunStep(props: { st: ImportState; ctl: ImportController }): JSX.Element
           {tc.step.formatIssues} {issuesOf("format").join(" ")}
         </p>
       </Show>
+      <ErrorBox error={st().previewError} />
       <GeneralIssues st={st()} />
 
       <section class="flex flex-col gap-2" aria-labelledby={`${ID}-mapping`}>
@@ -405,6 +412,9 @@ function RunStep(props: { st: ImportState; ctl: ImportController }): JSX.Element
                 {(u) => (
                   <li>
                     <span class="font-mono">{u.column.name} · {u.column.typeDisplay}</span>
+                    <Show when={u.warn === "noPrivilege"}>
+                      <span class="text-muted"> — {tc.mapping.noPrivilege}</span>
+                    </Show>
                     <Show when={u.warn === "notNull"}>
                       <span class="text-danger"> — {tc.mapping.notNullNoDefault}</span>
                     </Show>
@@ -494,6 +504,7 @@ function RunStep(props: { st: ImportState; ctl: ImportController }): JSX.Element
             type="checkbox"
             class="mt-0.5"
             checked={st().checks.insert}
+            disabled={confirmOff()}
             onChange={(e) => props.ctl.setCheck("insert", e.currentTarget.checked)}
           />
           <span>{tc.gate.insert(baseName(st().path ?? ""), formatBytes(st().preview?.fileSize ?? 0), rel())}</span>
@@ -504,6 +515,7 @@ function RunStep(props: { st: ImportState; ctl: ImportController }): JSX.Element
               type="checkbox"
               class="mt-0.5"
               checked={st().checks.truncate}
+              disabled={confirmOff()}
               onChange={(e) => props.ctl.setCheck("truncate", e.currentTarget.checked)}
             />
             <span>{tc.gate.truncate}</span>
@@ -516,6 +528,7 @@ function RunStep(props: { st: ImportState; ctl: ImportController }): JSX.Element
               id={`${ID}-name`}
               class={`${inputClass} max-w-[320px]`}
               value={st().checks.typedName}
+              disabled={confirmOff()}
               autocomplete="off"
               spellcheck={false}
               onInput={(e) => props.ctl.setTypedName(e.currentTarget.value)}

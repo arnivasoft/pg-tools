@@ -2,7 +2,7 @@
 // etkin; başka kodlamada kapalı ve işaretsiz gösterilir, form değeri korunur), kolon seçimi, kaydet diyaloğu, ilerleme,
 // iptal, kapatma sorusu ve sonuç ("Klasörü göster"). Kobalte Esc/× (`onOpenChange(false)`) → `requestClose()`.
 // Kalıcı `role="status"`/`role="alert"` bölgeleri (`csv-live.ts`) her zaman bağlıdır; kutular çift duyuru olmasın diye rol taşımaz.
-import { For, Match, Show, Switch, type JSX } from "solid-js";
+import { For, Index, Match, Show, Switch, type JSX } from "solid-js";
 import { tc } from "../../app/strings-csv";
 import { Button } from "../../ui/Button";
 import { Dialog } from "../../ui/Dialog";
@@ -176,18 +176,19 @@ function Settings(props: { st: ExportState; ctl: ExportController }): JSX.Elemen
           class="grid max-h-[240px] grid-cols-[repeat(auto-fill,minmax(220px,1fr))] gap-x-4 gap-y-1 overflow-auto rounded border border-border px-3 py-2"
           aria-describedby={noneChecked() ? colErrId : undefined}
         >
-          <For each={st().columns}>
+          {/* `Index` (konuma göre): `toggleColumn` kolon nesnesini yeniler; `For` öğeyi yeniden kurup odağı düşürürdü (I3). */}
+          <Index each={st().columns}>
             {(c) => (
               <li>
                 <label class="flex items-center gap-1.5 text-[13px]">
-                  <input type="checkbox" checked={c.checked} onChange={() => props.ctl.toggleColumn(c.name)} />
-                  <span class="truncate font-mono" title={tc.export.columnLabel(c.name, c.typeDisplay)}>
-                    {tc.export.columnLabel(c.name, c.typeDisplay)}
+                  <input type="checkbox" checked={c().checked} onChange={() => props.ctl.toggleColumn(c().name)} />
+                  <span class="truncate font-mono" title={tc.export.columnLabel(c().name, c().typeDisplay)}>
+                    {tc.export.columnLabel(c().name, c().typeDisplay)}
                   </span>
                 </label>
               </li>
             )}
-          </For>
+          </Index>
         </ul>
         <Show when={noneChecked()}>
           <p id={colErrId} class="text-[12px] text-danger">{tc.export.atLeastOne}</p>

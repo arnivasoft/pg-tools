@@ -2,7 +2,9 @@ import { describe, expect, it } from "vitest";
 import casesJson from "../../../crates/pgt-csv/tests/fixtures/mapping_cases.json?raw";
 import type { DataColumn } from "../../ipc/bindings/DataColumn";
 import type { Identity } from "../../ipc/bindings/Identity";
-import { asciiTrim, autoMapByName, duplicates, mapByOrder, remembered, targetColumns, unmappedColumns } from "./csv-mapping-model";
+import {
+  asciiTrim, autoMapByName, duplicates, insertBlocked, mapByOrder, remembered, targetColumns, unmappedColumns,
+} from "./csv-mapping-model";
 
 interface Case {
   name: string;
@@ -64,8 +66,22 @@ describe("unmappedColumns", () => {
     ];
     const r = unmappedColumns(cols, ["mapped"]);
     expect(r.map((x) => [x.column.name, x.warn])).toEqual([
-      ["nn", "notNull"], ["def", null], ["ia", null], ["ib", null], ["nullable", null],
+      ["nn", "notNull"], ["def", null], ["ia", null], ["ib", null], ["noPriv", "noPrivilege"], ["nullable", null],
     ]);
+  });
+});
+
+describe("insertBlocked (I1)", () => {
+  it("canInsert false → engelli", () => {
+    expect(insertBlocked({ canInsert: false, columns: [col("a")] })).toBe(true);
+  });
+  it("insertable kolon yok → engelli (üretilmiş kolonlar sayılmaz)", () => {
+    expect(insertBlocked({ canInsert: true, columns: [col("a", { insertable: false }), col("g", { generated: true, insertable: false })] }))
+      .toBe(true);
+    expect(insertBlocked({ canInsert: true, columns: [] })).toBe(true);
+  });
+  it("en az bir insertable kolon → engelli değil (kısmi yetki)", () => {
+    expect(insertBlocked({ canInsert: true, columns: [col("a", { insertable: false }), col("b")] })).toBe(false);
   });
 });
 

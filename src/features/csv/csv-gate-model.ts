@@ -12,6 +12,8 @@ export interface GateInput {
   production: boolean;
   serverName: string;
   locked: boolean;
+  /** Hedefte INSERT yetkisi yok (`insertBlocked`; I1). */
+  noInsert: boolean;
   /** Biçim hataları + seçenek (kilit süresi) hataları. */
   formIssues: number;
   /** Yinelenen eşleme konumları. */
@@ -32,10 +34,12 @@ export function nameMatches(expected: string, typed: string): boolean {
 
 /**
  * İlk eksik koşulun metni; başlatılabilirse `null`. Sıra Task 4 brief'indeki gibidir; `options` (biçim/kilit süresi
- * hatası) ve `noPlan` (plan yok, istenmiyor ya da hata verdi) ek koşullardır ve sırayı bozmadan araya girer.
+ * hatası) ve `noPlan` (plan yok, istenmiyor ya da hata verdi) ek koşullardır ve sırayı bozmadan araya girer. `noInsert`
+ * (INSERT yetkisi yok; I1) her şeyden önce gelir: bu durumda plan istenmez ve başka koşul anlamlı değildir.
  */
 export function gateReason(i: GateInput, c: GateChecks): string | null {
   const R = tc.gate.reason;
+  if (i.noInsert) return R.noInsert;
   if (i.planBusy) return R.planBusy;
   if (i.plan !== null && i.plan.errors.length > 0) return R.planErrors;
   if (i.formIssues > 0) return R.options;
@@ -50,7 +54,7 @@ export function gateReason(i: GateInput, c: GateChecks): string | null {
 
 export function canStart(i: GateInput, c: GateChecks): boolean {
   return (
-    !i.locked && i.plan !== null && !i.planBusy && i.plan.errors.length === 0 && i.formIssues === 0 && i.mappingIssues === 0 &&
+    !i.locked && !i.noInsert && i.plan !== null && !i.planBusy && i.plan.errors.length === 0 && i.formIssues === 0 && i.mappingIssues === 0 &&
     c.insert && (!i.truncate || c.truncate) && (!needsName(i) || nameMatches(i.serverName, c.typedName))
   );
 }

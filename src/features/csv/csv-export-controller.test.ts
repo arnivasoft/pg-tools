@@ -263,6 +263,69 @@ describe("start", () => {
     expect(c.state()?.phase).toBe("done");
   });
 
+  it("çift tık: kaydet diyaloğu bir kez açılır; seçim sürerken düğme kapalı (M1c)", async () => {
+    const { s, c } = await ready();
+    const save = deferred<string | null>();
+    s.pickSave.mockImplementationOnce(() => save.promise);
+    const first = c.start();
+    const second = c.start();
+    await flush();
+    expect(s.pickSave).toHaveBeenCalledTimes(1);
+    expect(c.state()?.picking).toBe(true);
+    expect(c.gate().can).toBe(false);
+    save.resolve("C:\\cikti\\kisi.csv");
+    await first;
+    await second;
+    expect(s.api.csvExportStart).toHaveBeenCalledTimes(1);
+    expect(c.state()?.picking).toBe(false);
+  });
+
+  it("kaydet diyaloğu iptal edilince picking temizlenir, düğme açılır (M1c)", async () => {
+    const { s, c } = await ready();
+    s.pickSave.mockResolvedValueOnce(null);
+    await c.start();
+    expect(c.state()?.picking).toBe(false);
+    expect(c.gate().can).toBe(true);
+  });
+
+  it("pickSave hatası → startError = toPayload(e).message, ready (M1d)", async () => {
+    const { s, c } = await ready();
+    s.pickSave.mockRejectedValueOnce(err("internal", "Kaydet diyaloğu açılamadı."));
+    await c.start();
+    expect(s.api.csvExportStart).not.toHaveBeenCalled();
+    expect(c.state()?.phase).toBe("ready");
+    expect(c.state()?.picking).toBe(false);
+    expect(c.state()?.startError).toBe("Kaydet diyaloğu açılamadı.");
+  });
+
+  it("plan_changed yenilemesi sürerken düğme kapalı, gerekçe 'Hazırlanıyor…' (M1a)", async () => {
+    const { s, c } = await ready();
+    s.api.csvExportStart.mockRejectedValueOnce(err("plan_changed", "değişti"));
+    const reload = deferred<CsvTarget>();
+    s.api.csvTarget.mockImplementationOnce(() => reload.promise);
+    void c.start();
+    await flush();
+    expect(c.state()?.phase).toBe("ready");
+    expect(c.state()?.targetBusy).toBe(true);
+    expect(c.gate()).toEqual({ can: false, reason: tc.preparing });
+    reload.resolve(target(COLS, { fingerprint: "f2" }));
+    await flush();
+    expect(c.state()?.targetBusy).toBe(false);
+    expect(c.gate().can).toBe(true);
+  });
+
+  it("plan_changed yenilemesi başarısız → yalnız hata, bildirim yok (M1b)", async () => {
+    const { s, c } = await ready();
+    s.api.csvExportStart.mockRejectedValueOnce(err("plan_changed", "değişti"));
+    s.api.csvTarget.mockRejectedValueOnce(err("not_found", "Tablo bulunamadı."));
+    await c.start();
+    await flush();
+    const st = c.state()!;
+    expect(st.startError).toBe("Tablo bulunamadı.");
+    expect(st.notice).toBeNull();
+    expect(st.targetBusy).toBe(false);
+  });
+
   it("pickSave null → csvExportStart çağrılmaz, ready", async () => {
     const { s, c } = await ready();
     s.pickSave.mockResolvedValueOnce(null);
@@ -478,6 +541,30 @@ describe("kapatma", () => {
     await flush();
     expect(s.onClosed).toHaveBeenCalledTimes(1);
     expect(c.state()).toBeNull();
+  });
+
+  it("answerClose(true) sonrası geç iptal (success) → kapanmaz, sonuç ve Klasörü göster kalır, closing false (I2)", async () => {
+    const { s, c, run } = await running();
+    c.requestClose();
+    c.answerClose(true);
+    run.resolve(summaryOk({ notes: [tc.export.lateCancelNote] }));
+    await flush();
+    expect(s.onClosed).not.toHaveBeenCalled();
+    expect(c.state()?.phase).toBe("done");
+    expect(c.state()?.closing).toBe(false);
+    expect(c.canReveal()).toBe(true);
+    c.requestClose();
+    expect(s.onClosed).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(["failed", "unknown"] as const)("answerClose(true) sonrası %s → kapanmaz, sonuç görünür (I2)", async (outcome) => {
+    const { s, c, run } = await running();
+    c.answerClose(true);
+    run.resolve(summaryOk({ outcome, rows: null, outputPath: null, error: { sqlstate: null, message: "x", detail: null, hint: null } }));
+    await flush();
+    expect(s.onClosed).not.toHaveBeenCalled();
+    expect(c.state()?.phase).toBe("done");
+    expect(c.state()?.closing).toBe(false);
   });
 
   it("closing iken komut hatası da kapatır", async () => {

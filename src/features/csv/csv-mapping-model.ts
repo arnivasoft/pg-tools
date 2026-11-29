@@ -9,6 +9,14 @@ export function targetColumns<C extends MapColumn>(cols: C[]): C[] {
   return cols.filter((c) => c.insertable);
 }
 
+/**
+ * Hedefte hiç INSERT yapılamaz mı (I1): `canInsert === false` ya da insertable kolon yok. Arka uç bu durumda planda yalnız
+ * "En az bir kolon eşlenmeli." verir (yetkisiz kolonlar seçicide sunulmadığından `mapping[i]` yetki hatası UI'dan erişilemez).
+ */
+export function insertBlocked(source: { canInsert: boolean; columns: MapColumn[] }): boolean {
+  return source.canInsert === false || targetColumns(source.columns).length === 0;
+}
+
 /** Yalnız ASCII boşluk (JS trim() DEĞİL). */
 export function asciiTrim(s: string): string {
   return s.replace(/^[ \t\n\f\r]+|[ \t\n\f\r]+$/g, "");
@@ -69,14 +77,21 @@ export function duplicates(mapping: (string | null)[]): Set<number> {
   return out;
 }
 
-/** insertable ∧ eşlenmemiş kolonlar; warn = NOTE_NOT_NULL_UNMAPPED koşulu. */
-export function unmappedColumns(cols: DataColumn[], mapping: (string | null)[]): { column: DataColumn; warn: "notNull" | null }[] {
+/**
+ * Eşlenmemiş kolonlar, dizi (attnum) sırasıyla: insertable ∧ eşlenmemiş (warn = NOTE_NOT_NULL_UNMAPPED koşulu) ve INSERT
+ * yetkisi olmayan üretilmemiş kolonlar (warn = "noPrivilege"; seçicide sunulmaz, I1). Üretilmiş kolonlar listelenmez.
+ */
+export function unmappedColumns(
+  cols: DataColumn[], mapping: (string | null)[],
+): { column: DataColumn; warn: "notNull" | "noPrivilege" | null }[] {
   const mapped = new Set(mapping.filter((m): m is string => m !== null));
-  return targetColumns(cols)
-    .filter((c) => !mapped.has(c.name))
+  return cols
+    .filter((c) => (c.insertable ? !mapped.has(c.name) : !c.generated))
     .map((column) => ({
       column,
-      warn: column.notNull && !column.hasDefault && column.identity === "none" && !column.generated ? ("notNull" as const) : null,
+      warn: !column.insertable
+        ? ("noPrivilege" as const)
+        : column.notNull && !column.hasDefault && column.identity === "none" && !column.generated ? ("notNull" as const) : null,
     }));
 }
 

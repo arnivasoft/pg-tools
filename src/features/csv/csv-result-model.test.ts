@@ -27,6 +27,10 @@ describe("importResultView — success", () => {
     expect(v.failed).toBeNull();
   });
 
+  it("sayı tr-TR biçimli, dışa aktarmayla aynı (M5)", () => {
+    expect(importResultView(summary({ rows: 1234567 }), null).title).toBe("1.234.567 satır içe aktarıldı (1,5 sn)");
+  });
+
   it("rows null → records", () => {
     expect(importResultView(summary({ rows: null, records: 7 }), null).title).toBe("7 satır içe aktarıldı (1,5 sn)");
   });

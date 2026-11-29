@@ -8,7 +8,7 @@ import {
 
 const plan = (p: Partial<CsvPlan> = {}): CsvPlan => ({ statements: ["COPY public.t (a) FROM STDIN"], risk: "safe", notes: [], errors: [], ...p });
 const input = (p: Partial<GateInput> = {}): GateInput => ({
-  plan: plan(), planBusy: false, truncate: false, production: false, serverName: "prod", locked: false, formIssues: 0, mappingIssues: 0, ...p,
+  plan: plan(), planBusy: false, truncate: false, production: false, serverName: "prod", locked: false, noInsert: false, formIssues: 0, mappingIssues: 0, ...p,
 });
 const checks = (p: Partial<GateChecks> = {}): GateChecks => ({ insert: true, truncate: false, typedName: "", ...p });
 
@@ -50,6 +50,7 @@ describe("canStart", () => {
   });
   it.each<[string, Partial<GateInput>, Partial<GateChecks>]>([
     ["kilitli", { locked: true }, {}],
+    ["INSERT yetkisi yok", { noInsert: true }, {}],
     ["plan yok", { plan: null }, {}],
     ["plan hazırlanıyor", { planBusy: true }, {}],
     ["plan hataları", { plan: plan({ errors: [{ path: "mapping[0]", message: "x" }] }) }, {}],
@@ -108,6 +109,12 @@ describe("gateReason", () => {
     expect(gateReason(input({ ...all, planBusy: false, plan: plan(), mappingIssues: 0 }), checks({ truncate: true, typedName: "prod" })))
       .toBe(R.locked);
   });
+  it("INSERT yetkisi yok → her koşuldan önce noInsert (I1)", () => {
+    expect(R.noInsert).toBe("Bu tabloya INSERT yetkiniz yok; içe aktarma yapılamaz.");
+    expect(gateReason(input({ noInsert: true, planBusy: true, plan: null, formIssues: 1, locked: true }), checks({ insert: false })))
+      .toBe(R.noInsert);
+    expect(gateReason(input({ noInsert: true }), checks())).toBe(R.noInsert);
+  });
   it("biçim/seçenek hatası ve plansızlık", () => {
     expect(gateReason(input({ formIssues: 1 }), checks())).toBe(R.options);
     expect(gateReason(input({ plan: null }), checks())).toBe(R.noPlan);
@@ -116,7 +123,7 @@ describe("gateReason", () => {
   it("gateReason null ⇔ canStart", () => {
     const cases: [Partial<GateInput>, Partial<GateChecks>][] = [
       [{}, {}], [{ locked: true }, {}], [{ truncate: true }, {}], [{ truncate: true, production: true }, { truncate: true, typedName: "prod" }],
-      [{ plan: null }, {}], [{ formIssues: 1 }, {}], [{}, { insert: false }],
+      [{ plan: null }, {}], [{ formIssues: 1 }, {}], [{}, { insert: false }], [{ noInsert: true }, {}],
     ];
     for (const [i, c] of cases) expect(gateReason(input(i), checks(c)) === null).toBe(canStart(input(i), checks(c)));
   });

@@ -29,7 +29,7 @@ import type { CsvApi } from "./csv-commands";
 import type { CsvDialogDeps } from "./CsvDialogs";
 import { applySuggestion, DEFAULT_FORM, toFormat, validateFormat, type FieldIssue, type FormatForm } from "./csv-format-model";
 import { canStart, EMPTY_CHECKS, gateKey, gateReason, issueSlot, startFlags, type GateChecks, type GateInput } from "./csv-gate-model";
-import { autoMapByName, duplicates, mapByOrder, remembered } from "./csv-mapping-model";
+import { autoMapByName, duplicates, insertBlocked, mapByOrder, remembered } from "./csv-mapping-model";
 import { importMemory, memoryKey, rememberImport } from "./csv-memory";
 
 export const INSPECT_DELAY_MS = 200;
@@ -134,6 +134,7 @@ export function gateInputOf(s: ImportState): GateInput {
     production: s.target?.production ?? false,
     serverName: s.serverName,
     locked: s.target?.source.locked ?? false,
+    noInsert: s.target ? insertBlocked(s.target.source) : false,
     formIssues: s.formIssues.length + (s.lockTimeoutIssue !== null ? 1 : 0),
     mappingIssues: duplicates(s.mapping).size,
   };
@@ -355,12 +356,15 @@ export function createImportController(deps: CsvImportDeps) {
     schedulePlan();
   };
 
-  /** 3. adımda 150 ms gecikmeli plan; seçenek geçersizse plan istenmez. */
+  /**
+   * 3. adımda 150 ms gecikmeli plan; seçenek geçersizse ya da hedefte INSERT yetkisi yoksa (I1: arka uç yalnız yanıltıcı
+   * "En az bir kolon eşlenmeli." verirdi; şerit ve kapı gerekçesi nedeni söyler) plan istenmez.
+   */
   const schedulePlan = (): void => {
     stopPlan();
     const s = state();
     if (!s || !atStep3()) return;
-    if (s.lockTimeoutIssue !== null || s.formIssues.length > 0 || !s.preview) {
+    if (s.lockTimeoutIssue !== null || s.formIssues.length > 0 || !s.preview || (s.target !== null && insertBlocked(s.target.source))) {
       patch({ plan: null, planBusy: false, planError: null });
       return;
     }
@@ -513,7 +517,10 @@ export function createImportController(deps: CsvImportDeps) {
     const s = state();
     const input: GateInput = s
       ? gateInputOf(s)
-      : { plan: null, planBusy: false, truncate: false, production: false, serverName: "", locked: false, formIssues: 0, mappingIssues: 0 };
+      : {
+        plan: null, planBusy: false, truncate: false, production: false, serverName: "", locked: false, noInsert: false, formIssues: 0,
+        mappingIssues: 0,
+      };
     const checks = s?.checks ?? EMPTY_CHECKS;
     return { input, can: s !== null && atStep3() && canStart(input, checks), reason: gateReason(input, checks) };
   };
@@ -639,11 +646,15 @@ export function createImportController(deps: CsvImportDeps) {
       const rec = summary.failedRecord?.record;
       const highlight = rec !== undefined && cur.preview?.rows.some((r) => r.record === rec) ? rec : null;
       patch({ phase: "done", summary, highlight, closeAsk: false });
-      if (summary.outcome === "success") {
-        remember(cur);
-        deps.refreshInspector?.();
+      if (summary.outcome === "success") remember(cur);
+      // `unknown`: COMMIT sırasında koptu; satırlar eklenmiş olabilir (M6).
+      if (summary.outcome === "success" || summary.outcome === "unknown") deps.refreshInspector?.();
+      // Kapatma sorusundan sonra yalnız iptal gerçekten tuttuysa kapanır; geç iptal (success), failed ve unknown sonucu
+      // gösterilir ve kullanıcı açıkça kapatır (I2).
+      if (cur.closing) {
+        if (summary.outcome === "cancelled") close();
+        else patch({ closing: false });
       }
-      if (cur.closing) close();
       return;
     }
   };
@@ -707,7 +718,7 @@ export function createImportController(deps: CsvImportDeps) {
       close();
       return;
     }
-    // İptal istenir; sonuç (ya da komut hatası) gelince kapanır.
+    // İptal istenir; sonuç `cancelled` (ya da komut hatası) gelince kapanır; başka sonuçta diyalog sonucu gösterir (I2).
     cancel();
     patch({ closeAsk: false, closing: true });
   };

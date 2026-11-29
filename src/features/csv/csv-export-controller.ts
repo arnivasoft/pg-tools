@@ -8,7 +8,10 @@
 //   kodlamada kapalı ve işaretsiz gösterilir; UTF8'e dönünce eski değer geri gelir).
 // - Başlatma (spec §13.1, §13.2 B12): her çağrı ve her `not_connected` yeniden denemesi yeni `jobId`; olaylardan yalnız
 //   `phase`/`progress` okunur, sonuç dönüş değeridir. İptal `started`'ı beklemez (§13.4).
-// - `plan_changed`: hedef ve kolon listesi yeniden okunur; seçimler adla korunur, yeni kolonlar seçili gelir.
+// - `plan_changed`: hedef ve kolon listesi yeniden okunur; seçimler adla korunur, yeni kolonlar seçili gelir. Okuma
+//   sürerken `targetBusy` (düğme kapalı, gerekçe `tc.preparing`); okuma başarısızsa yalnız hata gösterilir.
+// - `picking`: kaydet diyaloğu açıkken ikinci "Dışa aktar" yok sayılır ve düğme kapalıdır (çift tık tek diyalog).
+// - Kapatma sorusundan sonra yalnız `cancelled` sonucu diyaloğu kapatır; geç iptal (success), failed ve unknown gösterilir.
 // - Gizlilik (Karar 18): yol ve PG iletileri yalnız durumda tutulur; tek bildirim "Klasörü göster" hatasının arka uç iletisi.
 import { createSignal, type Accessor } from "solid-js";
 import { tc } from "../../app/strings-csv";
@@ -69,6 +72,10 @@ export interface ExportState {
   notice: "table" | null;
   closeAsk: boolean;
   closing: boolean;
+  /** Kaydet diyaloğu açık (M1c). */
+  picking: boolean;
+  /** `plan_changed` sonrası hedef yeniden okunuyor (M1a). */
+  targetBusy: boolean;
   job: ExportJob | null;
   elapsedMs: number;
   cancelRequested: boolean;
@@ -81,7 +88,7 @@ function initial(nodeId: string): ExportState {
   return {
     nodeId, phase: "loading", loadError: null, serverId: null, databaseOid: null, object: null, serverName: "", target: null,
     form: DEFAULT_FORM, bom: true, columns: [], formIssues: [], serverIssues: [], notice: null, closeAsk: false, closing: false,
-    job: null, elapsedMs: 0, cancelRequested: false, summary: null, startError: null,
+    picking: false, targetBusy: false, job: null, elapsedMs: 0, cancelRequested: false, summary: null, startError: null,
   };
 }
 
@@ -225,6 +232,8 @@ export function createExportController(deps: CsvExportDeps) {
   const gate = (): { can: boolean; reason: string | null } => {
     const s = state();
     if (!s || s.phase !== "ready" || !s.target) return { can: false, reason: null };
+    if (s.targetBusy) return { can: false, reason: tc.preparing };
+    if (s.picking) return { can: false, reason: null };
     if (s.formIssues.length > 0) return { can: false, reason: tc.gate.reason.options };
     if (!s.columns.some((c) => c.checked)) return { can: false, reason: tc.export.atLeastOne };
     return { can: true, reason: null };
@@ -245,14 +254,19 @@ export function createExportController(deps: CsvExportDeps) {
   const reloadTarget = async (g: number): Promise<void> => {
     const s = state();
     if (!s || s.serverId === null || s.databaseOid === null || s.object === null) return;
-    patch({ notice: "table" });
+    patch({ notice: "table", targetBusy: true });
     const t = await loadTarget(s.serverId, s.databaseOid, s.object, g);
-    if (t === null || !isCurrent(g) || state()?.phase !== "ready") return;
-    if (typeof t === "string") {
-      patch({ startError: t });
+    if (t === null || !isCurrent(g)) return;
+    if (state()?.phase !== "ready") {
+      patch({ targetBusy: false });
       return;
     }
-    patch({ target: t, columns: columnsOf(t, state()!.columns) });
+    if (typeof t === "string") {
+      // Yenileme başarısız: "kolon listesi yenilendi" bildirimi yanıltır; yalnız hata (M1b).
+      patch({ targetBusy: false, startError: t, notice: null });
+      return;
+    }
+    patch({ targetBusy: false, target: t, columns: columnsOf(t, state()!.columns) });
   };
 
   /** Komut hatası (`started` öncesi; spec §13.2 B12): iş yok sayılır, ayarlara dönülür. */
@@ -278,13 +292,17 @@ export function createExportController(deps: CsvExportDeps) {
     const s = state();
     if (!s || !gate().can || !s.target || s.serverId === null || s.databaseOid === null || s.object === null) return;
     const g = gen;
+    patch({ picking: true, startError: null });
     let path: string | null;
     try {
       path = await deps.pickSave(defaultFileName(s.target.source.name, new Date(deps.now())));
-    } catch {
+    } catch (e) {
+      if (isCurrent(g)) patch({ picking: false, startError: toPayload(e).message });
       return;
     }
-    if (path === null || !isCurrent(g) || !ready()) return;
+    if (!isCurrent(g)) return;
+    patch({ picking: false });
+    if (path === null || !ready()) return;
     const cur = state()!;
     if (!cur.target) return;
     const request: CsvExportRequest = {
@@ -328,7 +346,11 @@ export function createExportController(deps: CsvExportDeps) {
       const done = state()!;
       patch({ phase: "done", summary, closeAsk: false });
       if (summary.outcome === "success") rememberExport(memKey, { form: done.form, bom: done.bom });
-      if (done.closing) close();
+      // Yalnız iptal tuttuysa kapanır; geç iptalde dosya yazılmıştır, sonuç gösterilir (I2).
+      if (done.closing) {
+        if (summary.outcome === "cancelled") close();
+        else patch({ closing: false });
+      }
       return;
     }
   };

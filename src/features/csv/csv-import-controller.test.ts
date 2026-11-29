@@ -16,7 +16,7 @@ import type { ObjectRef } from "../../ipc/bindings/ObjectRef";
 import type { ServerConfig } from "../../ipc/bindings/ServerConfig";
 import { DEFAULT_FORM } from "./csv-format-model";
 import { __resetCsvMemory, importMemory, memoryKey, rememberImport } from "./csv-memory";
-import { EMPTY_CHECKS } from "./csv-gate-model";
+import { EMPTY_CHECKS, issueSlot } from "./csv-gate-model";
 import { liveTexts } from "./csv-live";
 import { createImportController, INSPECT_DELAY_MS, PLAN_DELAY_MS, type CsvImportDeps } from "./csv-import-controller";
 
@@ -555,19 +555,40 @@ describe("plan", () => {
     s.api.csvImportPlan.mockResolvedValue(planOk({ statements: [], errors: [{ path: "mapping[1]", message: "Kolon bulunamadı." }] }));
     const { c } = await atStep3(s);
     expect(c.state()?.serverIssues).toEqual([{ path: "mapping[1]", message: "Kolon bulunamadı." }]);
+    // Seçicinin altında gösterilir (CsvImportDialog MappingSelect: issueSlot mappingAt).
+    expect(issueSlot(c.state()!.serverIssues[0].path)).toEqual({ kind: "mappingAt", index: 1 });
     c.setCheck("insert", true);
     expect(c.gate().can).toBe(false);
     expect(c.gate().reason).toBe(tc.gate.reason.planErrors);
   });
 
-  it("INSERT yetkisiz rol: mapping[0] yetki hatası eşleme alan hatası, başlatma kapalı (spec §13.2)", async () => {
+  it("INSERT yetkisiz rol (csv_target: canInsert false, tüm kolonlar insertable false): plan istenmez, gerekçe noInsert (I1)", async () => {
     const s = setup();
-    s.api.csvImportPlan.mockResolvedValue(planOk({ statements: [], errors: [{ path: "mapping[0]", message: "Bu kolona yazma yetkiniz yok." }] }));
+    const t = target([col("id", { insertable: false }), col("ad", { insertable: false }), col("yas", { insertable: false })]);
+    t.source.canInsert = false;
+    s.api.csvTarget.mockResolvedValue(t);
     const { c } = await atStep3(s);
-    expect(c.state()?.serverIssues).toEqual([{ path: "mapping[0]", message: "Bu kolona yazma yetkiniz yok." }]);
-    expect(c.state()?.planError).toBeNull();
+    expect(c.state()?.mapping).toEqual([null, null, null]);
+    expect(s.api.csvImportPlan).not.toHaveBeenCalled();
+    expect(c.state()?.plan).toBeNull();
+    expect(c.state()?.planBusy).toBe(false);
+    expect(c.gate().input.noInsert).toBe(true);
     c.setCheck("insert", true);
     expect(c.gate().can).toBe(false);
+    expect(c.gate().reason).toBe(tc.gate.reason.noInsert);
+    c.setTruncate(true);
+    await vi.advanceTimersByTimeAsync(PLAN_DELAY_MS);
+    expect(s.api.csvImportPlan).not.toHaveBeenCalled();
+  });
+
+  it("kısmi kolon yetkisi: yetkisiz kolon eşlenmez, başlatma kapısı açılabilir (I1)", async () => {
+    const s = setup();
+    s.api.csvTarget.mockResolvedValue(target([col("id"), col("ad", { insertable: false }), col("yas")]));
+    const { c } = await atStep3(s);
+    expect(c.state()?.mapping).toEqual(["id", null, "yas"]);
+    expect(c.gate().input.noInsert).toBe(false);
+    c.setCheck("insert", true);
+    expect(c.gate().can).toBe(true);
   });
 
   it("plan_changed → notice table, hedef yeniden okunur, eşleme yeniden kurulur, plan yeniden istenir", async () => {
@@ -937,6 +958,17 @@ describe("start", () => {
     expect(s.refreshInspector).not.toHaveBeenCalled();
   });
 
+  it("unknown → refreshInspector bir kez (satırlar eklenmiş olabilir), hafıza yazılmaz (M6)", async () => {
+    const { s, c } = await startable();
+    s.api.csvImportStart.mockResolvedValueOnce(summaryOk({
+      outcome: "unknown", rows: null, error: { sqlstate: null, message: "Sonuç bilinmiyor; tabloyu denetleyin.", detail: null, hint: null },
+    }));
+    await c.start();
+    expect(c.state()?.phase).toBe("done");
+    expect(s.refreshInspector).toHaveBeenCalledTimes(1);
+    expect(importMemory(memoryKey("S1", 5, 42))).toBeUndefined();
+  });
+
   it("file_changed → notice file, csvInspect hemen, ready, step korunur, onaylar sıfır (damga anahtarda)", async () => {
     const { s, c } = await startable();
     s.api.csvImportStart.mockRejectedValueOnce(err("file_changed", "Dosya önizlemeden sonra değişti; lütfen önizlemeyi yenileyin."));
@@ -1086,6 +1118,34 @@ describe("kapatma (çalışırken)", () => {
     await flush();
     expect(s.onClosed).toHaveBeenCalledTimes(1);
     expect(c.state()).toBeNull();
+  });
+
+  it("answerClose(true) sonrası geç iptal (success) → kapanmaz, sonuç ve not gösterilir, closing false (I2)", async () => {
+    const { s, c, run } = await running();
+    c.requestClose();
+    c.answerClose(true);
+    run.resolve(summaryOk({ notes: ["İptal geç kaldı; veri kaydedildi."] }));
+    await flush();
+    expect(s.onClosed).not.toHaveBeenCalled();
+    const st = c.state()!;
+    expect(st.phase).toBe("done");
+    expect(st.closing).toBe(false);
+    expect(st.summary?.outcome).toBe("success");
+    expect(st.summary?.notes).toEqual(["İptal geç kaldı; veri kaydedildi."]);
+    expect(s.refreshInspector).toHaveBeenCalledTimes(1);
+    c.requestClose();
+    expect(s.onClosed).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(["failed", "unknown"] as const)("answerClose(true) sonrası %s → kapanmaz, sonuç görünür (I2)", async (outcome) => {
+    const { s, c, run } = await running();
+    c.answerClose(true);
+    run.resolve(summaryOk({ outcome, rows: null, error: { sqlstate: null, message: "x", detail: null, hint: null } }));
+    await flush();
+    expect(s.onClosed).not.toHaveBeenCalled();
+    expect(c.state()?.phase).toBe("done");
+    expect(c.state()?.closing).toBe(false);
+    expect(c.state()?.summary?.outcome).toBe(outcome);
   });
 
   it("closing iken komut hatası da kapatır", async () => {
