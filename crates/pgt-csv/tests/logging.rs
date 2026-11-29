@@ -105,12 +105,23 @@ async fn csv_logging_is_name_and_value_free() {
             out.push(format!("{req:?}"));
             let plan = fx.csv.import_plan(fx.server, fx.db, &req).await.unwrap();
             out.push(format!("{plan:?}"));
-            let (s, _) = fx.run(req.clone()).await;
+            // İçe aktarma olaylarının `Debug`'ı da taranır (`Finished` özeti, `Progress`, `Phase`).
+            let fxr = &fx;
+            let run = |req| async move {
+                let mut sink = RecSink::default();
+                let s = fxr.start_as(req, Uuid::new_v4(), true, false, &mut sink).await.expect("içe aktarma başlamadı");
+                let events: Vec<String> = sink.events.iter().map(|e| format!("{e:?}")).collect();
+                assert!(events.len() >= 2, "olay bekleniyordu");
+                (s, events)
+            };
+            let (s, events) = run(req.clone()).await;
             assert_eq!(s.outcome, CsvOutcome::Success);
             out.push(format!("{s:?}"));
+            out.extend(events);
 
             // 23505: PG DETAIL değeri içerir (yalnız özete gider, günlüğe girmez).
-            let (s, _) = fx.run(fx.request(&c, TABLE, &ok_path, CsvFormat::default(), &both, false).await).await;
+            let (s, events) = run(fx.request(&c, TABLE, &ok_path, CsvFormat::default(), &both, false).await).await;
+            out.extend(events);
             let error = s.error.clone().expect("23505 bekleniyordu");
             assert_eq!(error.sqlstate.as_deref(), Some("23505"));
             assert!(error.detail.as_deref().is_some_and(|d| d.contains(VALUE)), "DETAIL değeri içermeli");
@@ -119,9 +130,10 @@ async fn csv_logging_is_name_and_value_free() {
 
             // `csv_shape`: alan sayısı uyuşmazlığı.
             let shape = write_csv(&dir, "sekil.csv", format!("{head}{VALUE}_2,2\n{VALUE}_3,3,{VALUE}\n").as_bytes());
-            let (s, _) = fx.run(fx.request(&c, TABLE, &shape, CsvFormat::default(), &both, false).await).await;
+            let (s, events) = run(fx.request(&c, TABLE, &shape, CsvFormat::default(), &both, false).await).await;
             assert_eq!((s.outcome, s.error.as_ref().map(|e| e.sqlstate.is_none())), (CsvOutcome::Failed, Some(true)));
             out.push(format!("{s:?}"));
+            out.extend(events);
 
             // Komut hatası (bilinmeyen kolon): `Debug` alan yolunu yazar, adı yazmaz.
             let mut bad = req.clone();
@@ -160,6 +172,7 @@ async fn csv_logging_is_name_and_value_free() {
             let s = fx.start_as(req, job, true, false, &mut sink).await.unwrap();
             assert_eq!(s.outcome, CsvOutcome::Cancelled);
             out.push(format!("{s:?}"));
+            out.extend(sink.events.iter().map(|e| format!("{e:?}")));
             mgr.disconnect(ts.config.id);
             debug.lock().unwrap().extend(out);
         };
@@ -172,7 +185,21 @@ async fn csv_logging_is_name_and_value_free() {
     let logs = logs.lock().unwrap().clone();
     assert_eq!(marked(&logs), None, "günlükte işaret var (işaret uzunluğu)");
     assert!(!logs.contains("COPY "), "günlükte SQL parçası var");
-    for want in ["kind=csv_import", "kind=csv_export", "outcome=", "sqlstate=23505", "records=", "elapsed_ms="] {
+    // Olumlu denetim: önizleme, hedef, plan ve komut hatası yolları gerçekten günlüğe yazdı (taramanın boşa geçmediği).
+    for want in [
+        "kind=csv_inspect",
+        "kind=csv_target",
+        "kind=csv_import_plan",
+        "kind=csv_import",
+        "kind=csv_export",
+        "outcome=",
+        "outcome=ok",
+        "outcome=error",
+        "code=invalid_request",
+        "sqlstate=23505",
+        "records=",
+        "elapsed_ms=",
+    ] {
         assert!(logs.contains(want), "günlükte beklenen alan yok: {want}");
     }
     for outcome in ["outcome=success", "outcome=failed", "outcome=cancelled"] {

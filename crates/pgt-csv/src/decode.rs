@@ -197,47 +197,84 @@ pub(crate) fn utf8_incomplete_tail(bytes: &[u8]) -> usize {
     0
 }
 
-/// Kodlama önerisi: BOM ya da geçerli UTF-8 → `Utf8`, aksi `Win1254`. Okuma sınırında yarım kalan çok baytlı dizi
-/// (`error_len() == None`) geçerli sayılır.
-pub(crate) fn suggest_encoding(head: &[u8], bom: bool) -> CsvEncoding {
+/// Kodlama önerisi: BOM ya da geçerli UTF-8 → `Utf8`, aksi `Win1254`. Okuma sınırında (`eof = false`) yarım kalan çok
+/// baytlı dizi (`error_len() == None`) geçerli sayılır; dosya sonunda (`eof = true`) yarım dizi geçersizdir.
+pub(crate) fn suggest_encoding(head: &[u8], bom: bool, eof: bool) -> CsvEncoding {
     if bom {
         return CsvEncoding::Utf8;
     }
     match std::str::from_utf8(head) {
         Ok(_) => CsvEncoding::Utf8,
-        Err(e) if e.error_len().is_none() => CsvEncoding::Utf8,
+        Err(e) if e.error_len().is_none() && !eof => CsvEncoding::Utf8,
         Err(_) => CsvEncoding::Win1254,
     }
 }
 
-/// Ayırıcı önerisi: ilk fiziksel kaydın tırnak dışındaki `,` `;` `\t` `|` sayımı. En çok görülen tek aday seçilir;
-/// eşitlik ya da hiç aday yoksa `,`. Tırnak (`q`) her görüldüğünde tırnak durumu değişir; çift tırnak (`""`) iki
-/// kez değiştirir ve sonucu bozmaz. Kayıt tırnak dışındaki ilk `\n`/`\r`'de biter.
-pub(crate) fn suggest_delimiter(head: &[u8], q: u8) -> char {
-    const CANDIDATES: [u8; 4] = *b",;\t|";
+/// Ayırıcı önerisinde örneklenen en çok kayıt.
+const DELIMITER_SAMPLE: usize = 20;
+const DELIMITER_CANDIDATES: [u8; 4] = *b",;\t|";
+
+/// İlk en çok `DELIMITER_SAMPLE` boş olmayan fiziksel kaydın tırnak dışındaki aday sayıları. Tırnak (`q`) her
+/// görüldüğünde tırnak durumu değişir; çift tırnak (`""`) iki kez değiştirir ve sonucu bozmaz. Kayıt tırnak dışındaki
+/// `\n`/`\r`'de biter. Satır sonsuz son kayıt (okuma sınırında yarım olabilir) yalnız tek kayıtsa sayılır.
+fn delimiter_counts(head: &[u8], q: u8) -> Vec<[u32; 4]> {
+    let mut records = Vec::new();
     let mut counts = [0u32; 4];
+    let mut has_bytes = false;
     let mut in_quote = false;
     for &b in head {
+        if records.len() >= DELIMITER_SAMPLE {
+            return records;
+        }
         if b == q {
             in_quote = !in_quote;
+            has_bytes = true;
             continue;
         }
         if in_quote {
             continue;
         }
         if b == b'\n' || b == b'\r' {
-            break;
+            if has_bytes {
+                records.push(std::mem::take(&mut counts));
+            }
+            has_bytes = false;
+            continue;
         }
-        if let Some(i) = CANDIDATES.iter().position(|&c| c == b) {
-            counts[i] += 1;
+        has_bytes = true;
+        if let Some(i) = DELIMITER_CANDIDATES.iter().position(|&c| c == b) {
+            counts[i] = counts[i].saturating_add(1);
         }
     }
-    let max = counts.iter().copied().max().unwrap_or(0);
-    if max == 0 || counts.iter().filter(|&&c| c == max).count() > 1 {
-        return ',';
+    if has_bytes && records.is_empty() {
+        records.push(counts);
     }
-    let i = counts.iter().position(|&c| c == max).unwrap_or(0);
-    char::from(CANDIDATES[i])
+    records
+}
+
+/// En büyük tek değerin konumu; eşitlik ya da hepsi 0 ise `None`.
+fn unique_max(values: &[u32; 4]) -> Option<usize> {
+    let max = values.iter().copied().max().unwrap_or(0);
+    if max == 0 || values.iter().filter(|&&c| c == max).count() > 1 {
+        return None;
+    }
+    values.iter().position(|&c| c == max)
+}
+
+/// Ayırıcı önerisi (`,` `;` `\t` `|`): birkaç kayıt örneklenir (`DELIMITER_SAMPLE`). Önce **tutarlı** adaylar
+/// aranır: örneklenen her kayıtta aynı, sıfırdan büyük sayıda görülen. Birden çoksa en çok görülen tek aday seçilir.
+/// Tutarlı aday yoksa ilk kaydın en çok görülen tek adayı seçilir. Eşitlik ya da hiç aday yoksa `,`.
+pub(crate) fn suggest_delimiter(head: &[u8], q: u8) -> char {
+    let records = delimiter_counts(head, q);
+    let Some(first) = records.first() else { return ',' };
+    let mut consistent = [0u32; 4];
+    for i in 0..DELIMITER_CANDIDATES.len() {
+        if first[i] > 0 && records.iter().all(|r| r[i] == first[i]) {
+            consistent[i] = first[i];
+        }
+    }
+    let pick = if consistent.iter().any(|&c| c > 0) { unique_max(&consistent) } else { unique_max(first) };
+    pick.map_or(',', |i| char::from(DELIMITER_CANDIDATES[i]))
 }
 
 #[cfg(test)]
@@ -312,17 +349,22 @@ mod tests {
 
     #[test]
     fn encoding_suggestion() {
-        assert_eq!(suggest_encoding(TR_BYTES, true), CsvEncoding::Utf8);
-        assert_eq!(suggest_encoding("ad;şehir\r\n".as_bytes(), false), CsvEncoding::Utf8);
-        assert_eq!(suggest_encoding(b"ascii,only\n", false), CsvEncoding::Utf8);
-        assert_eq!(suggest_encoding(TR_BYTES, false), CsvEncoding::Win1254);
+        for eof in [false, true] {
+            assert_eq!(suggest_encoding(TR_BYTES, true, eof), CsvEncoding::Utf8);
+            assert_eq!(suggest_encoding("ad;şehir\r\n".as_bytes(), false, eof), CsvEncoding::Utf8);
+            assert_eq!(suggest_encoding(b"ascii,only\n", false, eof), CsvEncoding::Utf8);
+            assert_eq!(suggest_encoding(TR_BYTES, false, eof), CsvEncoding::Win1254);
+        }
         // 1 MiB sınırında yarım kalan `ğ` (C4 9F'nin ilk baytı) geçerli sayılır.
         let mut head = vec![b'a'; 1024 * 1024 - 1];
         head.push(0xC4);
-        assert_eq!(suggest_encoding(&head, false), CsvEncoding::Utf8);
+        assert_eq!(suggest_encoding(&head, false, false), CsvEncoding::Utf8);
+        // Dosya sonunda yarım dizi geçersizdir (tek baytlı kodlamadaki son harf, ör. CP1254 `Ä`).
+        assert_eq!(suggest_encoding(&head, false, true), CsvEncoding::Win1254);
+        assert_eq!(suggest_encoding(b"ad\xE2\x82", false, true), CsvEncoding::Win1254);
         // Ortadaki geçersiz bayt geçerli sayılmaz.
         head.extend_from_slice(b"x");
-        assert_eq!(suggest_encoding(&head, false), CsvEncoding::Win1254);
+        assert_eq!(suggest_encoding(&head, false, false), CsvEncoding::Win1254);
     }
 
     #[test]
@@ -334,10 +376,29 @@ mod tests {
         assert_eq!(suggest_delimiter(b"abc\n", b'"'), ',');
         assert_eq!(suggest_delimiter(b"a\tb\tc,d\r\n", b'"'), '\t');
         assert_eq!(suggest_delimiter(b"a|b|c\n", b'"'), '|');
-        // Yalnız ilk kayıt sayılır; tırnak içindeki satır sonu kaydı bitirmez.
+        // Tutarlı aday yoksa ilk kayıt belirler; tırnak içindeki satır sonu kaydı bitirmez.
         assert_eq!(suggest_delimiter(b"a\n;;;;\n", b'"'), ',');
         assert_eq!(suggest_delimiter(b"\"a\n;\";b;c\n", b'"'), ';');
         // Tırnak isteğin `format.quote`'udur.
         assert_eq!(suggest_delimiter(b"'x;y;z',b\n", b'\''), ',');
+    }
+
+    /// Birkaç kayıt örneklenir: başlıkta virgüllü tırnaksız adlar olsa da her kayıtta aynı sayıda görülen `;` seçilir.
+    #[test]
+    fn delimiter_suggestion_samples_several_records() {
+        let file = b"Ad, Soyad, Unvan;Sehir\nAli;Izmir\n\nVeli;Mugla\r\nAyse;Bursa\n";
+        assert_eq!(suggest_delimiter(file, b'"'), ';');
+        // Yalnız ilk kayıt: virgül kazanırdı.
+        assert_eq!(suggest_delimiter(b"Ad, Soyad, Unvan;Sehir\n", b'"'), ',');
+        // İki tutarlı aday: en çok görülen; eşitse `,`.
+        assert_eq!(suggest_delimiter(b"a|b|c;d\n1|2|3;4\n", b'"'), '|');
+        assert_eq!(suggest_delimiter(b"a|b;c\n1|2;3\n", b'"'), ',');
+        // Örnek sınırından sonraki kayıtlar sayılmaz.
+        let mut many = b"a;b\n".repeat(DELIMITER_SAMPLE);
+        many.extend_from_slice(b"a,b,c,d,e\n");
+        assert_eq!(suggest_delimiter(&many, b'"'), ';');
+        // Satır sonsuz son kayıt (okuma sınırında yarım olabilir) tutarlılığı bozmaz.
+        assert_eq!(suggest_delimiter(b"a;b\n1;2\n3;4;5;6", b'"'), ';');
+        assert_eq!(suggest_delimiter(b"", b'"'), ',');
     }
 }

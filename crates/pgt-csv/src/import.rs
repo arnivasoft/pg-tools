@@ -298,6 +298,15 @@ pub(crate) fn ms(d: Duration) -> u64 {
     u64::try_from(d.as_millis()).unwrap_or(u64::MAX)
 }
 
+/// Kayıttan önce iptal edilmiş iş (ön iptal, `jobs.rs`): dosya, bağlantı ve `.tmp` açılmadan `started` +
+/// `finished(cancelled)` gönderilir. Sayılar sıfırdır.
+pub(crate) fn pre_cancelled(events: &mut impl EventSink) -> CsvSummary {
+    let _ = events.send(CsvEvent::Started);
+    let summary = finish_summary(Ending::cancelled(), 0, 0, false, false, 0);
+    let _ = events.send(CsvEvent::Finished(summary.clone()));
+    summary
+}
+
 /// Olay gönderir; alıcı gittiyse iş iptal edilir (yedekleme emsali).
 pub(crate) fn emit(events: &mut impl EventSink, ctl: &JobCtl, e: CsvEvent) {
     if !events.send(e) {
@@ -365,8 +374,8 @@ impl CsvManager {
     }
 
     /// Kapı sırası (Karar 14): kayıtsız sunucu → kilit (yalnız registry; dosya, katalog ve bağlantı açılmaz) → biçim →
-    /// kaynak + alan sayısı yoklaması → `import_gate` (istek, `fingerprint`, `fileStamp`, onaylar) → iş kaydı → dosya
-    /// → özel bağlantı → yürütme.
+    /// kaynak + alan sayısı yoklaması → `import_gate` (istek, `fingerprint`, `fileStamp`, onaylar) → iş kaydı (ön
+    /// iptalde `cancelled` özeti) → dosya → özel bağlantı → yürütme.
     #[allow(clippy::too_many_arguments)]
     async fn import_start_inner(
         &self,
@@ -393,6 +402,10 @@ impl CsvManager {
         import_gate(false, &errors, fingerprint_ok, stamp_ok, req.truncate, guard.production, confirmed, confirmed_production)?;
 
         let (ctl, _job) = self.jobs.register(job_id)?;
+        if ctl.is_cancelled() {
+            // Ön iptal: dosya açılmaz, bağlantı kurulmaz; TRUNCATE ve COPY gönderilmez.
+            return Ok(pre_cancelled(events));
+        }
         let file = tokio::fs::File::open(path).await.map_err(|e| CsvError::invalid_source(&e))?;
         let profile = SessionProfile::Transfer { read_only: false, lock_timeout_ms: req.lock_timeout_ms };
         let conn = self.mgr.open_dedicated(server, Target::Database(db_oid), profile).await?;
@@ -490,7 +503,12 @@ impl Job<'_> {
         let path = Path::new(&self.req.path);
         let (selected, _) = import_columns(&self.req.mapping);
         let record = pg_line_record(path, &self.req.format, &selected, n, self.ctl).await?;
-        rescan_record(path, &self.req.format, record, self.ctl).await
+        rescan_record(path, &self.req.format, self.k(), record, self.ctl).await
+    }
+
+    /// İzdüşümün K'si (eşleme uzunluğu); yeniden tarama aynı numaralandırmayı kullanır.
+    fn k(&self) -> Option<u32> {
+        Some(u32::try_from(self.req.mapping.len()).unwrap_or(u32::MAX))
     }
 
     /// Bayraksız hata → `Failed`. `csv_shape` ve COPY bağlamlı PG hatasında hatalı kayıt dosya yeniden taranarak
@@ -505,7 +523,7 @@ impl Job<'_> {
                 None,
             ),
             Fail::Shape(s) => {
-                let record = rescan_record(path, &self.req.format, s.record, self.ctl).await.unwrap_or_else(|| {
+                let record = rescan_record(path, &self.req.format, self.k(), s.record, self.ctl).await.unwrap_or_else(|| {
                     CsvFailedRecord { record: s.record, line: s.line, raw: String::new(), raw_truncated: false, column: None }
                 });
                 let error = CsvDbError { sqlstate: None, message: s.message(), detail: None, hint: None };
@@ -840,8 +858,10 @@ mod tests {
         assert_send(m.import_start(Uuid::nil(), 1, req, Uuid::nil(), true, false, &mut sink));
     }
 
+    /// Yalnız kayıtsız sunucu kapısını sınar; kilit ve G/Ç öncesi kapıların Docker kanıtı `tests/import.rs`
+    /// `import_gates`'tedir.
     #[tokio::test]
-    async fn import_start_gates_before_io() {
+    async fn import_start_rejects_unknown_server() {
         let m = CsvManager::new(Arc::new(ConnectionManager::new()), Arc::new(RwLock::new(Registry::unavailable("servers.json"))));
         let req = CsvImportRequest {
             path: "goreli.csv".into(),

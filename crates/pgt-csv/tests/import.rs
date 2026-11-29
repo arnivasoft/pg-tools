@@ -97,6 +97,10 @@ async fn csv_target_kinds_flags_and_roles() {
             // Yabancı tablo `Table` türüyle gelse de `relkind` reddeder; tablo olmayan tür yüklenmeden reddedilir.
             assert_eq!(f.err(ObjectKind::Table, oid_of(&c, "ft").await).await, only_table);
             assert_eq!(f.err(ObjectKind::Sequence, plain).await, only_table);
+            // `Table` türüyle gelen r/p/v/m/f dışı oid (sequence, indeks) da aynı reddi alır (spec §3.5).
+            sql(&c, "CREATE SEQUENCE s_csv").await;
+            assert_eq!(f.err(ObjectKind::Table, oid_of(&c, "s_csv").await).await, only_table);
+            assert_eq!(f.err(ObjectKind::Table, oid_of(&c, "t_plain_pkey").await).await, only_table);
 
             // Sistem şeması.
             let pg_class = oid_of(&c, "pg_catalog.pg_class").await;
@@ -148,6 +152,9 @@ fn header() -> CsvFormat {
 
 /// BOM + başlık + her 100. kayıttan önce iki boş satır + her 7. kayıtta çok satırlı tırnaklı `v`; `bad` kaydında
 /// `id` = `x`. İkinci değer her kaydın başladığı fiziksel satırdır (dizin = kayıt − 1).
+///
+/// İkizi `src/errors.rs` testlerindedir (`hard_file`; birim testi bu ikiliye erişemez). İkisi aynı baytları üretmeli:
+/// biri değişirse öteki de değişir (PG satırı 1586 ↔ kayıt 1234 eşlemesi ikisinde de sabittir).
 fn hard_file(total: u64, bad: u64) -> (Vec<u8>, Vec<u64>) {
     let mut v = b"\xEF\xBB\xBFid,v\r\n".to_vec();
     let mut line = 2u64;
@@ -362,6 +369,21 @@ async fn import_truncate() {
         let dir = tempfile::tempdir().unwrap();
         let both = [Some("id"), Some("v")];
 
+        // Ön iptal (final inceleme I2): `csv_cancel` başlatmadan önce geldi. TRUNCATE'li iş dosya ve bağlantı açmadan
+        // `cancelled` biter; olaylar yalnız `started` + `finished`; tablo değişmez; oturum açılmaz.
+        let path = write_csv(dir.path(), "on_iptal.csv", b"id,v\n10,a\n");
+        let req = fx.request(&c, "t", &path, header(), &both, true).await;
+        let job = Uuid::new_v4();
+        assert!(!fx.csv.cancel(job), "çalışan iş yok");
+        let mut sink = RecSink::default();
+        let s = fx.start_as(req, job, true, false, &mut sink).await.unwrap();
+        assert_eq!((s.outcome, s.truncated, s.records, s.bytes, s.rows), (CsvOutcome::Cancelled, false, 0, 0, None));
+        assert_eq!((s.error.as_ref(), s.failed_record.as_ref()), (None, None));
+        assert_eq!(sink.shape(), ["started", "finished"]);
+        assert_eq!(sink.finished(), Some(&s));
+        assert_eq!(ids(&c, "t").await, [1, 2]);
+        assert_no_sessions(&admin_client(&ts, &ts.config.maintenance_db).await, &db).await;
+
         // Son kayıtta başarısız yükleme: eski satırlar aynen geri gelir, `truncated = false`.
         let path = write_csv(dir.path(), "son.csv", b"id,v\n10,a\n11,b\nx,c\n");
         let (s, shape) = fx.run(fx.request(&c, "t", &path, header(), &both, true).await).await;
@@ -493,6 +515,14 @@ async fn import_gates() {
         // Kilitsiz bağlantısız sunucu → `not_connected`.
         let unlocked = manager(offline, &ts.config, db_oid, false, None);
         assert_eq!(unlocked.code(good.clone(), true, false).await.code, "not_connected");
+        assert_eq!(csv_sessions(&admin, &db, false).await, 0);
+
+        // `\` ve `.` ayırıcı (istemci kuralı, final inceleme I1) → `format.delimiter`; bağlantı açılmaz.
+        for d in ["\\", "."] {
+            let bad = CsvImportRequest { format: CsvFormat { delimiter: d.into(), ..header() }, ..good.clone() };
+            let p = fx.code(bad, true, false).await;
+            assert_eq!((p.code.as_str(), p.detail.as_deref()), ("invalid_request", Some("format.delimiter")));
+        }
         assert_eq!(csv_sessions(&admin, &db, false).await, 0);
 
         // Onay her zaman istenir.

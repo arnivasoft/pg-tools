@@ -101,7 +101,26 @@ mod tests {
 
     use super::*;
 
-    /// Komut katmanının gördüğü kodlar spec §3.10 listesindedir (`config` dışa aktarma hedefi için).
+    /// Varyant sırası ve spec kodu (`Core` pgt-core'un kodlarıdır; vakada ayrıca yazılır). `match` kapsayıcıdır:
+    /// yeni bir `CsvError` varyantı bu işlevi derlenmez kılar, böylece tablo ve vakalar güncellenmeden geçemez.
+    fn variant(e: &CsvError) -> (usize, Option<&'static str>) {
+        match e {
+            CsvError::Core(_) => (0, None),
+            CsvError::Locked => (1, Some("locked")),
+            CsvError::InvalidRequest { .. } => (2, Some("invalid_request")),
+            CsvError::PlanChanged => (3, Some("plan_changed")),
+            CsvError::FileChanged => (4, Some("file_changed")),
+            CsvError::ConfirmationRequired => (5, Some("confirmation_required")),
+            CsvError::ProductionConfirmationRequired => (6, Some("production_confirmation_required")),
+            CsvError::InvalidSource { .. } => (7, Some("invalid_source")),
+            CsvError::DuplicateJob => (8, Some("invalid")),
+            CsvError::Config(_) => (9, Some("config")),
+        }
+    }
+    const VARIANTS: usize = 10;
+
+    /// Komut katmanının gördüğü kodlar spec §3.10 listesindedir (`config` dışa aktarma hedefi için). Her varyant en az
+    /// bir vakada yer alır.
     #[test]
     fn error_codes_match_spec_table() {
         let cases: Vec<(CsvError, &str)> = vec![
@@ -118,11 +137,18 @@ mod tests {
             (CsvError::DuplicateJob, "invalid"),
             (CsvError::Config(pgt_csv::EXPORT_TARGET_MSG), "config"),
         ];
+        let mut seen = [false; VARIANTS];
         for (e, code) in &cases {
             let p = ErrorPayload::from(e);
             assert_eq!(p.code, *code, "{e:?}");
             assert!(!p.message.is_empty());
+            let (i, spec) = variant(e);
+            if let Some(spec) = spec {
+                assert_eq!(spec, *code, "{e:?}");
+            }
+            seen[i] = true;
         }
+        assert!(seen.iter().all(|s| *s), "her CsvError varyantı bir vakada olmalı");
         let p = ErrorPayload::from(CsvError::InvalidRequest { path: "mapping[1]".into(), message: "x".into() });
         assert_eq!(p.detail.as_deref(), Some("mapping[1]"));
     }

@@ -30,7 +30,10 @@ pub const HINT_23502: &str = "NOT NULL kolon boş: kolon eşlenmemiş ya da değ
 pub const HINT_23505: &str = "Tabloda aynı anahtarlı satır var; gerekirse \"Önce tabloyu boşalt\"ı seçin.";
 pub const HINT_23503: &str = "Başvurulan satır yok.";
 pub const HINT_23514: &str = "Satır bir CHECK kısıtını ihlal ediyor.";
-pub const HINT_42501: &str = "Tabloya INSERT (ya da TRUNCATE) yetkiniz yok.";
+/// 42501 (içe aktarma): tablo INSERT/TRUNCATE yetkisi ya da eşlenmeyen `serial` (`nextval` varsayılanlı) kolonun
+/// sequence `USAGE`'ı. Identity kolonu sequence'ı yetki denetimsiz kullanır (PG `NextValueExpr`); bu yüzden metinde yok.
+pub const HINT_42501: &str =
+    "Yetkiniz yok: tabloya INSERT ya da TRUNCATE, ya da eşlenmeyen serial kolonun sequence'ına USAGE gerekir.";
 /// 0A000, COPY evresi.
 pub const HINT_RLS: &str = "Satır düzeyi güvenlik (RLS) etkin tabloya COPY ile yükleme yapılamaz.";
 /// 0A000, TRUNCATE evresi.
@@ -86,22 +89,28 @@ pub(crate) fn hint_for(op: Op, phase: Option<CsvPhase>, sqlstate: &str) -> Optio
 
 /// `DbError::where_()`'dan gönderilen kayıt numarası ve (varsa) kolon adı (spec §3.8).
 ///
-/// Satırlar arasında `COPY {relname}, ` önekiyle başlayan **ilk** satır alınır (`relname` PG'nin yazdığı nitelenmemiş
-/// addır; virgüllü ad da doğru ayrılır, başka tablonun satırı eşleşmez). Önekten sonraki ilk ondalık sayı N'dir. Kalan
-/// metin `, <tek sözcük> <kolon>` ise ve kolondan sonra `:` ya da satır sonu geliyorsa kolon bilinen listeden alınır
-/// (uzun ad önce; `"x: y"` gibi adlar için). Sözcükler ("line"/"satır", "column"/"sütun") okunmaz.
+/// `COPY {relname}, ` önekiyle başlayan **ilk** satır alınır (`relname` PG'nin yazdığı nitelenmemiş addır; virgüllü ad
+/// da doğru ayrılır, başka tablonun satırı eşleşmez). Önek bir satır başında aranır ama satır sonlarını kapsayabilir:
+/// tablo ya da kolon adı satır sonu içerse de (PG adı olduğu gibi yazar) bağlam bulunur. Önekten sonraki ilk ondalık
+/// sayı N'dir (aynı satırda olmalı). Kalan metin `, <tek sözcük> <kolon>` ise ve kolondan sonra `:`, satır sonu ya da
+/// metin sonu geliyorsa kolon bilinen listeden alınır (uzun ad önce; `"x: y"` gibi adlar için). Sözcükler
+/// ("line"/"satır", "column"/"sütun") okunmaz. Dilimler yalnız `find` sonuçlarıyladır: girdi ne olursa olsun panik yok.
 pub(crate) fn parse_copy_context(where_: &str, relname: &str, columns: &[String]) -> Option<(u64, Option<String>)> {
     let prefix = format!("COPY {relname}, ");
-    let line = where_.lines().find_map(|l| l.trim_start().strip_prefix(prefix.as_str()))?;
-    let start = line.find(|c: char| c.is_ascii_digit())?;
-    let digits = &line[start..];
+    let starts = std::iter::once(0).chain(where_.match_indices('\n').map(|(i, _)| i + 1));
+    let rest = starts
+        .filter_map(|i| where_.get(i..))
+        .find_map(|l| l.trim_start_matches(|c: char| c.is_whitespace() && c != '\n').strip_prefix(prefix.as_str()))?;
+    let line_end = rest.find('\n').unwrap_or(rest.len());
+    let start = rest[..line_end].find(|c: char| c.is_ascii_digit())?;
+    let digits = &rest[start..];
     let end = digits.find(|c: char| !c.is_ascii_digit()).unwrap_or(digits.len());
     let n: u64 = digits[..end].parse().ok()?;
     let column = column_after(&digits[end..], columns);
     Some((n, column))
 }
 
-/// `, <sözcük> <kolon>(:|$)` → kolon (bilinen adlardan, uzun ad önce).
+/// `, <sözcük> <kolon>(:|\n|$)` → kolon (bilinen adlardan, uzun ad önce).
 fn column_after(rest: &str, columns: &[String]) -> Option<String> {
     let rest = rest.strip_prefix(", ")?;
     let (word, name_part) = rest.split_once(' ')?;
@@ -115,7 +124,7 @@ fn column_after(rest: &str, columns: &[String]) -> Option<String> {
         .find(|c| {
             name_part
                 .strip_prefix(c.as_str())
-                .is_some_and(|after| after.is_empty() || after.starts_with(':'))
+                .is_some_and(|after| after.is_empty() || after.starts_with(':') || after.starts_with(['\n', '\r']))
         })
         .cloned()
 }
@@ -174,9 +183,17 @@ async fn scan<V: Visitor>(
 /// (BOM, başlık, boş satır) ile okunur ve `n`'inci gönderilen kayıt bulunur (`n = 0` başlıktır). `line` kaydın
 /// başladığı fiziksel satırdır; `raw` en çok `RAW_MAX` ham baytın seçili kodlamayla çözümüdür (kesilen UTF-8 dizisi
 /// atılır; görünür kılma ön yüzün işidir, B4). Kayıt bulununca okuma durur. İptal bayrağı her dilimde denetlenir
-/// (`None`); olay gönderilmez. Dosya açılamaz ya da kayıt yoksa `None`; `column` çağıranındır.
-pub(crate) async fn rescan_record(path: &Path, f: &CsvFormat, n: u64, ctl: &JobCtl) -> Option<CsvFailedRecord> {
-    let mut counter = Counter::new(Dialect::from_format(f), f.header, Some(n));
+/// (`None`); olay gönderilmez. Dosya açılamaz ya da kayıt yoksa `None`; `column` çağıranındır. `k_hint` izdüşümün
+/// K'sidir (eşleme uzunluğu): numaralandırma izdüşümünkiyle aynı kalır (ilk kayıt boş satırsa ya da başlık K'ye
+/// uymuyorsa da).
+pub(crate) async fn rescan_record(
+    path: &Path,
+    f: &CsvFormat,
+    k_hint: Option<u32>,
+    n: u64,
+    ctl: &JobCtl,
+) -> Option<CsvFailedRecord> {
+    let mut counter = Counter::new(Dialect::from_format(f), f.header, k_hint, Some(n));
     scan(path, f, ctl, &mut counter, |c| c.found().is_some(), |c, s| {
         // Satır sonsuz son kayıt ya da kapanmamış tırnakla biten hedef.
         let _ = c.finish(s);
@@ -229,7 +246,8 @@ impl<'a> PgLines<'a> {
         PgLines {
             d,
             selected,
-            rules: RecordRules::new(header, None),
+            // K izdüşümünkiyle aynı (seçim uzunluğu = eşleme uzunluğu).
+            rules: RecordRules::new(header, Some(u32::try_from(selected.len()).unwrap_or(u32::MAX))),
             target,
             lines: 0,
             eol_known: false,
@@ -389,6 +407,26 @@ mod tests {
         assert_eq!(parse_copy_context("COPY tt, line 2", "t", &c), None);
     }
 
+    /// Satır sonu içeren tablo ve kolon adları (PG adı olduğu gibi yazar); `\r\n`; hiçbir girdide panik yok.
+    #[test]
+    fn context_names_with_newlines_never_panic() {
+        let c = cols(&["v", "x\ny"]);
+        assert_eq!(parse_copy_context("COPY a\nb, line 3, column v: \"1\"", "a\nb", &c), Some((3, Some("v".into()))));
+        assert_eq!(parse_copy_context("f() line 1\nCOPY a\nb, line 4", "a\nb", &c), Some((4, None)));
+        assert_eq!(parse_copy_context("COPY t, line 5, column x\ny: \"q\"", "t", &c), Some((5, Some("x\ny".into()))));
+        assert_eq!(parse_copy_context("COPY t, line 6, column v\nPL/pgSQL function f()", "t", &c), Some((6, Some("v".into()))));
+        assert_eq!(parse_copy_context("COPY t, line 7, column v\r\nx", "t", &c), Some((7, Some("v".into()))));
+        // Sayı önek satırında olmalı; başka tablonun satırı eşleşmez.
+        assert_eq!(parse_copy_context("COPY t, \nline 8", "t", &c), None);
+        assert_eq!(parse_copy_context("COPY a, line 2", "a\nb", &c), None);
+        for s in ["", "\n", "COPY", "COPY t,", "COPY t, ", "COPY t, line", "\nCOPY t, ş9", "COPY t, line 9, ", "COPY t, line 9, column"] {
+            let _ = parse_copy_context(s, "t", &c);
+            let _ = parse_copy_context(s, "", &c);
+            let _ = parse_copy_context(s, "t\n", &[]);
+        }
+        assert_eq!(parse_copy_context("COPY t, line 99999999999999999999999", "t", &c), None);
+    }
+
     #[test]
     fn hints_match_spec_table() {
         use CsvPhase::*;
@@ -453,6 +491,8 @@ mod tests {
 
     /// BOM + başlık + her 100. kayıttan önce iki boş satır + her 7. kayıtta çok satırlı tırnaklı alan; `bad` kaydında
     /// `id` = `x`. İkinci değer: her kaydın başladığı fiziksel satır (dizin = kayıt − 1).
+    ///
+    /// İkizi `tests/import.rs`'tedir (Docker testi; bütünleşik test bu modüle erişemez). İkisi aynı baytları üretmeli.
     fn hard_file(total: u64, bad: u64) -> (Vec<u8>, Vec<u64>) {
         let mut v = b"\xEF\xBB\xBFid,v\r\n".to_vec();
         let mut line = 2u64;
@@ -487,20 +527,38 @@ mod tests {
         let (bytes, lines) = hard_file(1300, 1234);
         let path = write(&dir, &bytes);
         let (f, ctl) = (CsvFormat::default(), JobCtl::default());
-        let r = rescan_record(&path, &f, 1234, &ctl).await.unwrap();
+        let r = rescan_record(&path, &f, None,1234, &ctl).await.unwrap();
         assert_eq!((r.record, r.line, r.raw.as_str(), r.raw_truncated), (1234, lines[1233], "x,düz 1234", false));
         assert_eq!(r.column, None);
         // Fiziksel satır, çok satırlı alanlar ve boş satırlar yüzünden kayıt numarasından büyüktür.
         assert!(r.line > 1234 + 1);
-        let r = rescan_record(&path, &f, 1232, &ctl).await.unwrap();
+        let r = rescan_record(&path, &f, None,1232, &ctl).await.unwrap();
         assert_eq!((r.line, r.raw.as_str()), (lines[1231], "1232,\"çok\nsatırlı\r\nalan 1232\""));
-        assert_eq!(rescan_record(&path, &f, 1300, &ctl).await.unwrap().line, lines[1299]);
-        assert_eq!(rescan_record(&path, &f, 0, &ctl).await.unwrap().raw, "id,v");
-        assert!(rescan_record(&path, &f, 1301, &ctl).await.is_none());
-        assert!(rescan_record(&dir.path().join("yok.csv"), &f, 1, &ctl).await.is_none());
+        assert_eq!(rescan_record(&path, &f, None,1300, &ctl).await.unwrap().line, lines[1299]);
+        assert_eq!(rescan_record(&path, &f, None,0, &ctl).await.unwrap().raw, "id,v");
+        assert!(rescan_record(&path, &f, None,1301, &ctl).await.is_none());
+        assert!(rescan_record(&dir.path().join("yok.csv"), &f, None,1, &ctl).await.is_none());
         // İptal → `None`.
         ctl.cancel();
-        assert!(rescan_record(&path, &f, 1234, &ctl).await.is_none());
+        assert!(rescan_record(&path, &f, None,1234, &ctl).await.is_none());
+    }
+
+    /// `k_hint` (eşleme uzunluğu) ile yeniden tarama izdüşümün numaralandırmasını izler: K = 2 iken baştaki boş satır
+    /// atlanır; ipucusuz K = 1 olur ve numaralar kayar. Başlık K'ye uymazsa 0. kayıt başlıktır.
+    #[tokio::test]
+    async fn rescan_k_hint_matches_projection() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctl = JobCtl::default();
+        let no_header = CsvFormat { header: false, ..CsvFormat::default() };
+        let path = write(&dir, b"\n1,2\n3,x\n");
+        let r = rescan_record(&path, &no_header, Some(2), 2, &ctl).await.unwrap();
+        assert_eq!((r.record, r.line, r.raw.as_str()), (2, 3, "3,x"));
+        assert_eq!(rescan_record(&path, &no_header, None, 2, &ctl).await.unwrap().raw, "1,2");
+        // PG satır eşlemesi de aynı K'yi kullanır.
+        assert_eq!(pg_line_record(&path, &no_header, &[true, true], 2, &ctl).await, Some(2));
+        let path = write(&dir, b"a,b\n1,2,3\n");
+        let r = rescan_record(&path, &CsvFormat::default(), Some(3), 0, &ctl).await.unwrap();
+        assert_eq!((r.record, r.raw.as_str()), (0, "a,b"));
     }
 
     #[tokio::test]
@@ -513,21 +571,21 @@ mod tests {
         bytes.extend("ş".repeat(2500).bytes());
         bytes.extend_from_slice(b"\nc\n");
         let path = write(&dir, &bytes);
-        let r = rescan_record(&path, &no_header, 2, &ctl).await.unwrap();
+        let r = rescan_record(&path, &no_header, None,2, &ctl).await.unwrap();
         assert!(r.raw_truncated);
         assert_eq!((r.record, r.line), (2, 2));
         assert_eq!(r.raw.len(), 4095);
         assert!(r.raw.starts_with("bş") && !r.raw.contains('\u{FFFD}'));
-        assert_eq!(rescan_record(&path, &no_header, 3, &ctl).await.unwrap().raw, "c");
+        assert_eq!(rescan_record(&path, &no_header, None,3, &ctl).await.unwrap().raw, "c");
         // WIN1254: Türkçe harfler; BOM bu kodlamada atlanmaz.
         let path = write(&dir, b"1,\xD0\xDD\xDE\xF0\xFD\xFE\n2,x");
         let win = CsvFormat { encoding: CsvEncoding::Win1254, ..no_header.clone() };
-        let r = rescan_record(&path, &win, 1, &ctl).await.unwrap();
+        let r = rescan_record(&path, &win, None,1, &ctl).await.unwrap();
         assert_eq!((r.raw.as_str(), r.raw_truncated), ("1,ĞİŞğış", false));
-        assert_eq!(rescan_record(&path, &win, 2, &ctl).await.unwrap().raw, "2,x");
+        assert_eq!(rescan_record(&path, &win, None,2, &ctl).await.unwrap().raw, "2,x");
         // Kapanmamış tırnakla biten hedef kayıt da bulunur.
         let path = write(&dir, b"a,b\n1,\"acik\nsatir");
-        let r = rescan_record(&path, &CsvFormat::default(), 1, &ctl).await.unwrap();
+        let r = rescan_record(&path, &CsvFormat::default(), None,1, &ctl).await.unwrap();
         assert_eq!((r.line, r.raw.as_str()), (2, "1,\"acik\nsatir"));
     }
 

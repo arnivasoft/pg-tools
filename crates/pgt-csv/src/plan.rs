@@ -55,6 +55,8 @@ pub(crate) fn build_plan(req: &CsvImportRequest, src: &DataSource, extra: &Targe
     let mut cols: Vec<_> = src.columns.iter().collect();
     cols.sort_by_key(|c| c.attnum);
     let mapped = |name: &str| names.contains(&name);
+    // `!generated` Karar 13 metninde yoktur ama gereklidir (§13.7): üretilmiş kolon eşlenemez (`MAPPING_GENERATED_MSG`)
+    // ve değerini her zaman ifadesinden alır; NOT NULL üretilmiş kolon için "eşlenmedi" notu yanlış uyarı olurdu.
     let mut notes: Vec<String> = cols
         .iter()
         .filter(|c| {

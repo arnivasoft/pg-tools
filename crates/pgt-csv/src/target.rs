@@ -55,6 +55,16 @@ fn reject(message: &'static str) -> CsvError {
     CsvError::InvalidRequest { path: "object".into(), message: message.into() }
 }
 
+/// `load_source` hatası. `Invalid` yalnız görüntülenemeyen nesnede gelir: `Table` türüyle gönderilen ama relkind'i
+/// r/p/v/m/f olmayan oid (sequence, indeks, bileşik tip…). Spec §3.5 gereği `invalid_request` (`object`) +
+/// `CSV_ONLY_TABLE_MSG` olur; diğer hatalar (ör. `not_found`) olduğu gibi geçer.
+fn source_error(e: pgt_core::Error) -> CsvError {
+    match e {
+        pgt_core::Error::Invalid(_) => reject(CSV_ONLY_TABLE_MSG),
+        other => CsvError::Core(other),
+    }
+}
+
 /// Saf: CSV hedefi olabilir mi (Karar 11). Önce tür, sonra sistem şeması.
 pub(crate) fn check_target(src: &DataSource) -> Result<(), CsvError> {
     if !matches!(src.relkind, RelKind::Table | RelKind::Partitioned) {
@@ -94,7 +104,8 @@ impl CsvManager {
                 let row = c.client.query_opt(EXTRA_SQL, &[&lookup.oid]).await?;
                 Ok(Ok((src, row)))
             })
-            .await??;
+            .await?
+            .map_err(source_error)?;
         let (mut src, row) = loaded;
         // Kaynak iki sorgu arasında silindiyse ek satır yoktur.
         let row = row.ok_or_else(|| pgt_core::Error::NotFound("veri kaynağı".to_string()))?;
@@ -129,6 +140,14 @@ mod tests {
         for kind in [ObjectKind::Schema, ObjectKind::Sequence, ObjectKind::Index, ObjectKind::Function] {
             assert_eq!(lookup_ref(r(kind)), None);
         }
+    }
+
+    #[test]
+    fn non_viewable_source_is_csv_only_table() {
+        let p = ErrorPayload::from(source_error(pgt_core::Error::Invalid(pgt_ddl::data::source::NOT_VIEWABLE.into())));
+        assert_eq!((p.code.as_str(), p.detail.as_deref(), p.message.as_str()), ("invalid_request", Some("object"), CSV_ONLY_TABLE_MSG));
+        let p = ErrorPayload::from(source_error(pgt_core::Error::NotFound("veri kaynağı".into())));
+        assert_eq!(p.code, "not_found");
     }
 
     #[test]

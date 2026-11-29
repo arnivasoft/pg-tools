@@ -178,10 +178,10 @@ impl Visitor for PreviewCollector {
         if !self.keeps(field) {
             return;
         }
-        let header = self.rules.header_pending();
         let cell = self.cell(field);
-        // Başlık kırpılmaz (okunan baytlarla sınırlıdır).
-        let room = if header { data.len() } else { CELL_RAW_MAX - cell.raw.len() };
+        // Başlık hücresi de en çok `CELL_RAW_MAX` ham bayt tutar (bellek); boşlukları kırpılmaz (ASCII kırpma ön yüz
+        // eşlemesinin 2. kademesidir, §13.3). PG kolon adı 63 baytı aşmadığı için kesilen ad zaten eşleşmez.
+        let room = CELL_RAW_MAX - cell.raw.len();
         if data.len() > room {
             cell.capped = true;
         }
@@ -198,7 +198,7 @@ impl Visitor for PreviewCollector {
         let cells = std::mem::take(&mut self.cur);
         match self.rules.judge(r) {
             RecordVerdict::Header => {
-                let names = cells.into_iter().map(|c| self.text(&c.raw, false)).collect();
+                let names = cells.into_iter().map(|c| self.text(&c.raw, c.capped)).collect();
                 self.header = Some(names);
             }
             RecordVerdict::Skip => {}
@@ -265,7 +265,7 @@ pub(crate) async fn inspect(path: &str, format: &CsvFormat) -> Result<CsvPreview
         file_size: meta.len(),
         file_stamp: stamp_of(&meta),
         suggested: CsvSuggestion {
-            encoding: suggest_encoding(&head, bom),
+            encoding: suggest_encoding(&head, bom, eof),
             delimiter: suggest_delimiter(&head, dialect.q).to_string(),
         },
         bom,
@@ -413,6 +413,30 @@ mod tests {
         let path = write(&dir, "h.csv", format!("a{huge}\n").as_bytes());
         let p = inspect(&path, &fmt(",", false)).await.unwrap();
         assert!(p.rows[0].cells[0].truncated && !p.invalid_bytes);
+    }
+
+    /// Başlık hücresi 4 KiB ham baytta kesilir (yarım UTF-8 dizisi atılır); baştaki/sondaki boşluk kırpılmaz.
+    #[tokio::test]
+    async fn header_cell_is_capped_not_trimmed() {
+        let dir = tempfile::tempdir().unwrap();
+        let long = format!("a{}", "ş".repeat(3000));
+        let path = write(&dir, "hc.csv", format!("{long}, id \n1,2\n").as_bytes());
+        let p = inspect(&path, &fmt(",", true)).await.unwrap();
+        let header = p.header.unwrap();
+        assert_eq!(header[0].len(), CELL_RAW_MAX - 1);
+        assert!(header[0].starts_with("aş") && !header[0].contains('\u{FFFD}') && !p.invalid_bytes);
+        assert_eq!(header[1], " id ");
+        assert_eq!(p.field_count, 2);
+    }
+
+    /// Dosya sonunda yarım kalan UTF-8 dizisi geçersizdir: öneri `WIN1254`.
+    #[tokio::test]
+    async fn truncated_utf8_at_eof_suggests_win1254() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = write(&dir, "t.csv", b"ad,il\nx,\xC4");
+        assert_eq!(inspect(&path, &fmt(",", true)).await.unwrap().suggested.encoding, CsvEncoding::Win1254);
+        let path = write(&dir, "u.csv", "ad,il\nx,ğ".as_bytes());
+        assert_eq!(inspect(&path, &fmt(",", true)).await.unwrap().suggested.encoding, CsvEncoding::Utf8);
     }
 
     #[tokio::test]

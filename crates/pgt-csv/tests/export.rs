@@ -453,6 +453,26 @@ async fn export_gates_and_locked_server() {
         let win_bom = CsvExportRequest { format: CsvFormat { encoding: CsvEncoding::Win1254, ..header() }, bom: true, ..good.clone() };
         let p = fx.export_code(win_bom).await;
         assert_eq!((p.code.as_str(), p.detail.as_deref()), ("invalid_request", Some("format.encoding")));
+        // `\` ve `.` ayırıcı (istemci kuralı, final inceleme I1) → `format.delimiter`.
+        for d in ["\\", "."] {
+            let bad = CsvExportRequest { format: CsvFormat { delimiter: d.into(), ..header() }, ..good.clone() };
+            let p = fx.export_code(bad).await;
+            assert_eq!((p.code.as_str(), p.detail.as_deref()), ("invalid_request", Some("format.delimiter")));
+        }
+        // Ön iptal (final inceleme I2): `cancelled`; hedef ve `.tmp` oluşturulmaz, bağlantı açılmaz.
+        let pre = dir.path().join("on_iptal.csv");
+        let job = Uuid::new_v4();
+        assert!(!fx.csv.cancel(job), "çalışan iş yok");
+        let mut sink = RecSink::default();
+        let req = CsvExportRequest { path: pre.to_str().unwrap().into(), ..good.clone() };
+        let s = fx.csv.export_start(fx.server, fx.db, req, job, &mut sink).await.unwrap();
+        assert_eq!(
+            (s.outcome, s.records, s.bytes, s.rows, s.output_path.as_ref(), s.error.as_ref()),
+            (CsvOutcome::Cancelled, 0, 0, None, None, None)
+        );
+        assert_eq!(sink.shape(), ["started", "finished"]);
+        assert_eq!(sink.finished(), Some(&s));
+        assert!(!pre.exists() && no_tmp(dir.path()));
         // Bayat `fingerprint` → `plan_changed`.
         sql(&c, "ALTER TABLE t ADD COLUMN z int").await;
         assert_eq!(fx.export_code(good).await.code, "plan_changed");

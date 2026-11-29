@@ -7,8 +7,14 @@
 //! - `PG_MIRRORED`: PG'nin de reddettiği kurallar: ayırıcı = tırnak; ayırıcı CR/LF; çok karakterli (ya da boş)
 //!   ayırıcı, tırnak, kaçış; NULL dizgesinin ayırıcıyı ya da tırnağı içermesi. Docker testi (`tests/validate_pg.rs`)
 //!   her birinin PG'de de reddedildiğini ve gözlenen SQLSTATE'i sabitler.
-//! - `CLIENT_ONLY`: istemcinin PG'den sıkı olduğu kurallar (yazdırılabilir aralık, boşluk tırnağı, 64 bayt, `\.`,
-//!   TAB dışı denetim karakteri). PG'de denenmez; kabul edilen her kombinasyonun PG'de geçtiği ayrıca sınanır.
+//! - `CLIENT_ONLY`: istemcinin PG'den sıkı olduğu kurallar (yazdırılabilir aralık, boşluk tırnağı, 64 bayt, `\.`
+//!   NULL dizgesi, `\` ve `.` ayırıcısı, TAB dışı denetim karakteri). PG'de denenmez; kabul edilen her kombinasyonun
+//!   PG'de geçtiği ayrıca sınanır.
+//!
+//! `\` ve `.` ayırıcısı (final inceleme I1): PG CSV kipinde ikisini de kabul eder, ama iki alanlı bir kayıt (`""` +
+//! `\` + `.` ya da `\` + `.` + `""`) tam `\.` satırı olarak gönderilir ve PG 10–17 orada veriyi bitirir (kalan
+//! satırlar sessizce atılır, COMMIT başarılı olur). Başka ayırıcıda K ≥ 2 iken her satır en az bir ayırıcı baytı
+//! içerdiği için satır `\.` olamaz; K = 1 durumunu izdüşümün `\.` koruması kapatır.
 //!
 //! İletiler sabittir: kullanıcı değeri (karakter, ad, yol) iletiye girmez. Bu dosya günlük yazmaz (Karar 19).
 
@@ -22,6 +28,8 @@ use crate::error::CsvError;
 use crate::model::{CsvEncoding, CsvExportRequest, CsvFormat, CsvImportRequest};
 
 pub(crate) const DELIMITER_MSG: &str = "Ayırıcı tek bir ASCII karakter olmalı (satır sonu olamaz).";
+/// `\` ve `.` ayırıcı olamaz (istemci kuralı; iki alanlı kayıt PG'nin veri sonu satırı `\.` olur).
+pub(crate) const DELIMITER_END_MARKER_MSG: &str = "Ayırıcı ters bölü (\\) ya da nokta (.) olamaz.";
 pub(crate) const QUOTE_MSG: &str = "Tırnak tek bir yazdırılabilir ASCII karakter olmalı.";
 pub(crate) const QUOTE_IS_DELIMITER_MSG: &str = "Ayırıcı ile tırnak aynı olamaz.";
 pub(crate) const ESCAPE_MSG: &str = "Kaçış karakteri tek bir yazdırılabilir ASCII karakter olmalı.";
@@ -71,8 +79,10 @@ fn printable_no_space(b: u8) -> bool {
 pub fn validate_format(f: &CsvFormat) -> Vec<FieldError> {
     let mut out = Vec::new();
     let d = single(&f.delimiter, delimiter_ok);
-    if d.is_none() {
-        out.push(err("format.delimiter", DELIMITER_MSG));
+    match d {
+        None => out.push(err("format.delimiter", DELIMITER_MSG)),
+        Some(b'\\' | b'.') => out.push(err("format.delimiter", DELIMITER_END_MARKER_MSG)),
+        Some(_) => {}
     }
     let q = single(&f.quote, printable_no_space);
     match q {
@@ -182,6 +192,7 @@ pub(crate) mod tests {
     /// Bütün sabit iletiler (ileti sabitliği testi).
     const ALL_MSGS: &[&str] = &[
         DELIMITER_MSG,
+        DELIMITER_END_MARKER_MSG,
         QUOTE_MSG,
         QUOTE_IS_DELIMITER_MSG,
         ESCAPE_MSG,
@@ -289,11 +300,42 @@ pub(crate) mod tests {
 
     #[test]
     fn delimiter_rules() {
-        for ok in [",", ";", "\t", "|", "'", "\\", " "] {
+        for ok in [",", ";", "\t", "|", "'", " ", ":", "#"] {
             assert!(validate_format(&fmt(ok, "\"", "\"", "")).is_empty(), "{ok:?}");
         }
         for bad in ["", ",,", "\r", "\n", "\0", "ş", "\u{7F}", "\u{1}"] {
             assert_eq!(pairs(&validate_format(&fmt(bad, "\"", "\"", ""))), [("format.delimiter", DELIMITER_MSG)], "{bad:?}");
+        }
+        // `\` ve `.`: istemci kuralı (PG kabul eder; iki alanlı kayıt `\.` satırı olur).
+        for bad in ["\\", "."] {
+            assert_eq!(
+                pairs(&validate_format(&fmt(bad, "\"", "\"", ""))),
+                [("format.delimiter", DELIMITER_END_MARKER_MSG)],
+                "{bad:?}"
+            );
+            // Tırnak ve kaçış olarak serbesttir.
+            assert!(validate_format(&fmt(",", bad, "\"", "")).is_empty(), "{bad:?}");
+            assert!(validate_format(&fmt(",", "\"", bad, "")).is_empty(), "{bad:?}");
+        }
+    }
+
+    /// `\` ve `.` ayırıcısı içe ve dışa aktarma isteğinde de `format.delimiter` ilk hatasıdır.
+    #[test]
+    fn end_marker_delimiters_rejected_for_import_and_export() {
+        let src = src4();
+        for bad in ["\\", "."] {
+            let mut imp = import_req(vec![Some("id"), Some("ad")]);
+            imp.format = fmt(bad, "\"", "\"", "");
+            assert_eq!(pairs(&validate_import(&imp, &src, Some(2))), [("format.delimiter", DELIMITER_END_MARKER_MSG)]);
+            let mut exp = export_req(None);
+            exp.format = fmt(bad, "\"", "\"", "");
+            assert_eq!(pairs(&validate_export(&exp, &src)), [("format.delimiter", DELIMITER_END_MARKER_MSG)]);
+            match first_error(validate_format(&exp.format)) {
+                Err(CsvError::InvalidRequest { path, message }) => {
+                    assert_eq!((path.as_str(), message.as_str()), ("format.delimiter", DELIMITER_END_MARKER_MSG))
+                }
+                other => panic!("{other:?}"),
+            }
         }
     }
 

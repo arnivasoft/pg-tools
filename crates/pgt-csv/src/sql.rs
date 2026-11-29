@@ -131,6 +131,22 @@ mod tests {
         insta::assert_snapshot!(cases.join("\n"));
     }
 
+    /// Anahtar sözcük adlı tanımlayıcılar (`quote_ident`'in `KEYWORDS` dalı): şema `order`, tablo `user`, kolonlar
+    /// `select`, `from`, `limit` tırnaklanır; anahtar sözcük olmayan düz ad tırnaksız kalır. `quote_ident` gevşetilirse
+    /// bu sabit bozulur.
+    #[test]
+    fn keyword_identifiers_snapshot() {
+        let user = src("order", "user", RelKind::Table);
+        let f = CsvFormat::default();
+        let cols = ["select", "from", "limit", "ad"];
+        let cases = [copy_from_sql(&user, &cols, &f), truncate_sql(&user), copy_to_sql(&user, &cols, &f)];
+        for sql in &cases {
+            assert_single(sql);
+            assert!(sql.contains("\"order\".\"user\"") && !sql.contains("\"ad\""), "{sql}");
+        }
+        insta::assert_snapshot!(cases.join("\n"));
+    }
+
     #[test]
     fn literals_are_quoted() {
         let t = src("public", "t", RelKind::Table);

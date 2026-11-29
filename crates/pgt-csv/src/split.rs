@@ -121,8 +121,8 @@ impl Splitter {
     }
 
     /// Sıradaki baytın 1 tabanlı fiziksel satırı. Tırnak içinde de `\n` ve ardından `\n` gelmeyen `\r` sayılır.
-    // Yalnız testler okur (satır numarası kayıt sonunda `RecordEnd.start_line` ile gelir).
-    #[cfg_attr(not(test), allow(dead_code))]
+    /// Yalnız testler okur (satır numarası kayıt sonunda `RecordEnd.start_line` ile gelir).
+    #[cfg(test)]
     pub fn line(&self) -> u64 {
         self.line
     }
@@ -188,7 +188,12 @@ impl Splitter {
     }
 
     fn end_record(&mut self, v: &mut impl Visitor) {
-        let r = RecordEnd { fields: self.field + 1, start_line: self.start_line, empty: self.field == 0 && !self.has_bytes };
+        // Sayaçlar doymalıdır: 4 G ayırıcılı tek kayıt taşma yerine `u32::MAX` alan bildirir (alan sayısı hatası).
+        let r = RecordEnd {
+            fields: self.field.saturating_add(1),
+            start_line: self.start_line,
+            empty: self.field == 0 && !self.has_bytes,
+        };
         v.record_end(&r);
         self.field = 0;
         self.quoted = false;
@@ -215,7 +220,7 @@ impl Splitter {
                     run = i + 1;
                     v.field_end(self.field, self.quoted);
                     if act == Act::Delim {
-                        self.field += 1;
+                        self.field = self.field.saturating_add(1);
                         self.quoted = false;
                         self.has_bytes = false;
                     } else {
@@ -435,8 +440,8 @@ impl Projector {
         self.error
     }
 
-    // Yalnız testler okur (özet boş satır sayısı taşımaz).
-    #[cfg_attr(not(test), allow(dead_code))]
+    /// Yalnız testler okur (özet boş satır sayısı taşımaz).
+    #[cfg(test)]
     pub fn empty_skipped(&self) -> u32 {
         self.rules.empty_skipped()
     }
@@ -463,7 +468,7 @@ impl Projector {
             if self.started > 0 {
                 self.out.push(self.d.d);
             }
-            self.started += 1;
+            self.started = self.started.saturating_add(1);
             self.open = Some(field);
         }
     }
@@ -569,6 +574,8 @@ pub(crate) struct FoundRecord {
 pub(crate) struct Counter {
     d: u8,
     rules: RecordRules,
+    /// Bölücünün bitirdiği tüm kayıtlar (yalnız testler okur).
+    #[cfg(test)]
     records: u64,
     target: Option<u64>,
     buf: Vec<u8>,
@@ -579,10 +586,13 @@ pub(crate) struct Counter {
 }
 
 impl Counter {
-    pub fn new(d: Dialect, header: bool, target: Option<u64>) -> Self {
+    /// `k_hint` izdüşümdeki gibi K'yi baştan kurar (yeniden taramada eşleme uzunluğu, dışa aktarmada kolon sayısı);
+    /// böylece numaralandırma izdüşümünkiyle aynıdır. `None` ise K ilk kayıttan alınır.
+    pub fn new(d: Dialect, header: bool, k_hint: Option<u32>, target: Option<u64>) -> Self {
         Counter {
             d: d.d,
-            rules: RecordRules::new(header, None),
+            rules: RecordRules::new(header, k_hint),
+            #[cfg(test)]
             records: 0,
             target,
             buf: Vec::new(),
@@ -593,8 +603,8 @@ impl Counter {
     }
 
     /// Bölücünün bitirdiği tüm kayıtlar (başlık ve boş satırlar dahil).
-    // Yalnız testler kullanır (dışa aktarma `sent` ile sayar).
-    #[cfg_attr(not(test), allow(dead_code))]
+    /// Yalnız testler kullanır (dışa aktarma `sent` ile sayar).
+    #[cfg(test)]
     pub fn records(&self) -> u64 {
         self.records
     }
@@ -644,7 +654,7 @@ impl Counter {
     fn seek(&mut self, field: u32) {
         while self.cur < field {
             self.push_capped(&[self.d]);
-            self.cur += 1;
+            self.cur = self.cur.saturating_add(1);
         }
     }
 }
@@ -664,7 +674,10 @@ impl Visitor for Counter {
     }
 
     fn record_end(&mut self, r: &RecordEnd) {
-        self.records += 1;
+        #[cfg(test)]
+        {
+            self.records += 1;
+        }
         let number = match self.rules.judge(r) {
             RecordVerdict::Header => Some(0),
             RecordVerdict::Skip => None,
@@ -1215,12 +1228,26 @@ mod tests {
         // K = 2: tek seçili alan korunur, iki seçili alan korunmaz.
         assert_eq!(proj(b"x,\\.\n", STD, &[false, true]), b"\"\\.\"\n");
         assert_eq!(proj(b"\\.,x\n", STD, &[true, true]), b"\\.,x\n");
+        // `\.""`: `\.` sonrası tırnak açılır; alan tırnaklıdır ve koruma geri alınır (ham baytlar aynen gider).
+        assert_eq!(proj(b"\\.\"\"\n", STD, &[true]), b"\\.\"\"\n");
+        // Tırnak `\` iken: `\` tırnak açar; `\.\` tırnaklı alandır, önden yazılan koruma biçimi geri alınır.
+        let qbs = Dialect { d: b',', q: b'\\', e: b'\\' };
+        assert_eq!(quote_raw(b"\\.", &qbs), b"\\\\\\.\\");
+        assert_eq!(proj(b"\\.\\,x\n", qbs, &[true, false]), b"\\.\\\n");
         // Parça sınırı `\` ile `.` arasında; ara `take_out` karar verilmemiş öneki göndermez.
-        let cases: &[(&[u8], &[u8])] = &[(b"\\.\n", b"\"\\.\"\n"), (b"\\.x\n", b"\\.x\n"), (b"\\\n", b"\\\n")];
-        for &(input, want) in cases {
+        // (girdi, beklenen çıkış, lehçe, seçim)
+        type Case<'a> = (&'a [u8], &'a [u8], Dialect, &'a [bool]);
+        let cases: &[Case] = &[
+            (b"\\.\n", b"\"\\.\"\n", STD, &[true]),
+            (b"\\.x\n", b"\\.x\n", STD, &[true]),
+            (b"\\\n", b"\\\n", STD, &[true]),
+            (b"\\.\"\"\n", b"\\.\"\"\n", STD, &[true]),
+            (b"\\.\\,x\n", b"\\.\\\n", qbs, &[true, false]),
+        ];
+        for &(input, want, d, sel) in cases {
             for cut in 0..=input.len() {
-                let mut s = Splitter::new(STD);
-                let mut p = Projector::new(STD, false, vec![true]);
+                let mut s = Splitter::new(d);
+                let mut p = Projector::new(d, false, sel.to_vec());
                 s.feed(&input[..cut], &mut p);
                 let mut out = p.take_out();
                 assert!(want.starts_with(&out), "{cut}");
@@ -1231,6 +1258,47 @@ mod tests {
                 assert_eq!(out, want, "{cut}");
             }
         }
+    }
+
+    /// Final inceleme I1: K ≥ 2 iken her gönderilen satır en az bir ayırıcı baytı içerir; ayırıcı `\` ya da `.`
+    /// değilse satır tam `\.` olamaz. Doğrulayıcının kabul ettiği her ayırıcı, birkaç tırnak/kaçış ve `\`/`.`'tan
+    /// kurulan tüm iki alanlı kayıtlar denenir. `\` ve `.` ayırıcıları (doğrulayıcı reddeder) bu satırı üretir.
+    #[test]
+    fn two_fields_never_send_end_marker_line() {
+        let alphabet: [&[u8]; 6] = [b"", b"\\", b".", b"\\.", b".\\", b"x"];
+        let quotes: [(&str, &str); 3] = [("\"", "\""), ("'", "\\"), ("~", "~")];
+        let is_marker_line = |out: &[u8]| out.split(|b| *b == b'\n').any(|l| l == b"\\.");
+        let mut checked = 0;
+        for d in (0x20u8..=0x7E).chain(std::iter::once(b'\t')) {
+            for (q, e) in quotes {
+                let f = CsvFormat { delimiter: char::from(d).to_string(), quote: q.into(), escape: e.into(), ..CsvFormat::default() };
+                let accepted = crate::validate::validate_format(&f).is_empty();
+                if d == b'\\' || d == b'.' {
+                    assert!(!accepted, "0x{d:02X}");
+                }
+                if !accepted {
+                    continue;
+                }
+                let dia = Dialect::from_format(&f);
+                for a in alphabet {
+                    for b in alphabet {
+                        let mut input = a.to_vec();
+                        input.push(d);
+                        input.extend_from_slice(b);
+                        input.push(b'\n');
+                        let (out, _) = project(&input, dia, false, &[true, true], &[]);
+                        assert!(!is_marker_line(&out), "ayırıcı 0x{d:02X}");
+                        checked += 1;
+                    }
+                }
+            }
+        }
+        assert!(checked > 1000, "{checked}");
+        // Reddin gerekçesi: `\` ve `.` ayırıcıyla iki alanlı kayıt tam `\.` satırı olarak gönderilir.
+        let bs = Dialect { d: b'\\', q: b'"', e: b'"' };
+        assert_eq!(proj(b"\\.\n", bs, &[true, true]), b"\\.\n");
+        let dot = Dialect { d: b'.', q: b'"', e: b'"' };
+        assert_eq!(proj(b"\\.\n", dot, &[true, true]), b"\\.\n");
     }
 
     // --- Bellek sınırı (saf) ---
@@ -1312,7 +1380,7 @@ mod tests {
 
     fn count(input: &[u8], header: bool, target: Option<u64>) -> (Counter, Result<(), Unterminated>, u64) {
         let mut s = Splitter::new(STD);
-        let mut c = Counter::new(STD, header, target);
+        let mut c = Counter::new(STD, header, None, target);
         s.feed(input, &mut c);
         let res = c.finish(&mut s);
         (c, res, s.line())
@@ -1351,5 +1419,30 @@ mod tests {
         let (c, res, _) = count(b"a\n\"bc\nd", false, Some(2));
         assert_eq!(res, Err(Unterminated { start_line: 2 }));
         assert_eq!(c.found(), Some(&FoundRecord { record: 2, line: 2, raw: b"\"bc\nd".to_vec(), truncated: false }));
+    }
+
+    /// `k_hint` ile sayım izdüşümle aynı numaralandırır: K = 2 iken ilk boş satır atlanır (ipucusuz K = 1 olurdu).
+    #[test]
+    fn counter_k_hint_matches_projector() {
+        let input = b"\n1,2\n3,x\n";
+        let (_, p) = project(input, STD, false, &[true, true], &[]);
+        assert_eq!((p.records(), p.empty_skipped()), (2, 1));
+        let find = |k_hint, target| {
+            let mut s = Splitter::new(STD);
+            let mut c = Counter::new(STD, false, k_hint, Some(target));
+            s.feed(input, &mut c);
+            c.finish(&mut s).unwrap();
+            c.take_found().map(|f| (f.line, f.raw))
+        };
+        assert_eq!(find(Some(2), 2), Some((3, b"3,x".to_vec())));
+        assert_eq!(find(Some(2), 1), Some((2, b"1,2".to_vec())));
+        // İpucusuz: boş satır K = 1 kurar ve 1. kayıt olur; numaralar kayar.
+        assert_eq!(find(None, 2), Some((2, b"1,2".to_vec())));
+        // Başlık K'ye uymazsa başlık 0. kayıt olarak bulunur (izdüşümde `Shape { record: 0 }`).
+        let mut s = Splitter::new(STD);
+        let mut c = Counter::new(STD, true, Some(3), Some(0));
+        s.feed(b"a,b\n1,2,3\n", &mut c);
+        c.finish(&mut s).unwrap();
+        assert_eq!(c.found().map(|f| f.raw.as_slice()), Some(&b"a,b"[..]));
     }
 }

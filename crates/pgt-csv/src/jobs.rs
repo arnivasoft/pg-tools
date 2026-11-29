@@ -3,10 +3,17 @@
 //! Durum makinesi `Running → Cancelled` ya da `Running → Committing` geçişlerinden yalnız birini kabul eder: COMMIT
 //! ile iptal arasındaki yarış böyle kapanır. `Committing`'den sonra gelen iptal COMMIT'e istek göndermez, yalnız
 //! `late_cancel` bayrağını kurar ("İptal geç kaldı; veri kaydedildi.").
+//!
+//! **Ön iptal:** kayıtlı olmayan kimliğe gelen iptal (ön yüz `csv_cancel`'ı başlatma komutu `register`'a varmadan
+//! gönderdiyse) bir "ön iptal" kaydı bırakır. `register` onu tüketir ve iş baştan `Cancelled` başlar; yürütücü dosya,
+//! bağlantı, TRUNCATE ya da COPY'den önce `cancelled` döner. Kayıtlar en çok `PRE_CANCEL_MAX` tanedir (en eski
+//! atılır) ve `PRE_CANCEL_TTL` sonra geçersizdir; `cancel_all` hepsini siler. Kayıt ve ön iptal tek kilit altındadır:
+//! iptal ile kayıt arasındaki yarışta iptal kaybolmaz.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
 
 use pgt_core::connection::CancelHandle;
 use tokio::sync::Notify;
@@ -17,6 +24,11 @@ use crate::error::CsvError;
 const RUNNING: u8 = 0;
 const CANCELLED: u8 = 1;
 const COMMITTING: u8 = 2;
+
+/// Saklanan en çok ön iptal kaydı; dolunca en eskisi atılır.
+pub(crate) const PRE_CANCEL_MAX: usize = 64;
+/// Ön iptal kaydının ömrü.
+pub(crate) const PRE_CANCEL_TTL: Duration = Duration::from_secs(60);
 
 /// Bir işin iptal durumu. Yürütücü (`import.rs`/`export.rs`) ve `JobTable` paylaşır.
 #[derive(Default)]
@@ -109,33 +121,78 @@ impl JobCtl {
     }
 }
 
-type Jobs = Mutex<HashMap<Uuid, Arc<JobCtl>>>;
+/// Kayıtlı işler ve ön iptaller (tek kilit).
+#[derive(Default)]
+struct Jobs {
+    running: HashMap<Uuid, Arc<JobCtl>>,
+    /// Kayıttan önce iptal edilen kimlikler, eskiden yeniye (iptal anıyla).
+    pre: VecDeque<(Uuid, Instant)>,
+}
 
-fn lock(jobs: &Jobs) -> MutexGuard<'_, HashMap<Uuid, Arc<JobCtl>>> {
+impl Jobs {
+    /// Ömrü dolan ön iptalleri siler.
+    fn prune(&mut self, now: Instant) {
+        self.pre.retain(|(_, at)| now.saturating_duration_since(*at) < PRE_CANCEL_TTL);
+    }
+}
+
+type Shared = Mutex<Jobs>;
+
+fn lock(jobs: &Shared) -> MutexGuard<'_, Jobs> {
     jobs.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// Çalışan işler (kimlik → durum).
+/// Çalışan işler (kimlik → durum) ve ön iptaller.
 #[derive(Default)]
 pub(crate) struct JobTable {
-    jobs: Arc<Jobs>,
+    jobs: Arc<Shared>,
 }
 
 impl JobTable {
-    /// İşi kaydeder; yinelenen kimlik `DuplicateJob`. `JobGuard` düşünce kayıt silinir.
+    /// İşi kaydeder; yinelenen kimlik `DuplicateJob`. `JobGuard` düşünce kayıt silinir. Kimliğin geçerli ön iptali
+    /// varsa tüketilir ve iş `Cancelled` başlar.
     pub fn register(&self, job_id: Uuid) -> Result<(Arc<JobCtl>, JobGuard), CsvError> {
+        self.register_at(job_id, Instant::now())
+    }
+
+    fn register_at(&self, job_id: Uuid, now: Instant) -> Result<(Arc<JobCtl>, JobGuard), CsvError> {
         let mut jobs = lock(&self.jobs);
-        if jobs.contains_key(&job_id) {
+        if jobs.running.contains_key(&job_id) {
             return Err(CsvError::DuplicateJob);
         }
+        jobs.prune(now);
         let ctl = Arc::new(JobCtl::default());
-        jobs.insert(job_id, Arc::clone(&ctl));
+        if let Some(i) = jobs.pre.iter().position(|(id, _)| *id == job_id) {
+            jobs.pre.remove(i);
+            // Henüz tutamaç ve bekleyen yoktur: yalnız durum kurulur.
+            ctl.state.store(CANCELLED, Ordering::SeqCst);
+        }
+        jobs.running.insert(job_id, Arc::clone(&ctl));
         Ok((ctl, JobGuard { jobs: Arc::clone(&self.jobs), job_id }))
     }
 
-    /// İşi iptal eder; iş bulunduysa `true` (bilinmeyen kimlik yok sayılır).
+    /// İşi iptal eder; çalışan iş bulunduysa `true`. Bilinmeyen kimlik için ön iptal kaydı bırakılır (dönüş `false`).
     pub fn cancel(&self, job_id: Uuid) -> bool {
-        let ctl = lock(&self.jobs).get(&job_id).cloned();
+        self.cancel_at(job_id, Instant::now())
+    }
+
+    fn cancel_at(&self, job_id: Uuid, now: Instant) -> bool {
+        let ctl = {
+            let mut jobs = lock(&self.jobs);
+            match jobs.running.get(&job_id).cloned() {
+                Some(c) => Some(c),
+                None => {
+                    jobs.prune(now);
+                    if !jobs.pre.iter().any(|(id, _)| *id == job_id) {
+                        if jobs.pre.len() >= PRE_CANCEL_MAX {
+                            jobs.pre.pop_front();
+                        }
+                        jobs.pre.push_back((job_id, now));
+                    }
+                    None
+                }
+            }
+        };
         match ctl {
             Some(c) => {
                 c.cancel();
@@ -145,9 +202,14 @@ impl JobTable {
         }
     }
 
-    /// Tüm işleri iptal eder; kayıtlı iş sayısını döner. Kayıtlar işler bitince (guard düşünce) silinir.
+    /// Tüm işleri iptal eder ve ön iptalleri siler; kayıtlı iş sayısını döner. Kayıtlar işler bitince (guard
+    /// düşünce) silinir.
     pub fn cancel_all(&self) -> usize {
-        let ctls: Vec<Arc<JobCtl>> = lock(&self.jobs).values().cloned().collect();
+        let ctls: Vec<Arc<JobCtl>> = {
+            let mut jobs = lock(&self.jobs);
+            jobs.pre.clear();
+            jobs.running.values().cloned().collect()
+        };
         for c in &ctls {
             c.cancel();
         }
@@ -156,19 +218,24 @@ impl JobTable {
 
     #[cfg(test)]
     fn len(&self) -> usize {
-        lock(&self.jobs).len()
+        lock(&self.jobs).running.len()
+    }
+
+    #[cfg(test)]
+    fn pre_len(&self) -> usize {
+        lock(&self.jobs).pre.len()
     }
 }
 
 /// Düşünce işi kayıttan siler.
 pub(crate) struct JobGuard {
-    jobs: Arc<Jobs>,
+    jobs: Arc<Shared>,
     job_id: Uuid,
 }
 
 impl Drop for JobGuard {
     fn drop(&mut self) {
-        lock(&self.jobs).remove(&self.job_id);
+        lock(&self.jobs).running.remove(&self.job_id);
     }
 }
 
@@ -233,6 +300,74 @@ mod tests {
         // Kaydı silinmiş iş etkilenmez.
         assert!(!cc.is_cancelled());
         assert_eq!(JobTable::default().cancel_all(), 0);
+    }
+
+    #[test]
+    fn pre_cancel_then_register_starts_cancelled() {
+        let table = JobTable::default();
+        let id = Uuid::new_v4();
+        // Dönüş anlamı değişmez: çalışan iş yok.
+        assert!(!table.cancel(id));
+        // Aynı kimliğe ikinci iptal kayıt eklemez.
+        assert!(!table.cancel(id));
+        assert_eq!(table.pre_len(), 1);
+        let (ctl, guard) = table.register(id).unwrap();
+        assert!(ctl.is_cancelled());
+        assert!(!ctl.begin_commit());
+        assert_eq!(ctl.cancel_sends(), 0);
+        assert_eq!(table.pre_len(), 0);
+        // Kayıt tüketildi: aynı kimliğin sonraki işi temiz başlar.
+        drop(guard);
+        let (ctl, _guard) = table.register(id).unwrap();
+        assert!(!ctl.is_cancelled());
+        // Başka kimliğin ön iptali bu işi etkilemez.
+        let other = Uuid::new_v4();
+        assert!(!table.cancel(other));
+        let (ctl, _g) = table.register(Uuid::new_v4()).unwrap();
+        assert!(!ctl.is_cancelled());
+    }
+
+    #[test]
+    fn pre_cancel_is_bounded_oldest_first() {
+        let table = JobTable::default();
+        let ids: Vec<Uuid> = (0..=PRE_CANCEL_MAX).map(|_| Uuid::new_v4()).collect();
+        for id in &ids {
+            assert!(!table.cancel(*id));
+        }
+        assert_eq!(table.pre_len(), PRE_CANCEL_MAX);
+        // En eski atıldı; ikinci ve son hâlâ geçerli.
+        let (first, _g1) = table.register(ids[0]).unwrap();
+        assert!(!first.is_cancelled());
+        let (second, _g2) = table.register(ids[1]).unwrap();
+        assert!(second.is_cancelled());
+        let (last, _g3) = table.register(ids[PRE_CANCEL_MAX]).unwrap();
+        assert!(last.is_cancelled());
+        assert_eq!(table.pre_len(), PRE_CANCEL_MAX - 2);
+    }
+
+    #[test]
+    fn pre_cancel_expires_after_ttl() {
+        let table = JobTable::default();
+        let t0 = Instant::now();
+        let (fresh, stale) = (Uuid::new_v4(), Uuid::new_v4());
+        assert!(!table.cancel_at(fresh, t0));
+        assert!(!table.cancel_at(stale, t0));
+        let (ctl, _g) = table.register_at(fresh, t0 + PRE_CANCEL_TTL - Duration::from_millis(1)).unwrap();
+        assert!(ctl.is_cancelled());
+        let (ctl, _g) = table.register_at(stale, t0 + PRE_CANCEL_TTL).unwrap();
+        assert!(!ctl.is_cancelled());
+        assert_eq!(table.pre_len(), 0);
+    }
+
+    #[test]
+    fn cancel_all_clears_pre_cancels() {
+        let table = JobTable::default();
+        let id = Uuid::new_v4();
+        assert!(!table.cancel(id));
+        assert_eq!(table.cancel_all(), 0);
+        assert_eq!(table.pre_len(), 0);
+        let (ctl, _g) = table.register(id).unwrap();
+        assert!(!ctl.is_cancelled());
     }
 
     #[tokio::test]

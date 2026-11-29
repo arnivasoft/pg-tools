@@ -42,7 +42,7 @@ pub use errors::{
     HINT_42501, HINT_55P03, HINT_DATETIME, HINT_ENCODING, HINT_EXPORT_ENCODING, HINT_EXPORT_SELECT, HINT_RLS,
     HINT_TRUNCATE_FK,
 };
-pub use export::{EXPORT_TARGET_MSG, EXPORT_WRITE_MSG};
+pub use export::{EXPORT_TARGET_BUSY_MSG, EXPORT_TARGET_MSG, EXPORT_WRITE_MSG};
 pub use gate::import_gate;
 pub use import::{NOTE_LATE_CANCEL, NOTE_ROWS_MISMATCH, READ_FAILED_MSG, UNKNOWN_OUTCOME_MSG};
 pub use mapping::{AutoMap, auto_map_by_name, map_by_order, target_columns};
@@ -130,12 +130,14 @@ impl CsvManager {
         res
     }
 
-    /// İşi iptal eder; iş bulunduysa `true`. Bilinmeyen kimlik yok sayılır (`csv_cancel`).
+    /// İşi iptal eder; çalışan iş bulunduysa `true` (`csv_cancel`). Henüz kayıtlı olmayan kimlik için ön iptal kaydı
+    /// bırakılır (en çok 64, 60 s): o kimlikle başlayan iş dosya ve bağlantı açmadan `cancelled` biter.
     pub fn cancel(&self, job_id: Uuid) -> bool {
         self.jobs.cancel(job_id)
     }
 
-    /// Tüm işleri iptal eder (sayfa yenileme ve uygulama çıkışı); iptal edilen iş sayısını döner.
+    /// Tüm işleri iptal eder ve ön iptalleri siler (sayfa yenileme ve uygulama çıkışı); iptal edilen iş sayısını
+    /// döner.
     pub fn cancel_all(&self) -> usize {
         self.jobs.cancel_all()
     }

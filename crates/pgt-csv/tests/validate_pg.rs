@@ -12,7 +12,7 @@ mod common;
 use std::io::Cursor;
 use std::sync::{Arc, Mutex};
 
-use common::{cleanup, client, create_db, db_message, guarded, major, servers};
+use common::{PgOk, cleanup, client, create_db, db_message, guarded, major, servers};
 use pgt_csv::{CsvEncoding, CsvFormat, validate_format};
 use pgt_ddl::quote_literal;
 use tokio_postgres::Client;
@@ -56,7 +56,8 @@ const PG_MIRRORED: &[(&str, &str, &str, &str, &str, &str, &str)] = &[
     ("NULL satır sonu içerir", ",", "\"", "\"", "a\nb", "format.nullString", INVALID_VALUE),
 ];
 
-const DELIMITERS: [&str; 7] = [",", ";", "\t", "|", "'", "\\", " "];
+/// `\` ve `.` ayırıcı olamaz (istemci kuralı, `CLIENT_ONLY`); yerine `:` denenir.
+const DELIMITERS: [&str; 7] = [",", ";", "\t", "|", "'", ":", " "];
 const QUOTES: [&str; 5] = ["\"", "'", "\\", "~", "!"];
 const ESCAPES: [&str; 4] = ["\"", "\\", "'", ";"];
 const NULLS: [&str; 3] = ["", "\\N", "NULL"];
@@ -140,7 +141,7 @@ async fn validate_format_agrees_with_pg() {
         let (ts2, diffs2) = (ts.clone(), diffs.clone());
         let body = async move {
             let c = client(&ts2, &db).await;
-            c.batch_execute("CREATE TABLE t (a text, b text)").await.expect("tablo kurulamadı");
+            c.batch_execute("CREATE TABLE t (a text, b text)").await.pg("tablo kurulamadı");
             for (label, d, q, e, n, _, code) in PG_MIRRORED {
                 let f = format(d, q, e, n, CsvEncoding::Utf8);
                 assert!(!validate_format(&f).is_empty(), "{label}");
@@ -165,7 +166,7 @@ async fn validate_format_agrees_with_pg() {
                 }
                 assert!(!c.is_closed(), "PG {ver} {f:?}: bağlantı kapandı");
             }
-            let rows: i64 = c.query_one("SELECT count(*) FROM t", &[]).await.unwrap().get(0);
+            let rows: i64 = c.query_one("SELECT count(*) FROM t", &[]).await.pg("satır sayısı okunamadı").get(0);
             assert_eq!(rows, 0);
         };
         guarded(body, cleanup(&ts, TAG)).await;
