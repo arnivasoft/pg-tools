@@ -1,7 +1,7 @@
 # pg-tools — Bağımlılıklar / Bağımlı Nesneler Sekmeleri Tasarımı
 
 - **Tarih:** 2026-11-29
-- **Durum:** Tasarım (kullanıcı onayı bekliyor). Planlar: **Plan 41** (arka uç), **Plan 42** (ön yüz).
+- **Durum:** Plan 41 (arka uç, `docs/superpowers/plans/2026-11-29-deps-p41-arka-uc.md`) uygulandı; Plan 42 (ön yüz) bekliyor.
 - **Kapsam:**
   - Inspector'a **"Bağımlılıklar"** (seçili nesnenin dayandığı nesneler) ve **"Bağımlı nesneler"** (seçili nesneye dayanan nesneler) sekmeleri. Bunlar pgAdmin'deki "Dependencies" / "Dependents" sekmelerinin karşılığıdır.
   - "Bağımlı nesneler" sekmesinde **"CASCADE etkisini göster"** seçeneği. Zinciri özyinelemeli izler, `DROP … CASCADE`'in sileceği nesneleri derinlikle listeler.
@@ -247,7 +247,7 @@ pub struct DepResult { pub rows: Vec<DepRow>, pub truncated: bool }
   - domain ← kolon
   - enum type ← kolon
   - index ← constraint (istisna, gösterilir)
-  - bölümlü tablo ← bölüm (`P`/`S`)
+  - bölümlü tablo ← bölüm (`a` Auto; `P`/`S` yalnız bölüm indeksi, kısıtı ve trigger'ında)
   - extension üyesi (`e`)
   - policy rolü (`pg_shdepend` `r`)
   - başka veritabanında nesnesi olan rol (özet satır)
@@ -289,3 +289,18 @@ pub struct DepResult { pub rows: Vec<DepRow>, pub truncated: bool }
 - Satır bağlam menüsü (Query Tool'da aç, DDL'i kopyala).
 - Tablo düğümünde kolonların bağımlılıklarının da toplanması.
 - Bağımlılık grafiği görünümü.
+
+## 7. Plan 41 uygulama notları
+
+Plan 41 (arka uç) `crates/pgt-catalog/src/deps.rs` içinde uygulandı. Spec taslağından ayrılan ve eklenen noktalar:
+
+- **Adım sınırları:** `dependencies` ham satır sayısı 5000'i aşarsa `truncated` olur (`LIMIT 5001`). `dependents` adım sorgusu `LIMIT 20001` kullanır; ilk 20.000 satır tutulur, fazlası `truncated` bayrağını kaldırır.
+- **Özet satırı alanları:** `type_label` `"database"`, `identity` veritabanı adı, `deptype` `Other`, `code` `""`, `depth` 1, `other_db` ve `count` dolu, `hit` yok.
+- **Varlık denetimi:** hedefin kendisi `exists_sql` ile denetlenir; yoksa `NotFound`. Subscription için denetim atlanır (yetki). Çözüm sorgusu silinmiş nesneyi atlar.
+- **`pub fn catalog_oids()`:** katalog OID tablosu (`cls::ALL`) entegrasyon testinin her sürümde `regclass::oid` ile doğrulaması için dışa açıktır.
+- **Yinelenen satır:** paylaşılan bağımlılarda aynı nesne farklı `deptype` ile (ör. sahip + acl) iki kez listelenebilir; kabul edildi.
+- **`hit` alanları:** `hit.name` / `hit.owner` bazı türlerde aramadakinden farklı olabilir (argümansız fonksiyon adı; bölüm ve yabancı sunucu sahibi `NULL`). Plan 42 satırları `identity` ile etiketlemelidir.
+- **Bölüm bağlantısı düzeltmesi:** PostgreSQL bölüm TABLOSUNU üst tabloya 10–18 her sürümde `a` (Auto) ile bağlar. `P`/`S` yalnız bölüm indeksi, kısıtı ve trigger'ında görünür. §2.2 tablosundaki `P`/`S` kodları geçerlidir; ancak "bölümlü tablo ← bölüm" satırı `Auto` gelir.
+- **Takip adayı:** aramanın bölüm parçası bölüm indekslerini de `partition` olarak etiketler (aramada değiştirilmedi).
+- **Matris:** PG 10–18 (9 sürüm) yeşil; deps entegrasyon testleri 16/16. SQL'de düzeltme gerekmedi.
+- **§4 performans ölçümü:** CASCADE ayrıca ölçülmedi (tüm deps test ikilisi 9 sunucuda yaklaşık 20 sn). Ölçüm Plan 42 smoke'unda yapılacak.
