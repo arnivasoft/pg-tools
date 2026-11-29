@@ -2596,6 +2596,7 @@ dependencies = [
  "pgt-backup",
  "pgt-catalog",
  "pgt-core",
+ "pgt-csv",
  "pgt-dash",
  "pgt-ddl",
  "pgt-diff",

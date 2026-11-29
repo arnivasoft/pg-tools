@@ -14,6 +14,7 @@ pgt-query.workspace = true
 pgt-dash.workspace = true
 pgt-ddl.workspace = true
 pgt-backup.workspace = true
+pgt-csv.workspace = true
 pgt-diff.workspace = true
 pgt-ai.workspace = true
 tauri = { version = "2.12", features = [] }
