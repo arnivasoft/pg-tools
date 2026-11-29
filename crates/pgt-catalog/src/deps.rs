@@ -1,18 +1,25 @@
 //! Bağımlılıklar / Bağımlı nesneler: türler, katalog OID'leri, düğüm → hedef eşlemesi ve tür/gizleme kuralları.
 
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, LazyLock};
+
+use pgt_core::connection::Target;
+use pgt_core::pgtext::{lossy, lossy_opt};
 use serde::Serialize;
 use ts_rs::TS;
 use uuid::Uuid;
 
+use crate::Catalog;
+use crate::db::{p, query, query_text};
 use crate::node::{NodeId, Seg};
-use crate::search::SearchHit;
+use crate::search::{self, RawHit, SearchHit};
+use crate::version::{PgVersion, VersionedSql};
 use crate::{Error, Result};
 
 /// Doğrudan görünümde tek adım; CASCADE görünümünde en çok bu kadar derinlik.
-#[allow(dead_code)] // Task 3
 pub const MAX_DEPTH: u16 = 32;
 /// Bir sonuçtaki en çok tam satır sayısı.
-#[allow(dead_code)] // Task 3
 pub const MAX_ROWS: usize = 1000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, TS)]
@@ -60,7 +67,6 @@ pub struct DepResult {
 }
 
 /// Katalog OID'leri (PostgreSQL başlıklarında sabit; 10–18'de aynı).
-#[allow(dead_code)] // Task 3
 pub(crate) mod cls {
     pub const CLASS: u32 = 1259;
     pub const PROC: u32 = 1255;
@@ -124,7 +130,6 @@ fn no_target() -> Error {
 }
 
 /// Ağaç düğümünün katalog hedefi. Kök, grup, sunucu ve koleksiyon düğümleri `Invalid` verir.
-#[allow(dead_code)] // Task 3
 pub(crate) fn target_of(id: &NodeId) -> Result<(Uuid, DepTarget)> {
     let NodeId::Node { server, path } = id else {
         return Err(no_target());
@@ -166,14 +171,12 @@ pub(crate) fn target_of(id: &NodeId) -> Result<(Uuid, DepTarget)> {
 
 /// Bağımlılığın geldiği katalog.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[allow(dead_code)] // Task 3
 pub(crate) enum Src {
     Depend,
     Shdepend,
 }
 
 /// Kaynak + ham deptype kodu → tür (spec §2.2). Bilinmeyen kod çökmez, `Other` olur.
-#[allow(dead_code)] // Task 3
 pub(crate) fn dep_type(src: Src, code: &str) -> DepType {
     match (src, code) {
         (Src::Depend, "n") => DepType::Normal,
@@ -194,14 +197,12 @@ pub(crate) fn dep_type(src: Src, code: &str) -> DepType {
 }
 
 /// İç bağımlılıklar varsayılan olarak gizlenir; `keep` (kısıta bağlı indeks gibi) olanlar kalır (spec §2.6).
-#[allow(dead_code)] // Task 3
 pub(crate) fn is_hidden(src: Src, code: &str, keep: bool) -> bool {
     src == Src::Depend && matches!(code, "i" | "I") && !keep
 }
 
 /// Bir BFS adımında dönen bağımlı nesne satırı.
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[allow(dead_code)] // Task 3
 pub(crate) struct StepRow {
     pub key: Key,
     pub code: String,
@@ -210,7 +211,6 @@ pub(crate) struct StepRow {
 
 /// Gezinmede bulunan nesne; `depth` başlangıçtan uzaklıktır.
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[allow(dead_code)] // Task 3
 pub(crate) struct Found {
     pub key: Key,
     pub src: Src,
@@ -219,7 +219,6 @@ pub(crate) struct Found {
     pub depth: u16,
 }
 
-#[allow(dead_code)] // Task 3
 pub(crate) struct Walk {
     pub found: Vec<Found>,
     /// Satır sınırı aşıldı, gezinme erken bitti.
@@ -231,7 +230,6 @@ pub(crate) struct Walk {
 }
 
 /// Düzey düzey (BFS) gezinir; her düzey için `step` bir kez çağrılır. Bellek içi grafla sınanabilsin diye saftır.
-#[allow(dead_code)] // Task 3
 pub(crate) async fn walk<F, Fut>(start: Key, max_depth: u16, max_rows: usize, mut step: F) -> Result<Walk>
 where
     F: FnMut(Vec<Key>) -> Fut,
@@ -254,6 +252,7 @@ where
                 continue;
             }
             if found.len() == max_rows {
+                // Erken dönüşte `frontier_left` bilerek `true`: işlenmemiş nesne kaldı.
                 return Ok(Walk { found, rows_cut: true, frontier_left: true, steps });
             }
             found.push(Found { key: r.key, src: Src::Depend, code: r.code, keep: r.keep, depth });
@@ -266,7 +265,6 @@ where
 
 /// Başka veritabanlarındaki bağımlılıklar için veritabanı başına tek özet satırı (spec §2.4).
 /// `None` (bu arada silinmiş veritabanı) atılır.
-#[allow(dead_code)] // Task 3
 pub(crate) fn summarize(datnames: Vec<Option<String>>) -> Vec<DepRow> {
     let mut counts: std::collections::BTreeMap<String, u32> = std::collections::BTreeMap::new();
     for name in datnames.into_iter().flatten() {
@@ -290,7 +288,6 @@ pub(crate) fn summarize(datnames: Vec<Option<String>>) -> Vec<DepRow> {
 }
 
 /// (derinlik, tür, kimlik); başka veritabanı özetleri en sonda, veritabanı adına göre.
-#[allow(dead_code)] // Task 3
 pub(crate) fn sort_rows(rows: &mut [DepRow]) {
     rows.sort_by(|a, b| {
         a.other_db.is_some().cmp(&b.other_db.is_some()).then_with(|| match (&a.other_db, &b.other_db) {
@@ -298,6 +295,251 @@ pub(crate) fn sort_rows(rows: &mut [DepRow]) {
             _ => (a.depth, &a.type_label, &a.identity).cmp(&(b.depth, &b.type_label, &b.identity)),
         })
     });
+}
+
+/// Entegrasyon testi için katalog OID tablosu (`'<ad>'::regclass::oid` ile doğrulanır).
+pub fn catalog_oids() -> &'static [(u32, &'static str)] {
+    &cls::ALL
+}
+
+// ---- SQL ----
+
+static DEPENDENCIES: VersionedSql = VersionedSql(&[(10, include_str!("sql/deps_dependencies.sql"))]);
+static DEPENDENTS_STEP: VersionedSql = VersionedSql(&[(10, include_str!("sql/deps_dependents_step.sql"))]);
+static SHARED_DEPENDENTS: VersionedSql = VersionedSql(&[(10, include_str!("sql/deps_shared_dependents.sql"))]);
+const RESOLVE_PG10: &str = include_str!("sql/deps_resolve.pg10.sql");
+const RESOLVE_PG11: &str = include_str!("sql/deps_resolve.sql");
+
+/// `DEPENDENCIES` sorgusunun `LIMIT`'i eksi bir: bu kadar satırdan fazlası kırpılmış demektir.
+const DEPENDENCIES_LIMIT: usize = 5000;
+/// Adım ve paylaşılan nesne sorgularının `LIMIT`'i eksi bir.
+const STEP_LIMIT: usize = 20_000;
+
+/// `{SYS}`/`{EXT}` yalnız kod sabitleriyle (arama süzgeçleri) bir kez değiştirilir.
+fn fill(sql: &str) -> Arc<String> {
+    Arc::new(sql.replace("{SYS}", search::SYS).replace("{EXT}", search::EXT))
+}
+static RESOLVE_10: LazyLock<Arc<String>> = LazyLock::new(|| fill(RESOLVE_PG10));
+static RESOLVE_11: LazyLock<Arc<String>> = LazyLock::new(|| fill(RESOLVE_PG11));
+
+/// Sürüme uygun çözüm sorgusu (PG 11'de `prokind` geldi).
+pub(crate) fn resolve_sql(major: u32) -> Arc<String> {
+    if major >= 11 { RESOLVE_11.clone() } else { RESOLVE_10.clone() }
+}
+
+/// Hedefin varlık denetimi; `None` denetimi atlar (subscription: yetki; rewrite/attrdef hedef olamaz).
+/// `$1` nesne oid'i; kolonda `$2` int2 kolon numarası.
+pub(crate) fn exists_sql(key: Key) -> Option<&'static str> {
+    Some(match key.class {
+        cls::CLASS if key.sub > 0 => "SELECT EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid = $1 AND attnum = $2 AND NOT attisdropped)",
+        cls::CLASS => "SELECT EXISTS (SELECT 1 FROM pg_class WHERE oid = $1)",
+        cls::PROC => "SELECT EXISTS (SELECT 1 FROM pg_proc WHERE oid = $1)",
+        cls::TYPE => "SELECT EXISTS (SELECT 1 FROM pg_type WHERE oid = $1)",
+        cls::NAMESPACE => "SELECT EXISTS (SELECT 1 FROM pg_namespace WHERE oid = $1)",
+        cls::CONSTRAINT => "SELECT EXISTS (SELECT 1 FROM pg_constraint WHERE oid = $1)",
+        cls::TRIGGER => "SELECT EXISTS (SELECT 1 FROM pg_trigger WHERE oid = $1)",
+        cls::POLICY => "SELECT EXISTS (SELECT 1 FROM pg_policy WHERE oid = $1)",
+        cls::EXTENSION => "SELECT EXISTS (SELECT 1 FROM pg_extension WHERE oid = $1)",
+        cls::FDW => "SELECT EXISTS (SELECT 1 FROM pg_foreign_data_wrapper WHERE oid = $1)",
+        cls::FOREIGN_SERVER => "SELECT EXISTS (SELECT 1 FROM pg_foreign_server WHERE oid = $1)",
+        // `pg_user_mapping` süper kullanıcıya açıktır; görünüm herkese açık.
+        cls::USER_MAPPING => "SELECT EXISTS (SELECT 1 FROM pg_user_mappings WHERE umid = $1)",
+        cls::PUBLICATION => "SELECT EXISTS (SELECT 1 FROM pg_publication WHERE oid = $1)",
+        cls::DATABASE => "SELECT EXISTS (SELECT 1 FROM pg_database WHERE oid = $1)",
+        // `pg_authid` süper kullanıcıya açıktır; `pg_roles` aynı oid'leri herkese gösterir.
+        cls::AUTHID => "SELECT EXISTS (SELECT 1 FROM pg_roles WHERE oid = $1)",
+        cls::TABLESPACE => "SELECT EXISTS (SELECT 1 FROM pg_tablespace WHERE oid = $1)",
+        _ => return None,
+    })
+}
+
+fn not_found() -> Error {
+    Error::NotFound("nesne".into())
+}
+
+/// Bir satırdan katalog anahtarı (`classid`, `objid`, `objsubid`).
+fn key_of(r: &tokio_postgres::Row) -> Key {
+    Key { class: r.get::<_, u32>("classid"), oid: r.get::<_, u32>("objid"), sub: r.get::<_, i32>("objsubid") }
+}
+
+/// Anahtarlardan sorgu dizileri `(oid[], oid[], int4[])`.
+fn arrays(keys: impl Iterator<Item = Key>) -> (Vec<u32>, Vec<u32>, Vec<i32>) {
+    let mut out = (Vec::new(), Vec::new(), Vec::new());
+    for k in keys {
+        out.0.push(k.class);
+        out.1.push(k.oid);
+        out.2.push(k.sub);
+    }
+    out
+}
+
+fn conn_of(target: DepTarget) -> (Target, Key) {
+    match target {
+        DepTarget::Local { db, key } => (Target::Database(db), key),
+        DepTarget::Shared { key } => (Target::Maintenance, key),
+    }
+}
+
+impl Catalog {
+    /// Bağlantı ön denetimi; ana sürümü döndürür.
+    fn deps_preflight(&self, server: Uuid) -> Result<u32> {
+        if !self.mgr.is_connected(server) {
+            return Err(Error::NotConnected);
+        }
+        Ok(PgVersion(self.mgr.info(server).ok_or(Error::NotConnected)?.version_num).major())
+    }
+
+    /// Hedef bu arada silinmişse `NotFound`.
+    async fn deps_exists(&self, server: Uuid, conn: Target, key: Key) -> Result<()> {
+        let Some(sql) = exists_sql(key) else { return Ok(()) };
+        let params = if key.class == cls::CLASS && key.sub > 0 {
+            p![key.oid, i16::try_from(key.sub).map_err(|_| not_found())?]
+        } else {
+            p![key.oid]
+        };
+        let rows = query_text(&self.mgr, server, conn, Arc::new(String::from(sql)), params).await?;
+        if rows.first().is_some_and(|r| r.get::<_, bool>(0)) { Ok(()) } else { Err(not_found()) }
+    }
+
+    /// Bulunan nesneleri tek sorguyla çözer; kimliği boş (silinmiş) olanlar atlanır.
+    async fn deps_resolve(&self, server: Uuid, conn: Target, major: u32, found: &[Found]) -> Result<Vec<DepRow>> {
+        if found.is_empty() {
+            return Ok(Vec::new());
+        }
+        let (classes, oids, subs) = arrays(found.iter().map(|f| f.key));
+        let rows = query_text(&self.mgr, server, conn, resolve_sql(major), p![classes, oids, subs]).await?;
+        let mut db_oid = 0u32;
+        // Satırlar `hit`'siz kurulur; ağaç alanları (`raws`) zincirler yüklendikten sonra eklenir.
+        let mut out: Vec<DepRow> = Vec::with_capacity(rows.len());
+        let mut raws: Vec<Option<RawHit>> = Vec::with_capacity(rows.len());
+        for r in &rows {
+            let Some(f) = usize::try_from(r.get::<_, i64>("ord")).ok().and_then(|o| o.checked_sub(1)).and_then(|i| found.get(i)) else {
+                continue;
+            };
+            db_oid = r.get::<_, u32>("db_oid");
+            let raw = lossy_opt(r, "kind").and_then(|k| search::kind_from(&k)).map(|kind| RawHit {
+                kind,
+                oid: r.get::<_, u32>("oid"),
+                attnum: r.get::<_, i16>("attnum"),
+                name: lossy(r, "name"),
+                schema_oid: r.get::<_, u32>("schema_oid"),
+                schema_name: lossy_opt(r, "schema_name"),
+                rel_oid: r.get::<_, u32>("rel_oid"),
+                rel_kind: lossy(r, "rel_kind"),
+                owner: lossy_opt(r, "owner"),
+                system: r.get::<_, bool>("is_system"),
+            });
+            out.push(DepRow {
+                type_label: lossy(r, "type_label"),
+                identity: lossy(r, "identity"),
+                schema: lossy_opt(r, "obj_schema"),
+                deptype: dep_type(f.src, &f.code),
+                code: f.code.clone(),
+                depth: f.depth,
+                hidden: is_hidden(f.src, &f.code, f.keep),
+                hit: None,
+                other_db: None,
+                count: None,
+            });
+            raws.push(raw);
+        }
+        let present: Vec<RawHit> = raws.iter().flatten().cloned().collect();
+        let rels = search::chain_rels(&present);
+        let chains = if rels.is_empty() { HashMap::new() } else { search::load_chains(self, server, db_oid, rels).await? };
+        for (row, raw) in out.iter_mut().zip(&raws) {
+            row.hit = raw.as_ref().map(|r| search::to_hit(server, db_oid, r, &chains));
+        }
+        Ok(out)
+    }
+
+    /// Hedefin dayandığı nesneler (doğrudan; `pg_depend` + `pg_shdepend`).
+    pub async fn dependencies(&self, id: &NodeId) -> Result<DepResult> {
+        let (server, target) = target_of(id)?;
+        let major = self.deps_preflight(server)?;
+        let started = std::time::Instant::now();
+        let (conn, key) = conn_of(target);
+        self.deps_exists(server, conn, key).await?;
+        let rows = query(&self.mgr, server, conn, &DEPENDENCIES, p![key.class, key.oid, key.sub]).await?;
+        let mut truncated = rows.len() > DEPENDENCIES_LIMIT;
+        let mut seen = HashSet::new();
+        let mut found = Vec::new();
+        // Sorgu belirlenimci sıralıdır (`'d'` önce): anahtar başına ilk satır tutulur.
+        for r in rows.iter().take(DEPENDENCIES_LIMIT) {
+            let key = key_of(r);
+            if !seen.insert(key) {
+                continue;
+            }
+            let src = if lossy(r, "src") == "s" { Src::Shdepend } else { Src::Depend };
+            found.push(Found { key, src, code: lossy(r, "code"), keep: r.get::<_, bool>("keep"), depth: 1 });
+        }
+        truncated |= found.len() > MAX_ROWS;
+        found.truncate(MAX_ROWS);
+        let mut out = self.deps_resolve(server, conn, major, &found).await?;
+        sort_rows(&mut out);
+        tracing::debug!(rows = out.len(), truncated, steps = 1u16, ms = started.elapsed().as_millis() as u64, "bağımlılıklar");
+        Ok(DepResult { rows: out, truncated })
+    }
+
+    /// Hedefe dayanan nesneler; `cascade` ile düzey düzey (BFS) `DROP … CASCADE` tahmini.
+    pub async fn dependents(&self, id: &NodeId, cascade: bool) -> Result<DepResult> {
+        let (server, target) = target_of(id)?;
+        if cascade && matches!(target, DepTarget::Shared { .. }) {
+            return Err(Error::Invalid("paylaşılan nesnede CASCADE yok".into()));
+        }
+        let major = self.deps_preflight(server)?;
+        let started = std::time::Instant::now();
+        let (conn, key) = conn_of(target);
+        if matches!(target, DepTarget::Shared { .. }) && key.class == cls::DATABASE {
+            // Ön yüz bu çağrıyı yapmaz; savunma amaçlı boş sonuç.
+            return Ok(DepResult { rows: Vec::new(), truncated: false });
+        }
+        self.deps_exists(server, conn, key).await?;
+        let (mut out, truncated, steps) = match target {
+            DepTarget::Local { .. } => {
+                let step_cut = AtomicBool::new(false);
+                let max_depth = if cascade { MAX_DEPTH } else { 1 };
+                let w = walk(key, max_depth, MAX_ROWS, |keys: Vec<Key>| {
+                    let (classes, oids, subs) = arrays(keys.into_iter());
+                    let step_cut = &step_cut;
+                    async move {
+                        let mut rows = query(&self.mgr, server, conn, &DEPENDENTS_STEP, p![classes, oids, subs]).await?;
+                        if rows.len() > STEP_LIMIT {
+                            rows.truncate(STEP_LIMIT);
+                            step_cut.store(true, Ordering::Relaxed);
+                        }
+                        Ok(rows
+                            .iter()
+                            .map(|r| StepRow { key: key_of(r), code: lossy(r, "code"), keep: r.get::<_, bool>("keep") })
+                            .collect())
+                    }
+                })
+                .await?;
+                let truncated = w.rows_cut || step_cut.load(Ordering::Relaxed) || (cascade && w.frontier_left);
+                (self.deps_resolve(server, conn, major, &w.found).await?, truncated, w.steps)
+            }
+            DepTarget::Shared { .. } => {
+                let rows = query(&self.mgr, server, conn, &SHARED_DEPENDENTS, p![key.class, key.oid]).await?;
+                let mut truncated = rows.len() > STEP_LIMIT;
+                let mut found = Vec::new();
+                let mut others = Vec::new();
+                for r in rows.iter().take(STEP_LIMIT) {
+                    if r.get::<_, bool>("local") {
+                        found.push(Found { key: key_of(r), src: Src::Shdepend, code: lossy(r, "code"), keep: false, depth: 1 });
+                    } else {
+                        others.push(lossy_opt(r, "datname"));
+                    }
+                }
+                truncated |= found.len() > MAX_ROWS;
+                found.truncate(MAX_ROWS);
+                let mut out = self.deps_resolve(server, conn, major, &found).await?;
+                out.extend(summarize(others));
+                (out, truncated, 1)
+            }
+        };
+        sort_rows(&mut out);
+        tracing::debug!(rows = out.len(), truncated, steps, ms = started.elapsed().as_millis() as u64, "bağımlı nesneler");
+        Ok(DepResult { rows: out, truncated })
+    }
 }
 
 #[cfg(test)]
@@ -574,5 +816,107 @@ mod tests {
         sort_rows(&mut rows);
         let ids: Vec<&str> = rows.iter().map(|r| r.identity.as_str()).collect();
         assert_eq!(ids, ["a", "z", "b", "x", "adb", "zdb"]);
+    }
+
+    // ---- SQL metinleri / varlık denetimi / akış ön denetimleri ----
+
+    #[test]
+    fn resolve_sql_per_version() {
+        let pg10 = resolve_sql(10);
+        assert!(pg10.contains("proisagg") && !pg10.contains("prokind"), "PG10 fonksiyon süzgeci");
+        let pg16 = resolve_sql(16);
+        assert!(pg16.contains("prokind") && !pg16.contains("proisagg"), "PG11+ fonksiyon süzgeci");
+        assert!(resolve_sql(11).contains("prokind"));
+        for sql in [&pg10, &pg16] {
+            assert!(!sql.contains("{SYS}") && !sql.contains("{EXT}"), "yer tutucular değiştirilmiş olmalı");
+            assert!(sql.contains("n.nspname IN ('pg_catalog', 'information_schema')"));
+            for n in 1..=3 {
+                assert!(sql.contains(&format!("${n}")), "${n}");
+            }
+            for n in 4..=9 {
+                assert!(!sql.contains(&format!("${n}")), "${n} olmamalı");
+            }
+        }
+    }
+
+    #[test]
+    fn pin_rows_filtered_everywhere() {
+        for sql in [DEPENDENCIES.0[0].1, DEPENDENTS_STEP.0[0].1, SHARED_DEPENDENTS.0[0].1] {
+            assert!(sql.contains("deptype <> 'p'"));
+        }
+        // bağımlılıklar hem pg_depend hem pg_shdepend'de süzer
+        assert_eq!(DEPENDENCIES.0[0].1.matches("deptype <> 'p'").count(), 2);
+    }
+
+    #[test]
+    fn exists_sql_table() {
+        assert_eq!(exists_sql(k(cls::SUBSCRIPTION, 1, 0)), None);
+        assert_eq!(exists_sql(k(cls::REWRITE, 1, 0)), None);
+        assert_eq!(exists_sql(k(cls::ATTRDEF, 1, 0)), None);
+        let col = exists_sql(k(cls::CLASS, 1, 3)).unwrap();
+        assert!(col.contains("pg_attribute") && col.contains("attnum = $2") && col.contains("NOT attisdropped"));
+        assert!(exists_sql(k(cls::CLASS, 1, 0)).unwrap().contains("FROM pg_class WHERE oid = $1"));
+        assert!(exists_sql(k(cls::USER_MAPPING, 1, 0)).unwrap().contains("pg_user_mappings WHERE umid = $1"));
+        assert!(exists_sql(k(cls::AUTHID, 1, 0)).unwrap().contains("pg_roles WHERE oid = $1"));
+        for (class, name) in cls::ALL {
+            let sql = exists_sql(k(class, 1, 0));
+            match class {
+                cls::SUBSCRIPTION | cls::REWRITE | cls::ATTRDEF => assert_eq!(sql, None, "{name}"),
+                cls::USER_MAPPING | cls::AUTHID => assert!(sql.is_some(), "{name}"),
+                _ => assert!(sql.unwrap().contains(&format!("FROM {name} WHERE oid = $1")), "{name}"),
+            }
+        }
+        for (class, _) in cls::ALL {
+            if let Some(sql) = exists_sql(k(class, 1, 0)) {
+                assert!(!sql.contains("$2"), "kolon dışı denetim tek parametreli");
+            }
+        }
+    }
+
+    #[test]
+    fn catalog_oids_lists_all() {
+        assert_eq!(catalog_oids().len(), 18);
+        assert!(catalog_oids().contains(&(1259, "pg_class")));
+    }
+
+    fn offline() -> crate::Catalog {
+        use pgt_core::connection::ConnectionManager;
+        use pgt_core::registry::Registry;
+        use std::sync::{Arc, RwLock};
+        crate::Catalog::new(Arc::new(ConnectionManager::new()), Arc::new(RwLock::new(Registry::unavailable("servers.json"))))
+    }
+    fn node(path: &str) -> NodeId {
+        NodeId::parse(&format!("srv:{U}{path}")).unwrap()
+    }
+
+    #[tokio::test]
+    async fn shared_cascade_rejected_before_connection() {
+        let cat = offline();
+        for p in ["/role:10", "/ts:11", "/db:5"] {
+            assert!(matches!(cat.dependents(&node(p), true).await, Err(Error::Invalid(_))), "{p}");
+            assert!(matches!(cat.dependents(&node(p), false).await, Err(Error::NotConnected)), "{p}");
+            assert!(matches!(cat.dependencies(&node(p)).await, Err(Error::NotConnected)), "{p}");
+        }
+    }
+
+    #[test]
+    fn futures_are_send() {
+        // Tauri komutları `Send` gelecek ister (adım bayrağı bu yüzden `Cell` değil `AtomicBool`).
+        fn send<T: Send>(_: &T) {}
+        let cat = offline();
+        let id = node("/db:1/sch:2200/tbl:40");
+        send(&cat.dependents(&id, true));
+        send(&cat.dependencies(&id));
+    }
+
+    #[tokio::test]
+    async fn local_target_needs_connection() {
+        let cat = offline();
+        let id = node("/db:1/sch:2200/tbl:40");
+        for cascade in [false, true] {
+            assert!(matches!(cat.dependents(&id, cascade).await, Err(Error::NotConnected)));
+        }
+        assert!(matches!(cat.dependencies(&id).await, Err(Error::NotConnected)));
+        assert!(matches!(cat.dependencies(&node("/db:1/schemas")).await, Err(Error::Invalid(_))));
     }
 }
