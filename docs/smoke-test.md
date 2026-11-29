@@ -1261,3 +1261,24 @@ Bu planda yalnız arka uç vardır: `crates/pgt-csv` ve `src-tauri/src/csv.rs` i
 Ölçümler (Plan 33b sonu): `bundle:check`: ana paket **124,734 B** (önce 125,191 B; −457 B), başlangıç kümesi **152,407 B** (önce 152,864 B; −457 B), `__vite__mapDeps` **44**, açılış `modulepreload` yalnız `solid` + `web`. Tavanlar Task 1'de ölçülene indirildi (124,734 / 152,407; pay sıfır); Task 2–6 ana paketi değiştirmedi. Telafi A (`ExplorerController.reveal` → `search-reveal.ts`) uygulandı, aday B gerekmedi; arama davranışı değişmedi (taşınan 6 test aynı beklentilerle). Testler: vitest 135 dosya / 2702 test (Plan 40b sonunda 123 dosya / 2443; son inceleme düzeltme turu sonunda 135 dosya / 2721, paket ölçümleri değişmedi); Rust değişmedi (`cargo test --workspace` Docker'sız ve `clippy -D warnings` sonuçları spec §14.1'dedir).
 
 Elle kontrol (genel not): bileşen DOM testi yoktur; bu bölümdeki tüm maddeler GUI'de ilk elle denemedir.
+
+## Bağımlılıklar (Plan 42)
+
+Ön koşul: Docker PG 16 ve PG 10; Plan 41 fikstürü benzeri nesneler: tablo ← view ← view; FK; serial ve identity kolon; default'unda fonksiyon olan kolon; trigger; domain ve enum kolon; bölümlü tablo; eklenti; policy rolü; başka veritabanında nesnesi olan rol; tablespace'te tablo.
+
+Kod görevlerinde GUI elle denenmedi; bu bölümdeki tüm maddeler ilk elle denemedir.
+
+- [ ] **1. Sekmeler:** tabloda dört sekme var. Sunucu, grup ve koleksiyon düğümünde son ikisi yok. "Bağımlılıklar" seçiliyken sunucu seçilince Özellikler görünür; tabloya dönünce "Bağımlılıklar" yeniden seçili gelir. **[—]**
+- [ ] **2. Tablo "Bağımlılıklar":** şema, tip ve sahip rol görünür. Kolon düğümünde domain ve enum tipi görünür. Fonksiyon default'lu kolonda fonksiyon görünür. **[—]**
+- [ ] **3. Tablo "Bağımlı nesneler":** view, FK constraint ve serial sequence (Otomatik) görünür; kimlik sequence'ı, satır tipi ve TOAST gizlidir ("N iç bağımlılık gizli · Göster"); Göster/Gizle yeni istek atmaz ve sekme türü başına oturum boyunca hatırlanır. **[—]**
+- [ ] **4. CASCADE:** kutu işaretlenince view üstündeki view derinlik 2 ile görünür, Derinlik sütunu ve yaklaşıklık notu çıkar; başka düğüm seçilince kutu kapanır ve yeni düğüm için CASCADE isteği atılmaz (rol / tablespace'te `invalid` hatası çıkmaz); 200 view zincirinde < 1 sn (spec §4; süre: ______). **[—]**
+- [ ] **5. Veritabanı / rol / tablespace:** veritabanı "Bağımlı nesneler": sabit not görünür, istek atılmaz, CASCADE kutusu yoktur. Rol ve tablespace'te CASCADE kutusu yoktur. Rol "Bağımlılıklar"da üyelik notu çıkar. **[—]**
+- [ ] **6. Başka veritabanında nesnesi olan rol:** "`<db>` veritabanında N nesne" özet satırı soluk görünür ve çift tıklanamaz. **[—]**
+- [ ] **7. Ağaçta gösterme:** çift tık ve Enter ilgili düğümü ağaçta açıp seçer, Inspector yeni düğüme geçer; kapalı koleksiyonlar sırayla açılır, süzgeç temizlenir; sistem nesnesi gizliyken "Nesne ağaçta bulunamadı; listeyi yenileyin." bildirimi çıkar; `hit` olmayan satır soluktur ve `title`'ı "Bu nesne ağaçta gösterilmez." olur. **[—]**
+- [ ] **8. Klavye:** ↓ / ↑ / Home / End gezinir ve seçili satır görünür kalır. Ctrl+C `identity`'yi kopyalar (Query Tool'a yapıştırarak doğrula). **[—]**
+- [ ] **9. Yenileme ve hata:** Query Tool'dan nesne eklenip "Yenile" ile Inspector yenilenince görünür sekme yeniden yükler; başka oturumdan düşürülen nesnede hata gösterilir ve ağaç düğümü kaldırır; sunucu bağlantısı kesilince bağlantısız durumu görünür. **[—]**
+- [ ] **10. Telafi gerilemesi:** Özellikler sekmesi (tembel `PropertiesPanel`) ilk seçimde ve sonraki seçimlerde önceki gibi görünür (ilk seçimde kısa "Yükleniyor…" kabul). DDL "Kopyala" düğmesi (`DdlCopy`, `DdlView` parçasında; simge Inspector'dan `children` ile gelir) önceki gibi çalışır: simge görünür, "Kopyalandı" geri bildirimi çıkar ve panoya DDL gider. Bilinen küçük davranış: "Kopyalandı" geri bildirimi sekme değişince sıfırlanır. **[—]**
+- [ ] **11. Tema ve yerleşim:** açık ve koyu tema; dar Inspector panelinde şerit sarılır; 1000 satırlık CASCADE listesinde kaydırma akıcıdır. **[—]**
+- [ ] **12. Gizlilik:** konsolda nesne adı ya da kimliği yoktur; `localStorage` / `sessionStorage`'da bağımlılık verisi yoktur. **[—]**
+
+Ölçümler (Plan 42 sonu): `bundle:check`: ana paket **124,692 B** (önce 124,734 B), açılış kümesi **152,365 B** (önce 152,407 B), `__vite__mapDeps` **45** (önce 44); tavanlar değişmedi (124,734 / 152,407; pay 42 B). Vitest 139 dosya / 2762 test. Rust değişmedi.
