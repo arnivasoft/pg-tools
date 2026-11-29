@@ -595,7 +595,7 @@ Bu bölüm Plan 33a'nın **gönderilen davranışıdır** ve Plan 33b'nin sözle
 | `csv_export_start` | `serverId`, `databaseOid`, `request: CsvExportRequest`, `jobId`, `onEvent: Channel<CsvEvent>` | `CsvSummary` |
 | `csv_cancel` | `jobId` | `void`. Henüz kayıtlı olmayan kimlik **ön iptal** kaydı bırakır (§13.4, §13.5): o kimlikle başlayan iş dosya, bağlantı ve `.tmp` açmadan `cancelled` biter. Kayıtlar en çok 64'tür (en eski atılır) ve 60 s geçerlidir; sayfa yenileme/çıkış (`cancel_all`) hepsini siler. |
 
-- `serverId` ve `jobId` UUID dizgesidir; `jobId`'yi ön yüz üretir (yedekleme emsali).
+- `serverId` ve `jobId` UUID dizgesidir; `jobId`'yi ön yüz üretir (yedekleme emsali). **Her başlatma çağrısı yeni bir `jobId` kullanır:** biten ya da kapıda reddedilen işe gelen geç iptal 60 s'lik ön iptal kaydı bırakır; aynı kimlikle yeniden başlatma `cancelled` biter.
 - **Türler (Karar 3, TS adları):** `CsvFormat`, `CsvEncoding`, `FileStamp`, `CsvSuggestion`, `CsvPreview`, `CsvPreviewRow`, `CsvPreviewCell`, `CsvShapeError`, `CsvTarget`, `CsvImportRequest`, `CsvExportRequest`, `CsvPlan`, `CsvPhase`, `CsvOutcome`, `CsvEvent`, `CsvSummary`, `CsvDbError`, `CsvFailedRecord`. Bunlar 18 dosyadır. Yeniden kullanılan türler: `DataSource`, `ObjectRef`, `FieldError`, `Risk`. `CsvOptions` ve `CsvDelimiter` Plan 33a'nın değildir; Query Tool'a (`pgt-query`) aittir ve önceden vardır.
 - **`CsvFormat`:** `{ delimiter, quote, escape, header, nullString, encoding }`. Alanların hepsi zorunludur. Varsayılanlar `,` / `"` / `"` / `true` / `""` / `UTF8`'dir.
   - `escape` tek bir karakter olmalıdır. "Tırnakla aynı" seçimi ön yüzde **tırnağın değeri** gönderilerek yapılır. Boş `escape` `format.escape` alan hatası verir.
