@@ -199,6 +199,107 @@ pub(crate) fn is_hidden(src: Src, code: &str, keep: bool) -> bool {
     src == Src::Depend && matches!(code, "i" | "I") && !keep
 }
 
+/// Bir BFS adımında dönen bağımlı nesne satırı.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(dead_code)] // Task 3
+pub(crate) struct StepRow {
+    pub key: Key,
+    pub code: String,
+    pub keep: bool,
+}
+
+/// Gezinmede bulunan nesne; `depth` başlangıçtan uzaklıktır.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(dead_code)] // Task 3
+pub(crate) struct Found {
+    pub key: Key,
+    pub src: Src,
+    pub code: String,
+    pub keep: bool,
+    pub depth: u16,
+}
+
+#[allow(dead_code)] // Task 3
+pub(crate) struct Walk {
+    pub found: Vec<Found>,
+    /// Satır sınırı aşıldı, gezinme erken bitti.
+    pub rows_cut: bool,
+    /// Derinlik sınırına gelindiğinde işlenmemiş sınır kaldı.
+    pub frontier_left: bool,
+    /// `step` çağrı sayısı.
+    pub steps: u16,
+}
+
+/// Düzey düzey (BFS) gezinir; her düzey için `step` bir kez çağrılır. Bellek içi grafla sınanabilsin diye saftır.
+#[allow(dead_code)] // Task 3
+pub(crate) async fn walk<F, Fut>(start: Key, max_depth: u16, max_rows: usize, mut step: F) -> Result<Walk>
+where
+    F: FnMut(Vec<Key>) -> Fut,
+    Fut: std::future::Future<Output = Result<Vec<StepRow>>>,
+{
+    let mut seen = std::collections::HashSet::from([start]);
+    let mut frontier = vec![start];
+    let mut found: Vec<Found> = Vec::new();
+    let mut depth: u16 = 0;
+    let mut steps: u16 = 0;
+    while !frontier.is_empty() && depth < max_depth {
+        depth += 1;
+        steps += 1;
+        let mut rows = step(std::mem::take(&mut frontier)).await?;
+        // Belirlenimci olsun diye sorgu sırasına güvenilmez.
+        rows.sort_by(|a, b| a.key.cmp(&b.key).then_with(|| a.code.cmp(&b.code)));
+        let mut next = Vec::new();
+        for r in rows {
+            if !seen.insert(r.key) {
+                continue;
+            }
+            if found.len() == max_rows {
+                return Ok(Walk { found, rows_cut: true, frontier_left: true, steps });
+            }
+            found.push(Found { key: r.key, src: Src::Depend, code: r.code, keep: r.keep, depth });
+            next.push(r.key);
+        }
+        frontier = next;
+    }
+    Ok(Walk { found, rows_cut: false, frontier_left: !frontier.is_empty(), steps })
+}
+
+/// Başka veritabanlarındaki bağımlılıklar için veritabanı başına tek özet satırı (spec §2.4).
+/// `None` (bu arada silinmiş veritabanı) atılır.
+#[allow(dead_code)] // Task 3
+pub(crate) fn summarize(datnames: Vec<Option<String>>) -> Vec<DepRow> {
+    let mut counts: std::collections::BTreeMap<String, u32> = std::collections::BTreeMap::new();
+    for name in datnames.into_iter().flatten() {
+        *counts.entry(name).or_insert(0) += 1;
+    }
+    counts
+        .into_iter()
+        .map(|(name, n)| DepRow {
+            type_label: "database".into(),
+            identity: name.clone(),
+            schema: None,
+            deptype: DepType::Other,
+            code: String::new(),
+            depth: 1,
+            hidden: false,
+            hit: None,
+            other_db: Some(name),
+            count: Some(n),
+        })
+        .collect()
+}
+
+/// (derinlik, tür, kimlik); başka veritabanı özetleri en sonda, veritabanı adına göre.
+#[allow(dead_code)] // Task 3
+pub(crate) fn sort_rows(rows: &mut [DepRow]) {
+    rows.sort_by(|a, b| {
+        a.other_db.is_some().cmp(&b.other_db.is_some()).then_with(|| match (&a.other_db, &b.other_db) {
+            (Some(x), Some(y)) => x.cmp(y),
+            _ => (a.depth, &a.type_label, &a.identity).cmp(&(b.depth, &b.type_label, &b.identity)),
+        })
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -335,5 +436,143 @@ mod tests {
         assert_eq!(v["count"], 3);
         let r = serde_json::to_value(DepResult { rows: vec![], truncated: true }).unwrap();
         assert_eq!(r["truncated"], true);
+    }
+
+    // ---- walk / summarize / sort_rows ----
+
+    use std::cell::Cell;
+    use std::collections::HashMap;
+
+    type Graph = HashMap<Key, Vec<(Key, &'static str)>>;
+
+    fn kk(n: u32) -> Key {
+        k(cls::CLASS, n, 0)
+    }
+    fn graph(edges: &[(u32, u32)]) -> Graph {
+        let mut g = Graph::new();
+        for (from, to) in edges {
+            g.entry(kk(*from)).or_default().push((kk(*to), "n"));
+        }
+        g
+    }
+    async fn run(g: &Graph, start: u32, max_depth: u16, max_rows: usize, rev: bool) -> (Walk, usize) {
+        let calls = Cell::new(0usize);
+        let w = walk(kk(start), max_depth, max_rows, |keys: Vec<Key>| {
+            calls.set(calls.get() + 1);
+            let mut rows: Vec<StepRow> = keys
+                .iter()
+                .flat_map(|key| g.get(key).cloned().unwrap_or_default())
+                .map(|(key, c)| StepRow { key, code: c.into(), keep: false })
+                .collect();
+            if rev {
+                rows.reverse();
+            }
+            async move { Ok(rows) }
+        })
+        .await
+        .unwrap();
+        (w, calls.get())
+    }
+    fn depths(w: &Walk) -> Vec<(u32, u16)> {
+        w.found.iter().map(|f| (f.key.oid, f.depth)).collect()
+    }
+
+    #[tokio::test]
+    async fn walk_chain_direct_and_cascade() {
+        let g = graph(&[(1, 2), (2, 3)]);
+        let (w, _) = run(&g, 1, 1, 100, false).await;
+        assert_eq!(depths(&w), vec![(2, 1)]);
+        assert!(w.frontier_left && !w.rows_cut);
+        let (w, calls) = run(&g, 1, MAX_DEPTH, 100, false).await;
+        assert_eq!(depths(&w), vec![(2, 1), (3, 2)]);
+        assert!(!w.frontier_left && !w.rows_cut);
+        assert_eq!((w.steps, calls), (3, 3));
+        assert!(w.found.iter().all(|f| f.src == Src::Depend));
+    }
+
+    #[tokio::test]
+    async fn walk_diamond_visits_once() {
+        let g = graph(&[(1, 2), (1, 3), (2, 4), (3, 4)]);
+        let (w, _) = run(&g, 1, MAX_DEPTH, 100, false).await;
+        assert_eq!(w.found.iter().filter(|f| f.key.oid == 4).count(), 1);
+        assert_eq!(w.found.iter().find(|f| f.key.oid == 4).unwrap().depth, 2);
+    }
+
+    #[tokio::test]
+    async fn walk_cycle_terminates() {
+        let g = graph(&[(1, 2), (2, 1)]);
+        let (w, _) = run(&g, 1, MAX_DEPTH, 100, false).await;
+        assert_eq!(depths(&w), vec![(2, 1)]);
+        assert!(!w.frontier_left);
+    }
+
+    #[tokio::test]
+    async fn walk_depth_limit() {
+        let edges: Vec<(u32, u32)> = (1..40).map(|i| (i, i + 1)).collect();
+        let g = graph(&edges);
+        let (w, _) = run(&g, 1, 32, 1000, false).await;
+        assert_eq!(w.found.len(), 32);
+        assert!(w.frontier_left && !w.rows_cut);
+    }
+
+    #[tokio::test]
+    async fn walk_row_limit() {
+        let g = graph(&[(1, 2), (1, 3), (1, 4), (1, 5), (1, 6)]);
+        let (w, _) = run(&g, 1, 1, 3, false).await;
+        assert_eq!(w.found.len(), 3);
+        assert!(w.rows_cut);
+        assert_eq!(w.steps, 1);
+    }
+
+    #[tokio::test]
+    async fn walk_orders_by_key() {
+        let g = graph(&[(1, 5), (1, 3), (1, 4)]);
+        for rev in [false, true] {
+            let (w, _) = run(&g, 1, 1, 100, rev).await;
+            assert_eq!(depths(&w), vec![(3, 1), (4, 1), (5, 1)]);
+        }
+    }
+
+    #[tokio::test]
+    async fn walk_propagates_step_error() {
+        let r = walk(kk(1), 5, 10, |_| async { Err::<Vec<StepRow>, _>(Error::Invalid("x".into())) }).await;
+        assert!(matches!(r, Err(Error::Invalid(_))));
+    }
+
+    #[test]
+    fn summarize_groups_by_database() {
+        let rows = summarize(vec![Some("b".into()), Some("a".into()), Some("b".into()), None]);
+        assert_eq!(rows.len(), 2);
+        assert_eq!((rows[0].identity.as_str(), rows[0].count), ("a", Some(1)));
+        assert_eq!((rows[1].identity.as_str(), rows[1].count), ("b", Some(2)));
+        let r = &rows[1];
+        assert_eq!(r.type_label, "database");
+        assert_eq!(r.other_db.as_deref(), Some("b"));
+        assert_eq!((r.schema.clone(), r.deptype, r.code.as_str(), r.depth, r.hidden), (None, DepType::Other, "", 1, false));
+        assert!(r.hit.is_none());
+    }
+
+    fn row(depth: u16, label: &str, identity: &str) -> DepRow {
+        DepRow {
+            type_label: label.into(),
+            identity: identity.into(),
+            schema: None,
+            deptype: DepType::Normal,
+            code: "n".into(),
+            depth,
+            hidden: false,
+            hit: None,
+            other_db: None,
+            count: None,
+        }
+    }
+
+    #[test]
+    fn sort_rows_order() {
+        let mut rows = summarize(vec![Some("zdb".into()), Some("adb".into())]);
+        rows.extend([row(2, "a", "x"), row(1, "view", "b"), row(1, "table", "z"), row(1, "table", "a")]);
+        sort_rows(&mut rows);
+        let ids: Vec<&str> = rows.iter().map(|r| r.identity.as_str()).collect();
+        assert_eq!(ids, ["a", "z", "b", "x", "adb", "zdb"]);
     }
 }
