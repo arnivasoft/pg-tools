@@ -26,7 +26,10 @@ function ownedByTable(s: TreeState, id: string): boolean {
 export type ActionId =
   | "refresh" | "connect" | "disconnect" | "editServer" | "deleteServer"
   | "copyName" | "copyQualifiedName" | "copyDdl" | "openQueryTool" | "openDashboard" | "openData"
-  | "createObject" | "editObject" | "renameObject" | "privilegesObject" | "boundObject" | "detachObject" | "defaultPrivilegesObject" | "maintenance" | "backup" | "restore" | "schemaDiff" | "searchObjects" | "dropObject";
+  | "createObject" | "editObject" | "renameObject" | "privilegesObject" | "boundObject" | "detachObject" | "defaultPrivilegesObject" | "maintenance" | "backup" | "restore" | "csvImport" | "csvExport" | "schemaDiff" | "searchObjects" | "dropObject";
+
+/** Tek örnekli araç diyaloğunun (tembel `BackupDialogs` parçası) kipi; CSV kipleri o parçada `CsvDialogs`'a yönlenir (Plan 33b). */
+export type ToolDialogMode = "backup" | "restore" | "csvImport" | "csvExport";
 
 /**
  * Nesne diyaloğu (designer) eylemleri: adı `Object` ile biten eylemler (ana paket bütçesi için liste yerine sonek);
@@ -52,8 +55,8 @@ export interface ActionDeps {
   openDesigner?(id: string, mode: DesignerOpenMode): void;
   /** "Bakım…" diyaloğu (Plan 25; tembel). */
   openMaintenance?(id: string): void;
-  /** "Yedekle…" / "Geri yükle…" diyaloğu (Plan 27; tembel, tek örnek). */
-  openBackup?(id: string, mode: "backup" | "restore"): void;
+  /** "Yedekle…" / "Geri yükle…" / "CSV'den içe aktar…" / "CSV'ye aktar…" diyaloğu (Plan 27, 33b; tembel, tek örnek). */
+  openBackup?(id: string, mode: ToolDialogMode): void;
   /** "Şema karşılaştır…" (Plan 30; tembel sekme, kilitli sunucuda da açılır — salt okunur). */
   openSchemaDiff?(id: string): void;
   /** "Nesne ara…" (Plan 32; tembel diyalog, kilitli sunucuda da açılır — salt okunur). */
@@ -134,6 +137,8 @@ export function actionsFor(s: TreeState, node: TreeNode): ActionId[] {
     if (MAINTENANCE_KINDS.has(node.kind)) out.push("maintenance");
     // Plan 27: yedekleme bakımın ardından; bölüm (partition) altında şema atadan okunamadığı için yok. Sistem nesnesi yok.
     if (BACKUP_KINDS.has(node.kind) && !node.flags.system && !underPartitions(s, node.id)) out.push("backup");
+    // Plan 33b: CSV içe/dışa aktarma yedeklemenin ardından; COPY bölüme doğrudan yapılabildiği için bölümde de var.
+    if (node.kind === "table" && !node.flags.system) out.push("csvImport", "csvExport");
     if (node.kind === "database") out.push("restore");
     // Plan 30: şema karşılaştırma (veritabanı ve sistem olmayan şema), silmeden önce.
     if (node.kind === "database" || (node.kind === "schema" && !node.flags.system)) out.push("schemaDiff");
@@ -150,7 +155,7 @@ export function actionsFor(s: TreeState, node: TreeNode): ActionId[] {
 /** Menüde ayırıcı yerleşimi için eylem grubu. */
 export function groupOf(a: ActionId): number {
   if (a === "openQueryTool" || a === "openDashboard" || a === "openData") return -1;
-  if (a.endsWith("Object") || a === "maintenance" || a === "backup" || a === "restore" || a === "schemaDiff" || a === "searchObjects") return 3;
+  if (a.endsWith("Object") || a === "maintenance" || a === "backup" || a === "restore" || a === "csvImport" || a === "csvExport" || a === "schemaDiff" || a === "searchObjects") return 3;
   if (a === "refresh" || a === "connect" || a === "disconnect") return 0;
   if (a === "editServer" || a === "deleteServer") return 1;
   return 2;
@@ -158,8 +163,8 @@ export function groupOf(a: ActionId): number {
 
 /** Eylem görünür ama kapalıysa gerekçesi (menüde `title`); designer eylemleri kilitli sunucuda kapalıdır. */
 export function disabledReason(a: ActionId, deps: Pick<ActionDeps, "serverLocked" | "state">, nodeId: string): string | null {
-  // `backup` kilitte açıktır (salt okunur); `restore` kapanır.
-  const locked = (a.endsWith("Object") || a === "maintenance" || a === "restore") && (deps.serverLocked?.(nodeId) ?? serverOf(deps.state(), nodeId)?.flags.locked);
+  // `backup` ve `csvExport` kilitte açıktır (salt okunur); `restore` ve `csvImport` kapanır.
+  const locked = (a.endsWith("Object") || a === "maintenance" || a === "restore" || a === "csvImport") && (deps.serverLocked?.(nodeId) ?? serverOf(deps.state(), nodeId)?.flags.locked);
   return locked ? t.query.hint.locked : null;
 }
 
@@ -204,7 +209,9 @@ export async function executeAction(deps: ActionDeps, action: ActionId, id: stri
         return;
       case "backup":
       case "restore":
-        // Savunma: kilitli sunucuda menü restore'u zaten kapatır.
+      case "csvImport":
+      case "csvExport":
+        // Savunma: kilitli sunucuda menü restore'u ve csvImport'u zaten kapatır.
         if (!disabledReason(action, deps, id)) deps.openBackup?.(id, action);
         return;
       case "schemaDiff":

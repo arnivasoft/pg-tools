@@ -26,6 +26,8 @@ export const MENU_LABELS: Record<ActionId, string> = {
   maintenance: "Bakım…",
   backup: "Yedekle…",
   restore: "Geri yükle…",
+  csvImport: "CSV'den içe aktar…",
+  csvExport: "CSV'ye aktar…",
   schemaDiff: "Şema karşılaştır…",
   searchObjects: "Nesne ara…",
   dropObject: "Sil…",

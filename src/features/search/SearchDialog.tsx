@@ -3,14 +3,17 @@
 // App'ten props ile gelir. Arama metni ve nesne adları günlüğe ve bildirime yazılmaz.
 // Klavye: odak arama kutusunda kalır (combobox); ↓/↑ etkin sonucu değiştirir, Enter etkin sonuca gider (yoksa hemen arar),
 // Esc kapatır (Kobalte).
+// Sonuca git `search-reveal.ts`'tedir (Plan 33b telafi A: ana paketten taşındı); ağaç denetleyicisi ve durum App'ten props ile gelir.
 import { createEffect, createUniqueId, For, on, onCleanup, Show, untrack, type JSX } from "solid-js";
 import { ts } from "../../app/strings-search";
 import type { ToastKind } from "../../app/toast-model";
 import type { SearchHit } from "../../ipc/bindings/SearchHit";
+import type { TreeState } from "../explorer/tree-model";
 import { toPayload } from "../../ipc/errors";
 import { Dialog } from "../../ui/Dialog";
 import { inputClass } from "../../ui/Field";
 import { searchObjects } from "./search-commands";
+import { revealNode, type RevealController } from "./search-reveal";
 import { ALL_KINDS, createSearch } from "./search-model";
 
 export type SearchTarget = { serverId: string; databaseOid: number; databaseName: string; serverName: string };
@@ -19,8 +22,10 @@ export type SearchDialogProps = {
   /** Açık diyaloğun hedefi; null = kapalı. */
   target: SearchTarget | null;
   connect: (serverId: string) => Promise<boolean>;
-  /** Sonuca git: App ağaçta açar; `false` → `notify(ts.notFound, "error")` (ana pakete metin girmez). */
-  onReveal: (hit: SearchHit, serverId: string) => Promise<boolean>;
+  /** Sonuca git için ağaç (`revealNode`); bulunamazsa `notify(ts.notFound, "error")` (ana pakete metin girmez). */
+  explorer: { controller: RevealController; state: () => TreeState };
+  /** Sonuca gidildi (başarı): App odağı ağaca verir. */
+  onRevealed: () => void;
   notify: (text: string, kind: ToastKind) => void;
   onClose: () => void;
 };
@@ -63,11 +68,10 @@ function SearchPanel(p: { target: SearchTarget; props: SearchDialogProps }) {
   );
 
   const go = (hit: SearchHit) => {
-    const { notify, onReveal } = props;
     props.onClose();
-    void onReveal(hit, target.serverId).then(
-      (ok) => ok || notify(ts.notFound, "error"),
-      (e) => notify(toPayload(e).message, "error"),
+    void revealNode(props.explorer.controller, props.explorer.state, target.serverId, hit.path, hit.id).then(
+      (ok) => (ok ? props.onRevealed() : props.notify(ts.notFound, "error")),
+      (e) => props.notify(toPayload(e).message, "error"),
     );
   };
 

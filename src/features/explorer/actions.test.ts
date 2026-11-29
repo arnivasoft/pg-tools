@@ -80,7 +80,7 @@ describe("qualifiedParts / actionsFor", () => {
     expect(actionsFor(s, node(s, "srv-down"))).toEqual(["openQueryTool", "connect", "editServer", "deleteServer", "copyName"]);
     expect(actionsFor(s, node(s, "srv-up"))).toEqual(["openQueryTool", "openDashboard", "refresh", "disconnect", "restore", "editServer", "deleteServer", "copyName"]);
     expect(actionsFor(s, node(s, "coll-tables"))).toEqual(["searchObjects", "createObject", "refresh", "copyName"]);
-    expect(actionsFor(s, node(s, "tbl-orders"))).toEqual(["openQueryTool", "openData", "searchObjects", "editObject", "renameObject", "privilegesObject", "maintenance", "backup", "dropObject", "refresh", "copyName", "copyQualifiedName", "copyDdl"]);
+    expect(actionsFor(s, node(s, "tbl-orders"))).toEqual(["openQueryTool", "openData", "searchObjects", "editObject", "renameObject", "privilegesObject", "maintenance", "backup", "csvImport", "csvExport", "dropObject", "refresh", "copyName", "copyQualifiedName", "copyDdl"]);
     expect(actionsFor(s, node(s, "col-id"))).toEqual(["searchObjects", "editObject", "copyName", "copyQualifiedName", "copyDdl"]);
     expect(actionsFor(s, node(s, "con-1"))).toEqual(["searchObjects", "editObject", "copyName", "copyDdl"]);
   });
@@ -633,6 +633,69 @@ describe("Yedekle… / Geri yükle… (Plan 27)", () => {
   it("menü metinleri menu-labels.ts'te", () => {
     expect(MENU_LABELS.backup).toBe("Yedekle…");
     expect(MENU_LABELS.restore).toBe("Geri yükle…");
+  });
+});
+
+describe("CSV'den içe aktar… / CSV'ye aktar… (Plan 33b)", () => {
+  const s = (() => {
+    const tree = sampleTree();
+    const add = (id: string, parent: string, kind: NodeKind, label: string, extra: Partial<TreeNode> = {}) => {
+      tree.nodes.set(id, { id, kind, label, detail: null, hasChildren: false, serverId: null, flags, color: null, tag: null, ...extra });
+      tree.parent.set(id, parent);
+      tree.children.set(parent, [...(tree.children.get(parent) ?? []), id]);
+    };
+    add("coll-views", "sch-app", "viewCollection", "Views", { hasChildren: true });
+    add("view-1", "coll-views", "view", "v");
+    add("coll-mvs", "sch-app", "materializedViewCollection", "MVs", { hasChildren: true });
+    add("mv-1", "coll-mvs", "materializedView", "m");
+    add("coll-ft", "sch-app", "foreignTableCollection", "Foreign Tables", { hasChildren: true });
+    add("ft-1", "coll-ft", "foreignTable", "remote_orders");
+    add("sch-sys", "db-app", "schema", "pg_catalog", { flags: { ...flags, system: true }, hasChildren: true });
+    add("coll-sys-tables", "sch-sys", "tableCollection", "Tables", { hasChildren: true });
+    add("tbl-sys", "coll-sys-tables", "table", "pg_class", { flags: { ...flags, system: true } });
+    return tree;
+  })();
+  const all = (id: string) => actionsFor(s, node(s, id));
+  const CSV: ActionId[] = ["csvImport", "csvExport"];
+
+  it("tabloda backup'ın hemen ardından csvImport, csvExport", () => {
+    const a = all("tbl-orders");
+    const i = a.indexOf("backup");
+    expect(a.slice(i, i + 3)).toEqual(["backup", "csvImport", "csvExport"]);
+  });
+  it("bölüm (partition) tablosunda ikisi var, backup yok", () => {
+    const a = all("tbl-partition");
+    expect(a.filter((x) => CSV.includes(x))).toEqual(CSV);
+    expect(a).not.toContain("backup");
+  });
+  it("sistem tablosu, view, MV, foreign table ve tablo dışı düğümlerde yok", () => {
+    for (const id of ["tbl-sys", "view-1", "mv-1", "ft-1", "db-app", "sch-app", "coll-tables", "col-id", "srv-up"]) {
+      for (const x of CSV) expect(all(id), `${id} ${x}`).not.toContain(x);
+    }
+  });
+  it("grup 3", () => {
+    expect(groupOf("csvImport")).toBe(3);
+    expect(groupOf("csvExport")).toBe(3);
+  });
+  it("kilitli sunucuda csvImport kapalı (gerekçeli), csvExport açık", () => {
+    const locked = sampleTree();
+    const srv = locked.nodes.get("srv-up")!;
+    locked.nodes.set("srv-up", { ...srv, flags: { ...srv.flags, locked: true } });
+    const d = { state: () => locked } as unknown as ActionDeps;
+    expect(disabledReason("csvImport", d, "tbl-orders")).toBe(t.query.hint.locked);
+    expect(disabledReason("csvExport", d, "tbl-orders")).toBeNull();
+    expect(disabledReason("csvImport", { state: () => s } as unknown as ActionDeps, "tbl-orders")).toBeNull();
+  });
+  it("executeAction openBackup(id, kip) çağırır; kilitte csvImport çağrılmaz, csvExport çağrılır", async () => {
+    const d = { ...deps(s), openBackup: vi.fn(), serverLocked: vi.fn(() => false) };
+    await executeAction(d as unknown as ActionDeps, "csvImport", "tbl-orders");
+    await executeAction(d as unknown as ActionDeps, "csvExport", "tbl-orders");
+    expect(d.openBackup.mock.calls).toEqual([["tbl-orders", "csvImport"], ["tbl-orders", "csvExport"]]);
+    const l = { ...deps(s), openBackup: vi.fn(), serverLocked: vi.fn(() => true) };
+    await executeAction(l as unknown as ActionDeps, "csvImport", "tbl-orders");
+    expect(l.openBackup).not.toHaveBeenCalled();
+    await executeAction(l as unknown as ActionDeps, "csvExport", "tbl-orders");
+    expect(l.openBackup.mock.calls).toEqual([["tbl-orders", "csvExport"]]);
   });
 });
 
