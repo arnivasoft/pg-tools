@@ -1,16 +1,21 @@
 // CSV içe aktarma diyaloğu (Plan 33b Karar 11–12, 14): 1. adım dosya, 2. adım biçim ve önizleme, 3. adım eşleme,
-// seçenekler, plan ve onay. Başlatma Task 5'te bağlanır. Kobalte Esc/× (`onOpenChange(false)`) → `requestClose()`.
-import { For, Match, Show, Switch, type JSX } from "solid-js";
+// seçenekler, plan ve onay; çalıştırma (ilerleme, iptal, kapatma sorusu) ve sonuç/hatalı kayıt paneli (Karar 11, 15).
+// Kobalte Esc/× (`onOpenChange(false)`) → `requestClose()`; iş sürerken soru sorulur. Kalıcı `role="status"`/`role="alert"`
+// bölgeleri (`csv-live.ts`) her zaman bağlıdır; ilerleme, sonuç ve başlatma hatası kutuları çift duyuru olmasın diye rol taşımaz.
+import { createSignal, For, Match, Show, Switch, type JSX } from "solid-js";
 import { tc } from "../../app/strings-csv";
 import { Button } from "../../ui/Button";
 import { Dialog } from "../../ui/Dialog";
 import { inputClass } from "../../ui/Field";
 import { CsvFormatFields } from "./CsvFormatFields";
 import { CsvPreviewGrid } from "./CsvPreviewGrid";
+import { CsvProgress } from "./CsvProgress";
 import type { ImportController, ImportState, ImportStep } from "./csv-import-controller";
 import { baseName, formatBytes } from "./csv-format-text";
 import { issueSlot, needsName } from "./csv-gate-model";
+import { liveTexts, stageText } from "./csv-live";
 import { duplicates, targetColumns, unmappedColumns } from "./csv-mapping-model";
+import { importResultView, type ResultView } from "./csv-result-model";
 
 const STEPS: { n: ImportStep; label: string }[] = [
   { n: 1, label: tc.step.file },
@@ -51,6 +56,21 @@ export function CsvImportDialog(props: { ctl: ImportController }): JSX.Element {
     return st.step === 2 && st.formIssues.length === 0 && st.preview.fieldCount > 0 && !st.previewBusy && !st.previewError;
   };
   const gate = () => props.ctl.gate();
+  const result = (): ResultView | null => {
+    const st = s();
+    return st?.phase === "done" && st.summary ? importResultView(st.summary, st.preview) : null;
+  };
+  const live = () => {
+    const st = s();
+    return liveTexts({
+      phase: st?.phase === "running" && st.job ? stageText("import", st.job.phase) : "",
+      closeAsk: st?.closeAsk ?? false,
+      closing: st?.closing ?? false,
+      result: result(),
+      startError: st?.phase === "ready" ? st.startError : null,
+      loadError: st?.phase === "loadError" ? st.loadError : null,
+    });
+  };
 
   const footer = (
     <>
@@ -64,8 +84,12 @@ export function CsvImportDialog(props: { ctl: ImportController }): JSX.Element {
         <Button variant="primary" disabled={!canNext()} onClick={() => props.ctl.next()}>{tc.step.next}</Button>
       </Show>
       <Show when={ready() && step() === 3}>
-        {/* Task 5: `start()` bağlanır. */}
-        <Button variant="primary" disabled={!gate().can} title={gate().reason ?? undefined}>{tc.gate.start}</Button>
+        <Button variant="primary" disabled={!gate().can} title={gate().reason ?? undefined} onClick={() => void props.ctl.start()}>
+          {tc.gate.start}
+        </Button>
+      </Show>
+      <Show when={s()?.phase === "done"}>
+        <Button onClick={() => props.ctl.backToSettings()}>{tc.result.backToSettings}</Button>
       </Show>
       <Button onClick={() => props.ctl.requestClose()}>{tc.close}</Button>
     </>
@@ -79,6 +103,8 @@ export function CsvImportDialog(props: { ctl: ImportController }): JSX.Element {
       width="min(1100px, 95vw)"
       footer={footer}
     >
+      <div class="sr-only" role="status">{live().status}</div>
+      <div class="sr-only" role="alert">{live().alert}</div>
       <Show when={s()}>
         {(st) => (
           <Switch>
@@ -86,7 +112,30 @@ export function CsvImportDialog(props: { ctl: ImportController }): JSX.Element {
               <p class="text-[13px] text-muted" role="status">{tc.preparing}</p>
             </Match>
             <Match when={st().phase === "loadError"}>
-              <p class="rounded border border-danger px-3 py-2 text-[13px] text-danger" role="alert">{st().loadError}</p>
+              <p class="rounded border border-danger px-3 py-2 text-[13px] text-danger">{st().loadError}</p>
+            </Match>
+            <Match when={st().phase === "running" && st().job}>
+              {(job) => (
+                <div class="flex flex-col gap-4">
+                  <CsvProgress
+                    mode="import"
+                    job={job()}
+                    elapsedMs={st().elapsedMs}
+                    cancelRequested={st().cancelRequested}
+                    onCancel={() => props.ctl.cancel()}
+                  />
+                  <Show when={st().closeAsk}>
+                    <div class="flex flex-wrap items-center gap-3 rounded border border-danger px-3 py-2 text-[13px]">
+                      <span class="flex-1">{tc.progress.closeAsk}</span>
+                      <Button variant="primary" onClick={() => props.ctl.answerClose(true)}>{tc.progress.yes}</Button>
+                      <Button onClick={() => props.ctl.answerClose(false)}>{tc.progress.no}</Button>
+                    </div>
+                  </Show>
+                </div>
+              )}
+            </Match>
+            <Match when={st().phase === "done" && result()}>
+              {(v) => <ResultPanel view={v()} />}
             </Match>
             <Match when={st().phase === "ready"}>
               <div class="flex flex-col gap-4">
@@ -98,6 +147,9 @@ export function CsvImportDialog(props: { ctl: ImportController }): JSX.Element {
                   <p class="rounded border border-border bg-panel px-3 py-2 text-[13px] text-warn-text">{tc.notes.rls}</p>
                 </Show>
                 <Notice st={st()} ctl={props.ctl} />
+                <Show when={st().startError}>
+                  {(e) => <p class="rounded border border-danger px-3 py-2 text-[13px] text-danger">{e()}</p>}
+                </Show>
                 <Switch>
                   <Match when={st().step === 1}>
                     <FileStep st={st()} ctl={props.ctl} />
@@ -115,6 +167,45 @@ export function CsvImportDialog(props: { ctl: ImportController }): JSX.Element {
         )}
       </Show>
     </Dialog>
+  );
+}
+
+/** Sonuç ve hatalı kayıt paneli (Karar 11). Ham metin `visibleControls`'tan geçmiştir; `innerHTML` yok. */
+function ResultPanel(props: { view: ResultView }): JSX.Element {
+  const v = () => props.view;
+  return (
+    <div class="flex flex-col gap-3">
+      <div
+        class="flex flex-col gap-1 rounded border px-3 py-2 text-[13px]"
+        classList={{ "border-danger": v().tone === "error", "border-border": v().tone !== "error" }}
+      >
+        <p class="font-semibold" classList={{ "text-danger": v().tone === "error", "text-muted": v().tone === "info" }}>{v().title}</p>
+        <For each={v().lines}>{(l) => <p class="whitespace-pre-wrap">{l}</p>}</For>
+      </div>
+      <Show when={v().failed}>
+        {(f) => (
+          <section class="flex flex-col gap-1.5" aria-labelledby="csv-import-failed">
+            <h3 id="csv-import-failed" class="text-[13px] font-semibold">{tc.result.failedHeading}</h3>
+            <p class="text-[12px]">
+              {f().location}
+              <Show when={f().inPreview}>
+                <span class="text-muted"> — {tc.preview.highlighted}</span>
+              </Show>
+            </p>
+            <Show when={f().raw} fallback={<p class="text-[12px] text-muted">{tc.result.rawEmpty}</p>}>
+              {(raw) => (
+                <pre class="max-h-[18em] select-text overflow-auto whitespace-pre-wrap break-all rounded border border-border bg-panel px-3 py-2 font-mono text-[12px] leading-normal">
+                  {raw()}
+                </pre>
+              )}
+            </Show>
+            <Show when={f().rawTruncated}>
+              <p class="text-[11px] text-muted">{tc.result.rawTruncated}</p>
+            </Show>
+          </section>
+        )}
+      </Show>
+    </div>
   );
 }
 
@@ -268,6 +359,10 @@ function RunStep(props: { st: ImportState; ctl: ImportController }): JSX.Element
   };
   const lockErr = () => [...(st().lockTimeoutIssue !== null ? [st().lockTimeoutIssue!] : []), ...issuesOf("lockTimeout")];
   const gateInput = () => props.ctl.gate().input;
+  // Kilit süresinin ham metni yerelde tutulur ("1." yazılırken yeniden yazılmasın); denetleyiciden yalnız bağlanışta
+  // (3. adıma giriş, sonuçtan dönüş — RunStep her seferinde yeniden kurulur) okunur.
+  const initialLock = props.st.lockTimeoutSec;
+  const [lockText, setLockText] = createSignal(Number.isFinite(initialLock) ? String(initialLock) : "");
 
   return (
     <div class="flex flex-col gap-4">
@@ -338,10 +433,14 @@ function RunStep(props: { st: ImportState; ctl: ImportController }): JSX.Element
             max="600"
             step="1"
             class={`${inputClass} w-28`}
-            value={Number.isFinite(st().lockTimeoutSec) ? String(st().lockTimeoutSec) : ""}
+            value={lockText()}
             aria-describedby={`${ID}-lock-hint${lockErr().length > 0 ? ` ${ID}-lock-err` : ""}`}
             aria-invalid={lockErr().length > 0 ? true : undefined}
-            onInput={(e) => props.ctl.setLockTimeoutSec(e.currentTarget.value.trim() === "" ? Number.NaN : Number(e.currentTarget.value))}
+            onInput={(e) => {
+              const raw = e.currentTarget.value;
+              setLockText(raw);
+              props.ctl.setLockTimeoutSec(raw.trim() === "" ? Number.NaN : Number(raw));
+            }}
           />
           <span id={`${ID}-lock-hint`} class="text-xs text-muted">{tc.options.lockTimeoutHint}</span>
           <Show when={lockErr().length > 0}>

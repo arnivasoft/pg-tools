@@ -3,6 +3,7 @@
 import { tc } from "../../app/strings-csv";
 import type { CsvFormat } from "../../ipc/bindings/CsvFormat";
 import type { CsvPlan } from "../../ipc/bindings/CsvPlan";
+import type { FileStamp } from "../../ipc/bindings/FileStamp";
 
 export interface GateInput {
   plan: CsvPlan | null;
@@ -61,12 +62,17 @@ export function startFlags(i: GateInput, c: GateChecks): { confirmed: boolean; c
   };
 }
 
-/** Onayların bağlı olduğu girdi; değişince onaylar `EMPTY_CHECKS`'e döner. Plan notları ve hataları anahtara girmez. */
+/**
+ * Onayların bağlı olduğu girdi; değişince onaylar `EMPTY_CHECKS`'e döner. Plan notları ve hataları anahtara girmez.
+ * Dosya damgası (`preview.fileStamp`) da anahtardadır: `file_changed` sonrası yeniden önizleme onayları sıfırlar.
+ */
 export function gateKey(
   fmt: CsvFormat, mapping: (string | null)[], truncate: boolean, lockTimeoutMs: number, plan: CsvPlan | null, path: string | null,
+  stamp: FileStamp | null,
 ): string {
   const f = [fmt.delimiter, fmt.quote, fmt.escape, fmt.header, fmt.nullString, fmt.encoding];
-  return JSON.stringify([f, mapping, truncate, lockTimeoutMs, plan ? [plan.statements, plan.risk] : null, path]);
+  return JSON.stringify([f, mapping, truncate, lockTimeoutMs, plan ? [plan.statements, plan.risk] : null, path,
+    stamp ? [stamp.size, stamp.modifiedMs] : null]);
 }
 
 /** Sunucu alan hatasının görüneceği yer (Karar 11 "Adım geçişleri"). */

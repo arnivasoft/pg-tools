@@ -124,23 +124,28 @@ describe("gateReason", () => {
 
 describe("gateKey", () => {
   const fmt: CsvFormat = { delimiter: ",", quote: "\"", escape: "\"", header: true, nullString: "", encoding: "UTF8" };
-  const base = () => gateKey(fmt, ["a", null], false, 5000, plan(), "C:\\a.csv");
+  const ST = { size: 100, modifiedMs: 1 };
+  const base = () => gateKey(fmt, ["a", null], false, 5000, plan(), "C:\\a.csv", ST);
   it("aynı girdide aynı", () => {
     expect(base()).toBe(base());
-    expect(gateKey({ ...fmt }, ["a", null], false, 5000, plan({ notes: ["n"] }), "C:\\a.csv")).toBe(base());
+    expect(gateKey({ ...fmt }, ["a", null], false, 5000, plan({ notes: ["n"] }), "C:\\a.csv", { ...ST })).toBe(base());
   });
   it("her bileşen değişince farklı", () => {
     const keys = [
-      gateKey({ ...fmt, delimiter: ";" }, ["a", null], false, 5000, plan(), "C:\\a.csv"),
-      gateKey(fmt, ["a", "b"], false, 5000, plan(), "C:\\a.csv"),
-      gateKey(fmt, [null, "a"], false, 5000, plan(), "C:\\a.csv"),
-      gateKey(fmt, ["a", null], true, 5000, plan(), "C:\\a.csv"),
-      gateKey(fmt, ["a", null], false, 0, plan(), "C:\\a.csv"),
-      gateKey(fmt, ["a", null], false, 5000, plan({ statements: ["TRUNCATE public.t", "COPY"] }), "C:\\a.csv"),
-      gateKey(fmt, ["a", null], false, 5000, plan({ risk: "destructive" }), "C:\\a.csv"),
-      gateKey(fmt, ["a", null], false, 5000, null, "C:\\a.csv"),
-      gateKey(fmt, ["a", null], false, 5000, plan(), "C:\\b.csv"),
-      gateKey(fmt, ["a", null], false, 5000, plan(), null),
+      gateKey({ ...fmt, delimiter: ";" }, ["a", null], false, 5000, plan(), "C:\\a.csv", ST),
+      gateKey(fmt, ["a", "b"], false, 5000, plan(), "C:\\a.csv", ST),
+      gateKey(fmt, [null, "a"], false, 5000, plan(), "C:\\a.csv", ST),
+      gateKey(fmt, ["a", null], true, 5000, plan(), "C:\\a.csv", ST),
+      gateKey(fmt, ["a", null], false, 0, plan(), "C:\\a.csv", ST),
+      gateKey(fmt, ["a", null], false, 5000, plan({ statements: ["TRUNCATE public.t", "COPY"] }), "C:\\a.csv", ST),
+      gateKey(fmt, ["a", null], false, 5000, plan({ risk: "destructive" }), "C:\\a.csv", ST),
+      gateKey(fmt, ["a", null], false, 5000, null, "C:\\a.csv", ST),
+      gateKey(fmt, ["a", null], false, 5000, plan(), "C:\\b.csv", ST),
+      gateKey(fmt, ["a", null], false, 5000, plan(), null, ST),
+      // Dosya damgası (Task 4 incelemesi kararı): file_changed → yeniden önizleme onayları sıfırlar.
+      gateKey(fmt, ["a", null], false, 5000, plan(), "C:\\a.csv", { size: 101, modifiedMs: 1 }),
+      gateKey(fmt, ["a", null], false, 5000, plan(), "C:\\a.csv", { size: 100, modifiedMs: 2 }),
+      gateKey(fmt, ["a", null], false, 5000, plan(), "C:\\a.csv", null),
     ];
     for (const k of keys) expect(k).not.toBe(base());
     expect(new Set(keys).size).toBe(keys.length);

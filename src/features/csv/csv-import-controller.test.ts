@@ -3,17 +3,19 @@ vi.mock("solid-js", async () => await import("solid-js/dist/solid.js" as string)
 import { createRoot } from "solid-js";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { tc } from "../../app/strings-csv";
+import type { CsvEvent } from "../../ipc/bindings/CsvEvent";
 import type { CsvFormat } from "../../ipc/bindings/CsvFormat";
 import type { CsvImportRequest } from "../../ipc/bindings/CsvImportRequest";
 import type { CsvPlan } from "../../ipc/bindings/CsvPlan";
 import type { CsvPreview } from "../../ipc/bindings/CsvPreview";
+import type { CsvSummary } from "../../ipc/bindings/CsvSummary";
 import type { CsvTarget } from "../../ipc/bindings/CsvTarget";
 import type { DataColumn } from "../../ipc/bindings/DataColumn";
 import type { DdlTarget } from "../../ipc/bindings/DdlTarget";
 import type { ObjectRef } from "../../ipc/bindings/ObjectRef";
 import type { ServerConfig } from "../../ipc/bindings/ServerConfig";
 import { DEFAULT_FORM } from "./csv-format-model";
-import { __resetCsvMemory, memoryKey, rememberImport } from "./csv-memory";
+import { __resetCsvMemory, importMemory, memoryKey, rememberImport } from "./csv-memory";
 import { EMPTY_CHECKS } from "./csv-gate-model";
 import { createImportController, INSPECT_DELAY_MS, PLAN_DELAY_MS, type CsvImportDeps } from "./csv-import-controller";
 
@@ -47,6 +49,12 @@ const server = (): ServerConfig => ({
   ssl: {} as ServerConfig["ssl"], color: null, label: null, readOnlyLock: false,
 });
 
+const summaryOk = (p: Partial<CsvSummary> = {}): CsvSummary => ({
+  outcome: "success", records: 3, rows: 3, bytes: 100, elapsedMs: 1500, truncated: false, error: null, failedRecord: null, hint: null,
+  notes: [], outputPath: null, ...p,
+});
+type OnEvent = (e: CsvEvent) => void;
+
 function deferred<T>() {
   let resolve!: (v: T) => void;
   let reject!: (e: unknown) => void;
@@ -59,8 +67,11 @@ function setup() {
     csvInspect: vi.fn(async (_p: string, _f: CsvFormat): Promise<CsvPreview> => preview()),
     csvTarget: vi.fn(async (_s: string, _d: number, _o: ObjectRef): Promise<CsvTarget> => target()),
     csvImportPlan: vi.fn(async (_s: string, _d: number, _r: CsvImportRequest): Promise<CsvPlan> => planOk()),
-    csvImportStart: vi.fn(async () => { throw new Error("Task 5"); }),
-    csvCancel: vi.fn(async () => null),
+    csvImportStart: vi.fn(
+      async (_s: string, _d: number, _r: CsvImportRequest, _j: string, _c: boolean, _cp: boolean, _on: OnEvent): Promise<CsvSummary> =>
+        summaryOk(),
+    ),
+    csvCancel: vi.fn(async (_j: string) => null),
   };
   const order: string[] = [];
   const ddlTargetOf = vi.fn(async (_n: string) => { order.push("ddl"); return ddl(); });
@@ -68,14 +79,16 @@ function setup() {
   api.csvTarget.mockImplementation(async () => { order.push("target"); return target(); });
   const pickFile = vi.fn<() => Promise<string | null>>(async () => "C:\\veri\\kisi.csv");
   const onClosed = vi.fn();
+  const refreshInspector = vi.fn();
+  let ids = 0;
   const deps: CsvImportDeps = {
     api: api as unknown as CsvImportDeps["api"],
-    ddlTargetOf, connect, servers: () => [server()], pickFile, onClosed,
-    newId: () => "J1", now: () => 0,
+    ddlTargetOf, connect, servers: () => [server()], pickFile, onClosed, refreshInspector,
+    newId: () => `J${++ids}`, now: () => 0,
     setTimer: (fn, ms) => setTimeout(fn, ms),
     clearTimer: (h) => clearTimeout(h as ReturnType<typeof setTimeout>),
   };
-  return { deps, api, ddlTargetOf, connect, pickFile, onClosed, order };
+  return { deps, api, ddlTargetOf, connect, pickFile, onClosed, refreshInspector, order };
 }
 
 let dispose: (() => void) | null = null;
@@ -736,5 +749,387 @@ describe("gate", () => {
     const { c } = await picked();
     c.setCheck("insert", true);
     expect(c.state()?.checks).toEqual(EMPTY_CHECKS);
+  });
+});
+
+// ---- Task 4 inceleme düzeltmeleri ---------------------------------------------------------------------------------
+
+describe("plan_changed yeniden yükleme sınırı", () => {
+  it("art arda ikinci plan_changed hedefi yeniden okumaz, planError yazar", async () => {
+    const { s, c } = await atStep3();
+    const msg = "Tablo önizlemeden sonra değişti; lütfen yeniden önizleyin.";
+    s.api.csvImportPlan.mockRejectedValueOnce(err("plan_changed", msg)).mockRejectedValueOnce(err("plan_changed", msg));
+    s.api.csvTarget.mockClear();
+    c.setTruncate(true);
+    await vi.advanceTimersByTimeAsync(PLAN_DELAY_MS);
+    expect(s.api.csvTarget).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(PLAN_DELAY_MS);
+    expect(s.api.csvImportPlan).toHaveBeenCalledTimes(2);
+    expect(s.api.csvTarget).toHaveBeenCalledTimes(1);
+    expect(c.state()?.planError).toEqual({ message: msg, hint: null });
+    expect(c.state()?.planBusy).toBe(false);
+    // Kullanıcı değişikliği hakkı yeniler.
+    s.api.csvImportPlan.mockRejectedValueOnce(err("plan_changed", msg));
+    c.setTruncate(false);
+    await vi.advanceTimersByTimeAsync(PLAN_DELAY_MS);
+    expect(s.api.csvTarget).toHaveBeenCalledTimes(2);
+  });
+
+  it("hedef okunurken kullanıcı değişiklik yaparsa eşleme yeniden kurulmaz", async () => {
+    const { s, c } = await atStep3();
+    c.setMapping(0, null);
+    s.api.csvImportPlan.mockRejectedValueOnce(err("plan_changed", "değişti"));
+    const pending = deferred<CsvTarget>();
+    s.api.csvTarget.mockReturnValueOnce(pending.promise);
+    await vi.advanceTimersByTimeAsync(PLAN_DELAY_MS);
+    expect(c.state()?.notice).toBe("table");
+    c.setTruncate(true);
+    const t2 = target([col("id"), col("ad")]);
+    t2.source.fingerprint = "f2";
+    pending.resolve(t2);
+    await flush();
+    expect(c.state()?.target?.source.fingerprint).toBe("f1");
+    expect(c.state()?.mapping).toEqual([null, "ad", "yas"]);
+  });
+});
+
+describe("setTypedName", () => {
+  it("bildirimi siler", async () => {
+    const { s, c } = await atStep3();
+    s.api.csvImportPlan.mockRejectedValueOnce(err("plan_changed", "değişti"));
+    c.setTruncate(true);
+    await vi.advanceTimersByTimeAsync(PLAN_DELAY_MS * 2);
+    expect(c.state()?.notice).toBe("table");
+    c.setTypedName("A");
+    expect(c.state()?.notice).toBeNull();
+  });
+});
+
+// ---- Task 5: başlatma, ilerleme, iptal, sonuç ---------------------------------------------------------------------
+
+async function startable(s = setup()) {
+  const r = await atStep3(s);
+  r.c.setCheck("insert", true);
+  return r;
+}
+const startCall = (s: ReturnType<typeof setup>, i = 0) => s.api.csvImportStart.mock.calls[i];
+const failedSummary = (record = 1): CsvSummary => summaryOk({
+  outcome: "failed", rows: null, error: { sqlstate: "22P02", message: "invalid input", detail: null, hint: null },
+  failedRecord: { record, line: 2, raw: "x,y,z", rawTruncated: false, column: "id" },
+});
+
+describe("start", () => {
+  it("yalnız canStart iken", async () => {
+    const { s, c } = await atStep3();
+    await c.start();
+    expect(s.api.csvImportStart).not.toHaveBeenCalled();
+    expect(c.state()?.phase).toBe("ready");
+  });
+
+  it("bağımsız değişkenler: istek birebir, startFlags", async () => {
+    const { s, c } = await startable();
+    await c.start();
+    const call = startCall(s);
+    expect(call.slice(0, 6)).toEqual(["S1", 5, {
+      path: "C:\\veri\\kisi.csv",
+      fileStamp: { size: 100, modifiedMs: 1 },
+      object: TABLE,
+      fingerprint: "f1",
+      format: { delimiter: ",", quote: "\"", escape: "\"", header: true, nullString: "", encoding: "UTF8" },
+      mapping: ["id", "ad", "yas"],
+      truncate: false,
+      lockTimeoutMs: 5000,
+    }, "J1", true, false]);
+    expect(typeof call[6]).toBe("function");
+    expect(c.state()?.phase).toBe("done");
+    expect(c.state()?.summary).toEqual(summaryOk());
+  });
+
+  it("üretim + TRUNCATE: confirmedProduction ad eşleşince true", async () => {
+    const s = setup();
+    s.api.csvTarget.mockResolvedValue({ ...target(), production: true });
+    const { c } = await atStep3(s);
+    c.setTruncate(true);
+    await vi.advanceTimersByTimeAsync(PLAN_DELAY_MS);
+    c.setCheck("insert", true);
+    c.setCheck("truncate", true);
+    c.setTypedName("Ana");
+    await c.start();
+    expect(startCall(s).slice(3, 6)).toEqual(["J1", true, true]);
+    expect(startCall(s)[2].truncate).toBe(true);
+  });
+
+  it("iki ardışık başlatma farklı jobId", async () => {
+    const { s, c } = await startable();
+    s.api.csvImportStart.mockResolvedValueOnce(failedSummary());
+    await c.start();
+    expect(c.state()?.phase).toBe("done");
+    c.backToSettings();
+    await vi.advanceTimersByTimeAsync(PLAN_DELAY_MS);
+    c.setCheck("insert", true);
+    await c.start();
+    expect(s.api.csvImportStart).toHaveBeenCalledTimes(2);
+    expect(startCall(s, 0)[3]).toBe("J1");
+    expect(startCall(s, 1)[3]).toBe("J2");
+  });
+
+  it("not_connected → connect + yeni jobId ile tek yeniden deneme", async () => {
+    const { s, c } = await startable();
+    s.connect.mockClear();
+    s.api.csvImportStart.mockRejectedValueOnce(err("not_connected"));
+    await c.start();
+    expect(s.connect).toHaveBeenCalledTimes(1);
+    expect(s.api.csvImportStart).toHaveBeenCalledTimes(2);
+    expect(startCall(s, 1)[3]).not.toBe(startCall(s, 0)[3]);
+    expect(c.state()?.phase).toBe("done");
+  });
+
+  it("ikinci not_connected → startError, ready", async () => {
+    const { s, c } = await startable();
+    s.api.csvImportStart.mockRejectedValue(err("not_connected", "bağlı değil"));
+    await c.start();
+    expect(s.api.csvImportStart).toHaveBeenCalledTimes(2);
+    expect(c.state()?.phase).toBe("ready");
+    expect(c.state()?.startError).toBe("bağlı değil");
+  });
+
+  it("olaylar phase/progress yazar; finished olayı durumu değiştirmez", async () => {
+    const { s, c } = await startable();
+    const run = deferred<CsvSummary>();
+    let on: OnEvent = () => {};
+    s.api.csvImportStart.mockImplementationOnce((_a, _b, _r, _j, _c, _p, ev) => { on = ev; return run.promise; });
+    void c.start();
+    await flush();
+    expect(c.state()?.phase).toBe("running");
+    expect(c.state()?.job).toMatchObject({ jobId: "J1", phase: null, bytes: 0, totalBytes: 100, records: 0 });
+    on({ event: "started" });
+    on({ event: "phase", phase: "copy" });
+    expect(c.state()?.job?.phase).toBe("copy");
+    on({ event: "progress", bytes: 50, totalBytes: 100, records: 2 });
+    expect(c.state()?.job).toMatchObject({ bytes: 50, totalBytes: 100, records: 2 });
+    on({ event: "finished", ...summaryOk({ outcome: "failed" }) });
+    expect(c.state()?.phase).toBe("running");
+    expect(c.state()?.summary).toBeNull();
+    run.resolve(summaryOk());
+    await flush();
+    expect(c.state()?.phase).toBe("done");
+    expect(c.state()?.summary?.outcome).toBe("success");
+  });
+
+  it("success → refreshInspector bir kez, biçim + atla kümesi hafızaya", async () => {
+    const { s, c } = await atStep3();
+    c.setMapping(1, null);
+    await vi.advanceTimersByTimeAsync(PLAN_DELAY_MS);
+    c.setCheck("insert", true);
+    await c.start();
+    expect(s.refreshInspector).toHaveBeenCalledTimes(1);
+    const mem = importMemory(memoryKey("S1", 5, 42));
+    expect(mem?.form).toEqual(c.state()?.form);
+    expect([...(mem?.skipped ?? [])]).toEqual(["ad"]);
+  });
+
+  it("failed → hafıza yazılmaz, refreshInspector çağrılmaz", async () => {
+    const { s, c } = await startable();
+    s.api.csvImportStart.mockResolvedValueOnce(failedSummary());
+    await c.start();
+    expect(importMemory(memoryKey("S1", 5, 42))).toBeUndefined();
+    expect(s.refreshInspector).not.toHaveBeenCalled();
+  });
+
+  it("file_changed → notice file, csvInspect hemen, ready, step korunur, onaylar sıfır (damga anahtarda)", async () => {
+    const { s, c } = await startable();
+    s.api.csvImportStart.mockRejectedValueOnce(err("file_changed", "Dosya önizlemeden sonra değişti; lütfen önizlemeyi yenileyin."));
+    s.api.csvInspect.mockResolvedValue(preview({ fileStamp: { size: 120, modifiedMs: 2 }, fileSize: 120 }));
+    await c.start();
+    await flush();
+    const st = c.state()!;
+    expect(st.notice).toBe("file");
+    expect(s.api.csvInspect).toHaveBeenCalledTimes(1);
+    expect(st.phase).toBe("ready");
+    expect(st.step).toBe(3);
+    expect(st.preview?.fileStamp).toEqual({ size: 120, modifiedMs: 2 });
+    expect(st.checks).toEqual(EMPTY_CHECKS);
+    expect(st.job).toBeNull();
+  });
+
+  it("plan_changed → notice table, hedef yenilenir", async () => {
+    const { s, c } = await startable();
+    s.api.csvImportStart.mockRejectedValueOnce(err("plan_changed", "değişti"));
+    const t2 = target();
+    t2.source.fingerprint = "f2";
+    s.api.csvTarget.mockResolvedValue(t2);
+    s.api.csvTarget.mockClear();
+    await c.start();
+    await flush();
+    expect(s.api.csvTarget).toHaveBeenCalledTimes(1);
+    expect(c.state()?.notice).toBe("table");
+    expect(c.state()?.phase).toBe("ready");
+    expect(c.state()?.target?.source.fingerprint).toBe("f2");
+    await vi.advanceTimersByTimeAsync(PLAN_DELAY_MS);
+    expect(lastPlanRequest(s)?.fingerprint).toBe("f2");
+  });
+
+  it("invalid_request detail mapping[2] → serverIssues", async () => {
+    const { s, c } = await startable();
+    s.api.csvImportStart.mockRejectedValueOnce(err("invalid_request", "Kolon bulunamadı.", { detail: "mapping[2]" }));
+    await c.start();
+    expect(c.state()?.serverIssues).toEqual([{ path: "mapping[2]", message: "Kolon bulunamadı." }]);
+    expect(c.state()?.phase).toBe("ready");
+  });
+
+  it("locked → startError (+ ipucu), ready", async () => {
+    const { s, c } = await startable();
+    s.api.csvImportStart.mockRejectedValueOnce(err("locked", "Sunucu salt okunur kilitli; CSV içe aktarılamaz."));
+    await c.start();
+    expect(c.state()?.startError).toBe("Sunucu salt okunur kilitli; CSV içe aktarılamaz.");
+    expect(c.state()?.phase).toBe("ready");
+    c.setCheck("insert", true);
+    s.api.csvImportStart.mockRejectedValueOnce(err("invalid_source", "Dosya okunamadı.", { hint: "Dosya başka bir uygulamada açık olabilir." }));
+    await c.start();
+    expect(c.state()?.startError).toBe("Dosya okunamadı. Dosya başka bir uygulamada açık olabilir.");
+  });
+});
+
+async function running(s = setup()) {
+  const r = await startable(s);
+  const run = deferred<CsvSummary>();
+  s.api.csvImportStart.mockImplementationOnce(() => run.promise);
+  void r.c.start();
+  await flush();
+  return { ...r, run };
+}
+
+describe("cancel", () => {
+  it("csvCancel(jobId) bir kez, cancelRequested", async () => {
+    const { s, c, run } = await running();
+    c.cancel();
+    c.cancel();
+    expect(s.api.csvCancel).toHaveBeenCalledTimes(1);
+    expect(s.api.csvCancel).toHaveBeenCalledWith("J1");
+    expect(c.state()?.cancelRequested).toBe(true);
+    run.resolve(summaryOk({ outcome: "cancelled", rows: null, records: 0 }));
+    await flush();
+    expect(c.state()?.phase).toBe("done");
+  });
+
+  it("erken iptal: dönüş beklenmeden cancel aynı jobId ile", async () => {
+    const { s, c } = await startable();
+    const run = deferred<CsvSummary>();
+    s.api.csvImportStart.mockImplementationOnce(() => run.promise);
+    void c.start();
+    c.cancel();
+    expect(s.api.csvCancel).toHaveBeenCalledTimes(1);
+    await flush();
+    expect(s.api.csvCancel.mock.calls[0][0]).toBe(startCall(s)[3]);
+    run.resolve(summaryOk({ outcome: "cancelled", rows: null, records: 0, elapsedMs: 0 }));
+    await flush();
+    expect(c.state()?.summary?.outcome).toBe("cancelled");
+  });
+
+  it("csvCancel hatası yutulur", async () => {
+    const { s, c } = await running();
+    s.api.csvCancel.mockRejectedValueOnce(err("not_found"));
+    c.cancel();
+    await flush();
+    expect(c.state()?.cancelRequested).toBe(true);
+  });
+});
+
+describe("kapatma (çalışırken)", () => {
+  it("requestClose → closeAsk; answerClose(false) kapatmaz", async () => {
+    const { s, c } = await running();
+    c.requestClose();
+    expect(c.state()?.closeAsk).toBe(true);
+    expect(s.onClosed).not.toHaveBeenCalled();
+    c.answerClose(false);
+    expect(c.state()?.closeAsk).toBe(false);
+    expect(c.state()?.phase).toBe("running");
+    expect(s.api.csvCancel).not.toHaveBeenCalled();
+  });
+
+  it("answerClose(true) → iptal + closing; dönüş gelince onClosed", async () => {
+    const { s, c, run } = await running();
+    c.requestClose();
+    c.answerClose(true);
+    expect(s.api.csvCancel).toHaveBeenCalledWith("J1");
+    expect(c.state()?.closing).toBe(true);
+    expect(c.state()?.closeAsk).toBe(false);
+    expect(s.onClosed).not.toHaveBeenCalled();
+    run.resolve(summaryOk({ outcome: "cancelled", rows: null }));
+    await flush();
+    expect(s.onClosed).toHaveBeenCalledTimes(1);
+    expect(c.state()).toBeNull();
+  });
+
+  it("closing iken komut hatası da kapatır", async () => {
+    const { s, c, run } = await running();
+    c.answerClose(true);
+    run.reject(err("invalid_source", "Dosya okunamadı."));
+    await flush();
+    expect(s.onClosed).toHaveBeenCalledTimes(1);
+    expect(c.state()).toBeNull();
+  });
+
+  it("dispose çalışan işi iptal eder", async () => {
+    const { s, c, run } = await running();
+    c.dispose();
+    expect(s.api.csvCancel).toHaveBeenCalledWith("J1");
+    expect(c.state()).toBeNull();
+    run.resolve(summaryOk());
+    await flush();
+    expect(c.state()).toBeNull();
+    expect(s.refreshInspector).not.toHaveBeenCalled();
+  });
+});
+
+describe("backToSettings", () => {
+  it("step 3, hatalı kayıt önizlemedeyse vurgu, onaylar sıfır", async () => {
+    const { s, c } = await startable();
+    s.api.csvImportStart.mockResolvedValueOnce(failedSummary(1));
+    await c.start();
+    c.backToSettings();
+    const st = c.state()!;
+    expect(st.phase).toBe("ready");
+    expect(st.step).toBe(3);
+    expect(st.highlight).toBe(1);
+    expect(st.checks).toEqual(EMPTY_CHECKS);
+    expect(st.summary).toBeNull();
+    expect(st.path).toBe("C:\\veri\\kisi.csv");
+    expect(st.mapping).toEqual(["id", "ad", "yas"]);
+  });
+
+  it("kayıt önizlemede değilse vurgu yok", async () => {
+    const { s, c } = await startable();
+    s.api.csvImportStart.mockResolvedValueOnce(failedSummary(99));
+    await c.start();
+    c.backToSettings();
+    expect(c.state()?.highlight).toBeNull();
+  });
+
+  it("done dışında etkisiz", async () => {
+    const { c } = await atStep3();
+    const before = c.state();
+    c.backToSettings();
+    expect(c.state()).toBe(before);
+  });
+});
+
+describe("geçen süre", () => {
+  it("1 sn'de bir artar, iş bitince durur", async () => {
+    const s = setup();
+    s.deps.now = () => Date.now();
+    const { c, run } = await running(s);
+    expect(c.state()?.elapsedMs).toBe(0);
+    await vi.advanceTimersByTimeAsync(999);
+    expect(c.state()?.elapsedMs).toBe(0);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(c.state()?.elapsedMs).toBe(1000);
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(c.state()?.elapsedMs).toBe(2000);
+    run.resolve(summaryOk());
+    await flush();
+    expect(vi.getTimerCount()).toBe(0);
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(c.state()?.elapsedMs).toBe(2000);
   });
 });

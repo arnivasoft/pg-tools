@@ -1,6 +1,6 @@
 // CSV içe aktarma denetleyicisi (Plan 33b Karar 11; yedekleme denetleyicisi kalıbı: tek `state` sinyali, kuşak sayacı,
 // enjekte zamanlayıcı). Bu dilim: açılış (hedef), dosya seçimi, biçim ayarı, gecikmeli önizleme, eşleme kurulumu,
-// adım geçişleri, 3. adımın eşleme/seçenek/plan/onay durumu ve kapatma. Başlatma ve iptal Task 5'te eklenir.
+// adım geçişleri, 3. adımın eşleme/seçenek/plan/onay durumu, başlatma, ilerleme, iptal, sonuç ve kapatma.
 //
 // Kurallar:
 // - `gen`: aç/kapa kuşağı; eski kuşağın yanıtı durum yazmaz.
@@ -8,12 +8,19 @@
 // - `planGen`: her plan zamanlaması artırır; yalnız son plan yanıtı kabul edilir.
 // - Öneri (`suggested`) yalnız dosya seçimindeki ilk yanıtta uygulanır; biçim değişirse önizleme bir kez yeniden istenir.
 // - Onaylar (`checks`) her `gateKey` değişiminde `EMPTY_CHECKS`'e döner (`patch` içinde, her yazımda denetlenir).
+// - `plan_changed`: kullanıcının tetiklediği her plan için en çok bir otomatik hedef yenilemesi (`autoReloaded`); ikincisi
+//   `planError` yazar. Yenileme beklerken plan kuşağı değiştiyse (kullanıcı değişikliği) eşleme yeniden kurulmaz.
+// - Başlatma (spec §13.1, §13.2 B12): her çağrı ve her `not_connected` yeniden denemesi yeni `jobId`; olaylardan yalnız
+//   `phase`/`progress` okunur, sonuç dönüş değeridir (`finished` olayı yok sayılır). İptal `started`'ı beklemez (§13.4).
 // - Gizlilik (Karar 18): yol, hücre ve başlık metinleri yalnız durumda tutulur; `console.*`/depolama/bildirim yok.
 import { createSignal, type Accessor } from "solid-js";
 import { tc } from "../../app/strings-csv";
 import type { CsvImportRequest } from "../../ipc/bindings/CsvImportRequest";
 import type { CsvPlan } from "../../ipc/bindings/CsvPlan";
+import type { CsvEvent } from "../../ipc/bindings/CsvEvent";
+import type { CsvPhase } from "../../ipc/bindings/CsvPhase";
 import type { CsvPreview } from "../../ipc/bindings/CsvPreview";
+import type { CsvSummary } from "../../ipc/bindings/CsvSummary";
 import type { CsvTarget } from "../../ipc/bindings/CsvTarget";
 import type { DdlTarget } from "../../ipc/bindings/DdlTarget";
 import type { ObjectRef } from "../../ipc/bindings/ObjectRef";
@@ -21,12 +28,14 @@ import { toPayload } from "../../ipc/errors";
 import type { CsvApi } from "./csv-commands";
 import type { CsvDialogDeps } from "./CsvDialogs";
 import { applySuggestion, DEFAULT_FORM, toFormat, validateFormat, type FieldIssue, type FormatForm } from "./csv-format-model";
-import { canStart, EMPTY_CHECKS, gateKey, gateReason, issueSlot, type GateChecks, type GateInput } from "./csv-gate-model";
+import { canStart, EMPTY_CHECKS, gateKey, gateReason, issueSlot, startFlags, type GateChecks, type GateInput } from "./csv-gate-model";
 import { autoMapByName, duplicates, mapByOrder, remembered } from "./csv-mapping-model";
-import { importMemory, memoryKey } from "./csv-memory";
+import { importMemory, memoryKey, rememberImport } from "./csv-memory";
 
 export const INSPECT_DELAY_MS = 200;
 export const PLAN_DELAY_MS = 150;
+/** Geçen süre sayacının adımı (Karar 15). */
+export const TICK_MS = 1000;
 /** İstemci sınırı (spec §13.2 `lockTimeoutMs` en çok 600000 ms). */
 export const LOCK_TIMEOUT_MAX_SEC = 600;
 
@@ -47,6 +56,15 @@ export interface CsvImportDeps {
 
 export type ImportPhase = "loading" | "loadError" | "ready" | "running" | "done";
 export type ImportStep = 1 | 2 | 3;
+
+export interface ImportJob {
+  jobId: string;
+  phase: CsvPhase | null;
+  bytes: number;
+  totalBytes: number | null;
+  records: number;
+  startedAt: number;
+}
 
 export interface ImportState {
   nodeId: string;
@@ -82,11 +100,19 @@ export interface ImportState {
   notice: "file" | "table" | null;
   closeAsk: boolean;
   closing: boolean;
-  /** Önizlemede vurgulanacak `record` (Task 5: hatalı kayıt). */
+  /** Önizlemede vurgulanacak `record` (hatalı kayıt önizlemedeyse). */
   highlight: number | null;
+  job: ImportJob | null;
+  /** `job.startedAt`'tan beri geçen süre; `TICK_MS`'de bir yenilenir. */
+  elapsedMs: number;
+  cancelRequested: boolean;
+  summary: CsvSummary | null;
+  /** Başlatma komut hatası (`ErrorPayload.message` + varsa `hint`). */
+  startError: string | null;
 }
 
-const keyOf = (s: ImportState) => gateKey(toFormat(s.form), s.mapping, s.truncate, s.lockTimeoutMs, s.plan, s.path);
+const keyOf = (s: ImportState) =>
+  gateKey(toFormat(s.form), s.mapping, s.truncate, s.lockTimeoutMs, s.plan, s.path, s.preview?.fileStamp ?? null);
 
 function initial(nodeId: string): ImportState {
   const s: ImportState = {
@@ -94,7 +120,7 @@ function initial(nodeId: string): ImportState {
     target: null, path: null, form: DEFAULT_FORM, formIssues: [], serverIssues: [], preview: null, previewBusy: false,
     previewError: null, mapping: [], ambiguous: [], truncate: false, lockTimeoutMs: 5000, lockTimeoutSec: 5, lockTimeoutIssue: null,
     plan: null, planBusy: false, planError: null, checks: EMPTY_CHECKS, checksKey: "", notice: null, closeAsk: false, closing: false,
-    highlight: null,
+    highlight: null, job: null, elapsedMs: 0, cancelRequested: false, summary: null, startError: null,
   };
   return { ...s, checksKey: keyOf(s) };
 }
@@ -128,6 +154,9 @@ export function createImportController(deps: CsvImportDeps) {
   let inspectTimer: unknown = null;
   let planGen = 0;
   let planTimer: unknown = null;
+  let tickTimer: unknown = null;
+  /** Son kullanıcı değişikliğinden beri `plan_changed` için hedef bir kez otomatik yenilendi mi. */
+  let autoReloaded = false;
   /** Açılışta hafızadan okunan "atla" kararları (başlık adları). */
   let skipped: ReadonlySet<string> = new Set();
 
@@ -161,6 +190,25 @@ export function createImportController(deps: CsvImportDeps) {
     planGen++;
     if (planTimer !== null) deps.clearTimer(planTimer);
     planTimer = null;
+  };
+  const stopTick = () => {
+    if (tickTimer !== null) deps.clearTimer(tickTimer);
+    tickTimer = null;
+  };
+  /** Geçen süre: iş sürerken `TICK_MS`'de bir `now() - startedAt`. */
+  const startTick = () => {
+    stopTick();
+    tickTimer = deps.setTimer(() => {
+      tickTimer = null;
+      const s = state();
+      if (!s || s.phase !== "running" || !s.job) return;
+      patch({ elapsedMs: deps.now() - s.job.startedAt });
+      startTick();
+    }, TICK_MS);
+  };
+  /** Kullanıcı bir denetimi değiştirdi: `plan_changed` otomatik yenileme hakkı yenilenir. */
+  const userChanged = () => {
+    autoReloaded = false;
   };
 
   // --- Açılış ---
@@ -264,6 +312,12 @@ export function createImportController(deps: CsvImportDeps) {
           return;
         }
         if (err.code === "plan_changed") {
+          if (autoReloaded) {
+            // Yenilenen hedefle de değişti: döngüye girmeden kullanıcıya bırakılır.
+            patch({ plan: null, planBusy: false, planError: { message: err.message, hint: null } });
+            return;
+          }
+          autoReloaded = true;
           await reloadTarget(g);
           return;
         }
@@ -280,13 +334,17 @@ export function createImportController(deps: CsvImportDeps) {
     }
   };
 
-  /** `plan_changed`: hedef yeniden okunur, eşleme yeniden kurulur, plan yeniden istenir (Karar 11). */
+  /**
+   * `plan_changed`: hedef yeniden okunur, eşleme yeniden kurulur, plan yeniden istenir (Karar 11). Okuma sürerken plan kuşağı
+   * değiştiyse (kullanıcı değişikliği yeni plan zamanladı) eşleme yeniden kurulmaz ve plan yeniden zamanlanmaz.
+   */
   const reloadTarget = async (g: number): Promise<void> => {
     const s = state();
     if (!s || s.serverId === null || s.databaseOid === null || s.object === null) return;
     patch({ notice: "table" });
+    const pg = planGen;
     const t = await loadTarget(s.serverId, s.databaseOid, s.object, g);
-    if (t === null || !isCurrent(g)) return;
+    if (t === null || !isCurrent(g) || pg !== planGen || state()?.phase !== "ready") return;
     if (typeof t === "string") {
       patch({ plan: null, planBusy: false, planError: { message: t, hint: null } });
       return;
@@ -366,6 +424,7 @@ export function createImportController(deps: CsvImportDeps) {
       return;
     }
     if (path === null || !isCurrent(g) || !ready()) return;
+    userChanged();
     stopInspect();
     stopPlan();
     patch({
@@ -380,6 +439,7 @@ export function createImportController(deps: CsvImportDeps) {
     if (!s || s.phase !== "ready") return;
     const form = { ...s.form, ...p };
     const formIssues = validateFormat(toFormat(form));
+    userChanged();
     stopInspect();
     const valid = formIssues.length === 0 && s.path !== null;
     patch({ form, formIssues, serverIssues: [], previewBusy: valid, notice: null });
@@ -397,6 +457,7 @@ export function createImportController(deps: CsvImportDeps) {
   // --- 3. adım denetimleri ---
   /** Kullanıcı bir 3. adım denetimini değiştirdi: bildirim silinir, plan yeniden zamanlanır. */
   const changeStep3 = (p: Partial<ImportState>): void => {
+    userChanged();
     patch({ ...p, notice: null });
     schedulePlan();
   };
@@ -442,7 +503,7 @@ export function createImportController(deps: CsvImportDeps) {
   const setTypedName = (typed: string): void => {
     const s = state();
     if (!s || !atStep3()) return;
-    patch({ checks: { ...s.checks, typedName: typed } });
+    patch({ checks: { ...s.checks, typedName: typed }, notice: null });
   };
   const dismissNotice = (): void => {
     patch({ notice: null });
@@ -463,6 +524,7 @@ export function createImportController(deps: CsvImportDeps) {
     if (!s || s.phase !== "ready" || !s.preview) return;
     if (s.step === 1) patch({ step: 2 });
     else if (s.step === 2 && s.formIssues.length === 0 && s.preview.fieldCount > 0 && !s.previewBusy && !s.previewError) {
+      userChanged();
       patch({ step: 3 });
       schedulePlan();
     }
@@ -478,13 +540,150 @@ export function createImportController(deps: CsvImportDeps) {
     patch({ step: 1 });
   };
 
+  // --- Çalıştırma ---
+  /** Sonucu hafızaya yazar (Karar 13): biçim + eşlemede `null` olan başlık adları. */
+  const remember = (s: ImportState): void => {
+    if (s.serverId === null || s.databaseOid === null || s.object === null) return;
+    const header = s.preview?.header ?? null;
+    const skip = new Set<string>();
+    if (header !== null) s.mapping.forEach((m, i) => m === null && i < header.length && skip.add(header[i]));
+    rememberImport(memoryKey(s.serverId, s.databaseOid, s.object.oid), { form: s.form, skipped: skip });
+    skipped = skip;
+  };
+
+  const onEvent = (g: number, jobId: string) => (e: CsvEvent): void => {
+    const s = state();
+    if (!isCurrent(g) || !s || s.phase !== "running" || s.job?.jobId !== jobId) return;
+    if (e.event === "phase") patch({ job: { ...s.job, phase: e.phase } });
+    else if (e.event === "progress") {
+      patch({ job: { ...s.job, bytes: e.bytes, totalBytes: e.totalBytes ?? s.job.totalBytes, records: e.records } });
+    }
+    // `started` ve `finished` yok sayılır: sonuç komutun dönüş değeridir (Karar 11).
+  };
+
+  /** Komut hatası (`started` öncesi; spec §13.2 B12): iş yok sayılır, 3. adıma dönülür. */
+  const startFailed = async (g: number, code: string, message: string, hint: string | null, detail: string | null): Promise<void> => {
+    patch({ phase: "ready", job: null, cancelRequested: false, closeAsk: false });
+    if (state()?.closing) {
+      close();
+      return;
+    }
+    if (code === "file_changed") {
+      patch({ notice: "file" });
+      await inspect({ suggest: false, advance: false });
+      return;
+    }
+    if (code === "plan_changed") {
+      stopPlan();
+      autoReloaded = true;
+      patch({ plan: null });
+      await reloadTarget(g);
+      return;
+    }
+    if (code === "invalid_request") {
+      patch({ serverIssues: [{ path: detail ?? "", message }] });
+      return;
+    }
+    patch({ startError: hint ? `${message} ${hint}` : message });
+  };
+
+  const start = async (): Promise<void> => {
+    const s = state();
+    if (!s || !gate().can || !s.preview || !s.target || s.path === null || s.serverId === null || s.databaseOid === null) return;
+    const g = gen;
+    const flags = startFlags(gateInputOf(s), s.checks);
+    const request: CsvImportRequest = {
+      path: s.path,
+      fileStamp: s.preview.fileStamp,
+      object: s.target.source.object,
+      fingerprint: s.target.source.fingerprint,
+      format: toFormat(s.form),
+      mapping: s.mapping,
+      truncate: s.truncate,
+      lockTimeoutMs: s.lockTimeoutMs,
+    };
+    const serverId = s.serverId;
+    const databaseOid = s.databaseOid;
+    userChanged();
+    stopInspect();
+    stopPlan();
+    for (let attempt = 0; ; attempt++) {
+      // Her başlatma ve her yeniden deneme yeni kimlik (spec §13.1); erken iptal bu kimliği kullanır.
+      const jobId = deps.newId();
+      patch({
+        phase: "running", planBusy: false, startError: null, summary: null, highlight: null, notice: null, elapsedMs: 0,
+        job: { jobId, phase: null, bytes: 0, totalBytes: s.preview.fileSize, records: 0, startedAt: deps.now() },
+      });
+      startTick();
+      let summary: CsvSummary;
+      try {
+        summary = await api.csvImportStart(serverId, databaseOid, request, jobId, flags.confirmed, flags.confirmedProduction, onEvent(g, jobId));
+      } catch (e) {
+        if (!isCurrent(g)) return;
+        stopTick();
+        const err = toPayload(e);
+        if (err.code === "not_connected" && attempt === 0 && !state()?.cancelRequested) {
+          const ok = await connectSafe(serverId);
+          if (!isCurrent(g)) return;
+          if (ok && !state()?.cancelRequested) continue;
+          await startFailed(g, err.code, ok ? err.message : tc.errors.notConnected, null, null);
+          return;
+        }
+        await startFailed(g, err.code, err.message, err.hint, err.detail);
+        return;
+      }
+      if (!isCurrent(g)) return;
+      stopTick();
+      const cur = state()!;
+      const rec = summary.failedRecord?.record;
+      const highlight = rec !== undefined && cur.preview?.rows.some((r) => r.record === rec) ? rec : null;
+      patch({ phase: "done", summary, highlight, closeAsk: false });
+      if (summary.outcome === "success") {
+        remember(cur);
+        deps.refreshInspector?.();
+      }
+      if (cur.closing) close();
+      return;
+    }
+  };
+
+  /** Erken iptal dahil (`started` beklenmez; §13.4). Hata yutulur (iş zaten bitmiş olabilir). */
+  const cancel = (): void => {
+    const s = state();
+    if (!s || s.phase !== "running" || !s.job || s.cancelRequested) return;
+    patch({ cancelRequested: true });
+    const jobId = s.job.jobId;
+    try {
+      void Promise.resolve(api.csvCancel(jobId)).catch(() => {});
+    } catch {
+      // yutulur
+    }
+  };
+
+  /** Sonuçtan 3. adıma: dosya, biçim, eşleme korunur; onaylar sıfırlanır; hatalı kayıt vurgusu kalır. */
+  const backToSettings = (): void => {
+    const s = state();
+    if (!s || s.phase !== "done") return;
+    userChanged();
+    patch({
+      phase: "ready", step: 3, summary: null, job: null, cancelRequested: false, startError: null, elapsedMs: 0,
+      checks: EMPTY_CHECKS,
+    });
+    schedulePlan();
+  };
+
   // --- Kapatma ---
-  const close = () => {
+  const release = () => {
     gen++;
     stopInspect();
     stopPlan();
+    stopTick();
+    autoReloaded = false;
     skipped = new Set();
     setState(null);
+  };
+  const close = () => {
+    release();
     deps.onClosed();
   };
   const requestClose = (): void => {
@@ -507,21 +706,21 @@ export function createImportController(deps: CsvImportDeps) {
       close();
       return;
     }
-    // Task 5: iş iptali (`cancel()`) burada istenir; sonuç gelince kapanır.
+    // İptal istenir; sonuç (ya da komut hatası) gelince kapanır.
+    cancel();
     patch({ closeAsk: false, closing: true });
   };
+  /** Bileşen `onCleanup`: çalışan iş sessizce iptal edilir, durum bırakılır. */
   const dispose = (): void => {
-    gen++;
-    stopInspect();
-    stopPlan();
-    skipped = new Set();
-    setState(null);
+    const s = state();
+    if (s?.phase === "running" && s.job && !s.cancelRequested) cancel();
+    release();
   };
 
   return {
     state: state as Accessor<ImportState | null>, open, pickFile, setForm, next, back,
     setMapping, remapByName, mapByOrderNow, setTruncate, setLockTimeoutSec, setCheck, setTypedName, dismissNotice, gate,
-    requestClose, answerClose, dispose,
+    start, cancel, backToSettings, requestClose, answerClose, dispose,
   };
 }
 

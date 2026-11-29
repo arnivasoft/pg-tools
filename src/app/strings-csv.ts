@@ -128,6 +128,10 @@ export const tc = {
     closeAskExport: "İş sürüyor; iptal edilsin mi? (Dosya yazılmaz)",
     yes: "İptal et",
     no: "Devam et",
+    label: "İlerleme",
+    elapsed: "Geçen süre",
+    bytesOf: (done: string, total: string) => `${done} / ${total}`,
+    bytesDone: (done: string) => `${done} işlendi`,
   },
   result: {
     imported: (n: number, elapsed: string) => `${n} satır içe aktarıldı (${elapsed})`,
@@ -139,6 +143,8 @@ export const tc = {
     failedColumn: (column: string) => `, kolon ${column}`,
     rawTruncated: "(4 KiB'ta kesildi)",
     rawEmpty: "Hatalı kaydın metni alınamadı.",
+    failed: "İçe aktarma başarısız oldu.",
+    failedHeading: "Hatalı kayıt",
     backToSettings: "Ayarlara dön",
     ok: "Tamam",
     tableChanged: "Tablo yapısı değişti; hedef ve eşleme yenilendi.",
@@ -151,6 +157,7 @@ export const tc = {
     written: (rows: number, size: string, elapsed: string) => `${rows} satır, ${size} yazıldı (${elapsed})`,
     lateCancel: "İptal geç kaldı; dosya yazıldı.",
     cancelled: "İptal edildi; dosya yazılmadı.",
+    failed: "Dışa aktarma başarısız oldu.",
     reveal: "Klasörü göster",
   },
   errors: {

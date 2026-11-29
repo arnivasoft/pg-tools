@@ -1,7 +1,8 @@
 // Önizleme ızgarası (Plan 33b Karar 12; 2. ve 3. adımda aynı bileşen). Sanal değil (≤ 50 kayıt).
 // Hücre, başlık ve ham metinler `visibleControls`'tan geçer; `innerHTML` yok. Vurgu rengi: styles.css'te hata zemini
 // değişkeni olmadığından mevcut `--color-danger` tokenından `bg-danger/10` + `outline-danger` (yeni değişken eklenmez).
-import { For, Index, Show, type JSX } from "solid-js";
+// Vurgulu satır (`highlight`, hatalı kayıt) görünür olunca `scrollIntoView({ block: "nearest" })` ile kaydırılır (Karar 11).
+import { createEffect, For, Index, on, Show, type JSX } from "solid-js";
 import { tc } from "../../app/strings-csv";
 import type { CsvEncoding } from "../../ipc/bindings/CsvEncoding";
 import type { CsvPreview } from "../../ipc/bindings/CsvPreview";
@@ -44,6 +45,14 @@ export function CsvPreviewGrid(props: {
   headerSlot?: (index: number) => JSX.Element;
 }): JSX.Element {
   const p = () => props.preview;
+  let scroller: HTMLDivElement | undefined;
+  const highlighted = () => props.highlight !== null && p().rows.some((r) => r.record === props.highlight);
+  createEffect(
+    on([() => props.highlight, () => p().fieldCount], ([h]) => {
+      if (h === null || !scroller) return;
+      scroller.querySelector<HTMLElement>(`tr[data-record="${h}"]`)?.scrollIntoView({ block: "nearest" });
+    }),
+  );
   const columns = () => Array.from({ length: p().fieldCount }, (_, i) => i);
   const headerName = (i: number) => {
     const h = p().header;
@@ -72,8 +81,11 @@ export function CsvPreviewGrid(props: {
       <Show when={props.busy}>
         <p class="text-[12px] text-muted" role="status">{tc.preview.busy}</p>
       </Show>
+      <Show when={highlighted()}>
+        <p class="text-[12px] text-danger">{tc.preview.highlighted}</p>
+      </Show>
       <Show when={p().fieldCount > 0}>
-        <div class="max-h-[340px] overflow-auto rounded border border-border" classList={{ "opacity-50": props.dim }} aria-busy={props.busy}>
+        <div ref={scroller} class="max-h-[340px] overflow-auto rounded border border-border" classList={{ "opacity-50": props.dim }} aria-busy={props.busy}>
           <table class="border-separate border-spacing-0 text-[12px]">
             <thead class="sticky top-0 bg-panel">
               <tr>
