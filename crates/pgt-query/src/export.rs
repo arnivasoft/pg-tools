@@ -121,7 +121,7 @@ fn io_error(what: &str, path: &Path, e: &std::io::Error) -> Error {
 
 /// Benzersiz geçici dosya adı (`<hedef>.<pid>-<n>.tmp`): kullanıcının `<hedef>.tmp` dosyasına ve eşzamanlı
 /// dışa aktarmalara çarpmaz.
-pub(crate) fn tmp_path(path: &Path) -> PathBuf {
+pub fn tmp_path(path: &Path) -> PathBuf {
     static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let mut s = path.as_os_str().to_os_string();
@@ -130,7 +130,7 @@ pub(crate) fn tmp_path(path: &Path) -> PathBuf {
 }
 
 /// Hedef dizin var mı (yazılabilirlik dosya açılırken sınanır).
-pub(crate) fn check_target(path: &Path) -> Result<()> {
+pub fn check_target(path: &Path) -> Result<()> {
     let parent = match path.parent() {
         Some(p) if !p.as_os_str().is_empty() => p,
         _ => Path::new("."),

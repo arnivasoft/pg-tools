@@ -4,6 +4,7 @@ mod ai;
 mod backup;
 mod cell;
 mod commands;
+mod csv;
 mod dash;
 mod data;
 mod ddl;
@@ -42,6 +43,8 @@ fn main() {
                 state.data.cancel_all();
                 // Yedekleme/geri yükleme işlerinin sahibi gitti: çocuk süreçler sonlandırılır, geçici çıktı silinir.
                 state.backup.cancel_all();
+                // CSV içe/dışa aktarma işlerinin sahibi gitti: iptal (geri alma).
+                state.csv.cancel_all();
                 // Karşılaştırma kimlikleri de arayüzle birlikte kaybolur: çalışanlar iptal edilir, sonuçlar bırakılır.
                 state.diff.clear();
                 // Asistan akışlarının alıcısı gitti: HTTP istekleri kesilir, sohbet geçmişleri silinir.
@@ -146,6 +149,12 @@ fn main() {
             backup::restore_inspect,
             backup::restore_plan,
             backup::restore_start,
+            csv::csv_inspect,
+            csv::csv_target,
+            csv::csv_import_plan,
+            csv::csv_import_start,
+            csv::csv_export_start,
+            csv::csv_cancel,
             schema_diff::schema_diff_databases,
             schema_diff::schema_diff_start,
             schema_diff::schema_diff_cancel,
@@ -175,13 +184,15 @@ fn main() {
                 let ddl_cancels = state.ddl.cancel_all() + state.data.cancel_all();
                 // Yedekleme işleri iptal edilir: yürütücü çocuğu sonlandırır ve geçici çıktıyı siler (kısa bekleme).
                 let backup_cancels = state.backup.cancel_all();
+                // CSV işleri iptal edilir: sunucuda transaction geri alınır, dışa aktarmanın geçici dosyası silinir.
+                let csv_cancels = state.csv.cancel_all();
                 // Karşılaştırmalar: çalışanlar iptal edilir (ayrılmış bağlantılar süreçle birlikte düşer).
                 state.diff.clear();
                 // Hücre görüntüleyicinin geçici PDF'leri silinir.
                 cell::on_exit(app);
                 // Zaman aşımı geleceği çalışma zamanı İÇİNDE kurulmalı: dışarıda `tokio::time::timeout` "no reactor running" ile panikler.
                 tauri::async_runtime::block_on(async move {
-                    if ddl_cancels > 0 || backup_cancels > 0 {
+                    if ddl_cancels > 0 || backup_cancels > 0 || csv_cancels > 0 {
                         tokio::time::sleep(Duration::from_millis(500)).await;
                     }
                     let _ = tokio::time::timeout(Duration::from_secs(7), query.close_all()).await;

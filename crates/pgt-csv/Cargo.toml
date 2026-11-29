@@ -1,0 +1,29 @@
+[package]
+name = "pgt-csv"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+# CSV içe/dışa aktarma (spec 2026-11-28, Plan 33a). Yeni dış crate yoktur: yalnız çalışma alanındaki bağımlılıklar.
+[dependencies]
+pgt-core.workspace = true
+# `DataSource`, `ObjectRef`, `FieldError`, `Risk` ve `load_source` tek TS tipi/tek kaynak kalsın diye yeniden kullanılır.
+pgt-ddl.workspace = true
+# Dışa aktarmanın `tmp_path`/`check_target` yardımcıları.
+pgt-query.workspace = true
+tokio.workspace = true
+tokio-postgres.workspace = true
+# `copy_in` sink'i (`SinkExt`); `futures-sink` zaten kilit dosyasında.
+futures-util = { workspace = true, features = ["sink"] }
+serde.workspace = true
+ts-rs.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+# Docker'lı testler: `PGT_TEST_URLS` ve yönetici bağlantısı.
+pgt-core = { workspace = true, features = ["testing"] }
+tempfile.workspace = true
+insta.workspace = true
+serde_json.workspace = true
+tokio = { workspace = true, features = ["test-util"] }

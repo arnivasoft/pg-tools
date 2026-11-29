@@ -1,0 +1,7 @@
+---
+source: crates/pgt-csv/src/sql.rs
+expression: "cases.join(\"\\n\")"
+---
+COPY "order"."user" ("select", "from", "limit", ad) FROM STDIN WITH (FORMAT csv, DELIMITER ',', QUOTE '"', ESCAPE '"', NULL '', ENCODING 'UTF8')
+TRUNCATE TABLE ONLY "order"."user"
+COPY (SELECT "select", "from", "limit", ad FROM ONLY "order"."user") TO STDOUT WITH (FORMAT csv, HEADER true, DELIMITER ',', QUOTE '"', ESCAPE '"', NULL '', ENCODING 'UTF8')

@@ -2596,6 +2596,7 @@ dependencies = [
  "pgt-backup",
  "pgt-catalog",
  "pgt-core",
+ "pgt-csv",
  "pgt-dash",
  "pgt-ddl",
  "pgt-diff",
@@ -2688,6 +2689,25 @@ dependencies = [
  "ts-rs",
  "uuid",
  "windows-native-keyring-store",
+]
+
+[[package]]
+name = "pgt-csv"
+version = "0.1.0"
+dependencies = [
+ "futures-util",
+ "insta",
+ "pgt-core",
+ "pgt-ddl",
+ "pgt-query",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tokio-postgres",
+ "tracing",
+ "ts-rs",
+ "uuid",
 ]
 
 [[package]]

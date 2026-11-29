@@ -7,6 +7,7 @@ use pgt_core::connection::ConnectionManager;
 use pgt_core::credentials::{Credentials, MemorySecretStore, SecretStore};
 use pgt_core::registry::Registry;
 use pgt_core::store::{AppSettings, Drafts, History};
+use pgt_csv::CsvManager;
 use pgt_dash::DashManager;
 use pgt_ddl::DdlManager;
 use pgt_ddl::data::DataManager;
@@ -32,6 +33,8 @@ pub struct AppState {
     pub data: Arc<DataManager>,
     /// Çalışan yedekleme/geri yükleme işleri (iptal ve aynı hedef reddi).
     pub backup: JobRegistry,
+    /// CSV içe/dışa aktarma komutları ve çalışan işleri (iptal; geri alma).
+    pub csv: Arc<CsvManager>,
     /// Şema karşılaştırma kayıtları (çalışan iptal belirteçleri ve hazır sonuçlar).
     pub diff: pgt_diff::DiffRegistry,
     /// Son araç taraması (`pgBinDir` ayarıyla birlikte); ayar değişince yeniden taranır.
@@ -103,6 +106,7 @@ impl AppState {
             ddl: Arc::new(DdlManager::new(manager.clone(), registry.clone())),
             data: Arc::new(DataManager::new(manager.clone(), registry.clone())),
             backup: JobRegistry::new(),
+            csv: Arc::new(CsvManager::new(manager.clone(), registry.clone())),
             diff: pgt_diff::DiffRegistry::new(),
             backup_tools: tokio::sync::Mutex::new(None),
             ai: crate::ai::AiState::load(config_dir),
@@ -165,6 +169,7 @@ mod tests {
         state.ddl.cancel_all(); // uçuşta uygulama yokken panik etmez
         state.data.cancel_all();
         assert_eq!(state.backup.cancel_all(), 0);
+        assert_eq!(state.csv.cancel_all(), 0);
         assert_eq!(state.diff.clear(), 0);
     }
 
