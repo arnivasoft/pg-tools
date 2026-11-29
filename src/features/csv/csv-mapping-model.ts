@@ -10,11 +10,12 @@ export function targetColumns<C extends MapColumn>(cols: C[]): C[] {
 }
 
 /**
- * Hedefte hiç INSERT yapılamaz mı (I1): `canInsert === false` ya da insertable kolon yok. Arka uç bu durumda planda yalnız
+ * Hedefte hiç INSERT yapılamaz mı (I1): insertable kolon yok. `canInsert` (tablo düzeyi `has_table_privilege`) kullanılmaz:
+ * kolon düzeyi yetkiyi (`GRANT INSERT (ad) ON t`) görmez, oysa arka uç kolon başına denetler. Arka uç bu durumda planda yalnız
  * "En az bir kolon eşlenmeli." verir (yetkisiz kolonlar seçicide sunulmadığından `mapping[i]` yetki hatası UI'dan erişilemez).
  */
-export function insertBlocked(source: { canInsert: boolean; columns: MapColumn[] }): boolean {
-  return source.canInsert === false || targetColumns(source.columns).length === 0;
+export function insertBlocked(source: { columns: MapColumn[] }): boolean {
+  return targetColumns(source.columns).length === 0;
 }
 
 /** Yalnız ASCII boşluk (JS trim() DEĞİL). */

@@ -562,6 +562,18 @@ describe("plan", () => {
     expect(c.gate().reason).toBe(tc.gate.reason.planErrors);
   });
 
+  it("kolon düzeyi INSERT yetkisi (canInsert false, bir kolon insertable): plan istenir, noInsert yok (N1)", async () => {
+    const s = setup();
+    const t = target([col("id", { insertable: false }), col("ad"), col("yas", { insertable: false })]);
+    t.source.canInsert = false;
+    s.api.csvTarget.mockResolvedValue(t);
+    const { c } = await atStep3(s);
+    expect(c.gate().input.noInsert).toBe(false);
+    c.setTruncate(true);
+    await vi.advanceTimersByTimeAsync(PLAN_DELAY_MS);
+    expect(s.api.csvImportPlan).toHaveBeenCalledTimes(1);
+  });
+
   it("INSERT yetkisiz rol (csv_target: canInsert false, tüm kolonlar insertable false): plan istenmez, gerekçe noInsert (I1)", async () => {
     const s = setup();
     const t = target([col("id", { insertable: false }), col("ad", { insertable: false }), col("yas", { insertable: false })]);

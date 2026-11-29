@@ -72,16 +72,16 @@ describe("unmappedColumns", () => {
 });
 
 describe("insertBlocked (I1)", () => {
-  it("canInsert false → engelli", () => {
-    expect(insertBlocked({ canInsert: false, columns: [col("a")] })).toBe(true);
+  it("tablo düzeyi canInsert false ama kolon düzeyi yetki var → engelli değil (GRANT INSERT (a))", () => {
+    expect(insertBlocked({ columns: [col("a"), col("b", { insertable: false })] })).toBe(false);
   });
   it("insertable kolon yok → engelli (üretilmiş kolonlar sayılmaz)", () => {
-    expect(insertBlocked({ canInsert: true, columns: [col("a", { insertable: false }), col("g", { generated: true, insertable: false })] }))
+    expect(insertBlocked({ columns: [col("a", { insertable: false }), col("g", { generated: true, insertable: false })] }))
       .toBe(true);
-    expect(insertBlocked({ canInsert: true, columns: [] })).toBe(true);
+    expect(insertBlocked({ columns: [] })).toBe(true);
   });
   it("en az bir insertable kolon → engelli değil (kısmi yetki)", () => {
-    expect(insertBlocked({ canInsert: true, columns: [col("a", { insertable: false }), col("b")] })).toBe(false);
+    expect(insertBlocked({ columns: [col("a", { insertable: false }), col("b")] })).toBe(false);
   });
 });
 
