@@ -320,7 +320,7 @@ export default function App() {
         right={
           <QueryTabs
             ctl={query}
-            inspector={<Inspector explorer={explorer} />}
+            inspector={<Inspector explorer={explorer} notify={toast.show} />}
             dash={() => dash()?.ctl ?? null}
             onReopenDash={(id) => void dash()?.reopen(id)}
             designer={() => designer()?.ctl ?? null}
