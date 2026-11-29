@@ -31,8 +31,8 @@ const col = (name: string, o: Partial<DataColumn> = {}): DataColumn => ({
 
 describe("asciiTrim", () => {
   it("yalnız ASCII boşluk", () => {
-    expect(asciiTrim(" id ")).toBe(" id ");
-    expect(asciiTrim("﻿id")).toBe("﻿id");
+    expect(asciiTrim("\u00a0id\u00a0")).toBe("\u00a0id\u00a0");
+    expect(asciiTrim("\uFEFFid")).toBe("\uFEFFid");
     expect(asciiTrim(" \t id\r\n")).toBe("id");
   });
 });

@@ -9,6 +9,11 @@ describe("formatBytes", () => {
     expect(formatBytes(5 * 1024 ** 2)).toBe("5,0 MB");
     expect(formatBytes(3 * 1024 ** 3)).toBe("3,0 GB");
   });
+  it("yuvarlama sonrası eşik", () => {
+    expect(formatBytes(1024 * 1024 - 1)).toBe("1,0 MB");
+    expect(formatBytes(1024 ** 3 - 1)).toBe("1,0 GB");
+    expect(formatBytes(1024 * 1024 - 60)).toBe("1023,9 kB");
+  });
 });
 
 describe("formatElapsed", () => {
@@ -16,6 +21,10 @@ describe("formatElapsed", () => {
     expect(formatElapsed(400)).toBe("0,4 sn");
     expect(formatElapsed(12000)).toBe("12 sn");
     expect(formatElapsed(185000)).toBe("3 dk 05 sn");
+  });
+  it("yuvarlama sonrası eşik", () => {
+    expect(formatElapsed(9960)).toBe("10 sn");
+    expect(formatElapsed(9940)).toBe("9,9 sn");
   });
 });
 

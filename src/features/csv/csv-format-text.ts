@@ -1,6 +1,8 @@
 // Biçimlendiriciler (saf; Plan 33b Karar 17).
 
 const dec = (x: number) => x.toFixed(1).replace(".", ",");
+/** Bir ondalığa yuvarlanmış değer; eşikler yuvarlamadan sonra karşılaştırılır ("1024,0 kB" yerine "1,0 MB"). */
+const round1 = (x: number) => Math.round(x * 10) / 10;
 
 /** 1024 tabanlı; bir ondalık, ondalık virgülü. */
 export function formatBytes(n: number): string {
@@ -8,7 +10,7 @@ export function formatBytes(n: number): string {
   const units = ["kB", "MB", "GB"];
   let v = n / 1024;
   let i = 0;
-  while (v >= 1024 && i < units.length - 1) {
+  while (round1(v) >= 1024 && i < units.length - 1) {
     v /= 1024;
     i += 1;
   }
@@ -16,8 +18,8 @@ export function formatBytes(n: number): string {
 }
 
 export function formatElapsed(ms: number): string {
-  if (ms < 10_000) return `${dec(ms / 1000)} sn`;
-  const s = Math.floor(ms / 1000);
+  if (round1(ms / 1000) < 10) return `${dec(ms / 1000)} sn`;
+  const s = Math.round(ms / 1000);
   if (s < 60) return `${s} sn`;
   return `${Math.floor(s / 60)} dk ${String(s % 60).padStart(2, "0")} sn`;
 }
