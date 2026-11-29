@@ -57,95 +57,114 @@
 
 ```rust
 pub struct DepRow {
-    pub type_label: String,     // pg_identify_object(...).type, ör. "table", "function", "table column"
-    pub identity: String,       // pg_identify_object(...).identity, ör. "public.orders.customer_id"
-    pub schema: Option<String>, // pg_identify_object(...).schema
-    pub deptype: DepType,       // Normal | Auto | Internal | Extension | AutoExtension | PartitionPri | PartitionSec | Owner | Acl | Policy | Tablespace | InitAcl | Other
-    pub depth: u16,             // 1 = doğrudan; CASCADE görünümünde zincir derinliği
-    pub hit: Option<SearchHit>, // ağaçta gösterilebiliyorsa düğüm kimliği + yol; yoksa None
+    pub type_label: String,       // pg_identify_object(...).type, ör. "table", "function", "table column"
+    pub identity: String,         // pg_identify_object(...).identity, ör. "public.orders.customer_id"
+    pub schema: Option<String>,   // pg_identify_object(...).schema
+    pub deptype: DepType,         // §2.2 tablosu
+    pub code: String,             // ham deptype kodu (Other için gösterilir)
+    pub depth: u16,               // 1 = doğrudan; CASCADE görünümünde zincir derinliği
+    pub hidden: bool,             // §2.6: varsayılan olarak gizlenen iç bağımlılık
+    pub hit: Option<SearchHit>,   // ağaçta gösterilebiliyorsa düğüm kimliği + yol; yoksa None
     pub other_db: Option<String>, // §2.4: başka veritabanındaki paylaşılan bağımlılık özeti (veritabanı adı)
-    pub count: Option<u32>,     // other_db satırında nesne sayısı
+    pub count: Option<u32>,       // other_db satırında nesne sayısı
 }
-pub struct DepResult { pub rows: Vec<DepRow>, pub truncated: bool, pub hidden_internal: u32 }
+pub struct DepResult { pub rows: Vec<DepRow>, pub truncated: bool }
 ```
 
-- **Tür ve ad:** `pg_identify_object(classid, objid, objsubid)` (PG 9.3+, desteklenen her sürümde var) kullanılır.
-  - Tür metni İngilizcedir. Bu, "PostgreSQL nesne terimleri İngilizce" kuralına uyar. Ön yüz bilinen türleri `kindLabel` ile eşler, bilinmeyeni olduğu gibi gösterir.
-  - `identity` tam nitelenmiş ve tırnaklanmış addır. Kopyalanan metin budur.
-- **Bağımlılık türü etiketleri** (ön yüz):
+- **Tür ve ad:** `pg_identify_object(classid, objid, objsubid)` (PG 9.3+, desteklenen her sürümde var). Tür metni İngilizcedir; bu, "PostgreSQL nesne terimleri İngilizce" kuralına uyar. Ön yüz bilinen türleri `kindLabel` ile eşler, bilinmeyeni olduğu gibi gösterir. `identity` tam nitelenmiş ve tırnaklanmış addır; kopyalanan metin budur.
+- **Bağımlılık türleri** (`DepType`, kaynak + kod → etiket):
 
-  | Kod | Etiket |
-  |---|---|
-  | `n` | Normal |
-  | `a` | Otomatik |
-  | `i` | İç |
-  | `e` | Eklenti |
-  | `x` | Otomatik (eklenti) |
-  | `P` | Bölüm (birincil) |
-  | `S` | Bölüm (ikincil) |
-  | `o` | Sahip |
-  | `a` (shdepend) | Yetki |
-  | `r` | Politika rolü |
-  | `t` | Tablespace |
-  | `i` (shdepend) | İlk yetki (PG 14+) |
+  | Kaynak | Kod | `DepType` | Etiket |
+  |---|---|---|---|
+  | `pg_depend` | `n` | `normal` | Normal |
+  | `pg_depend` | `a` | `auto` | Otomatik |
+  | `pg_depend` | `i` | `internal` | İç |
+  | `pg_depend` | `I` (PG ≤ 11) | `internalAuto` | İç (otomatik) |
+  | `pg_depend` | `e` | `extension` | Eklenti |
+  | `pg_depend` | `x` | `autoExtension` | Otomatik (eklenti) |
+  | `pg_depend` | `P` | `partitionPri` | Bölüm (birincil) |
+  | `pg_depend` | `S` | `partitionSec` | Bölüm (ikincil) |
+  | `pg_shdepend` | `o` | `owner` | Sahip |
+  | `pg_shdepend` | `a` | `acl` | Yetki |
+  | `pg_shdepend` | `r` | `policy` | Politika rolü |
+  | `pg_shdepend` | `i` | `initAcl` | İlk yetki |
+  | `pg_shdepend` | `t` | `tablespace` | Tablespace |
+  | — | diğer | `other` | ham kod |
 
-  Bilinmeyen kod `Other` olur ve ham kodu gösterir. Yeni PG sürümü yeni kod ekleyince çökme olmaz.
-- **`p` (pin) satırları:** PG ≤ 14'te sistem nesnelerinin `pg_depend`'de `p` satırı vardır, PG 15+'ta yoktur. Bu satırlar hiç döndürülmez.
+  Yeni bir PG sürümü yeni kod eklerse çökme olmaz. §2.4'teki tablespace satırları (`reltablespace` / `dattablespace`) `tablespace` olarak işaretlenir.
+- **`p` (pin) satırları:** PG ≤ 14'te sistem nesnelerinin `pg_depend`/`pg_shdepend`'de `p` satırı vardır, PG 15+'ta yoktur. Bu satırlar hiç döndürülmez.
 
 ### 2.3 Sorgular
 
+- **Katalog OID'leri:** sorgular katalog OID'lerini sabit olarak kullanır. Bunlar PostgreSQL başlıklarında sabittir ve 10–18'de aynıdır:
+
+  | Katalog | OID |
+  |---|---|
+  | `pg_class` | 1259 |
+  | `pg_proc` | 1255 |
+  | `pg_type` | 1247 |
+  | `pg_namespace` | 2615 |
+  | `pg_constraint` | 2606 |
+  | `pg_trigger` | 2620 |
+  | `pg_policy` | 3256 |
+  | `pg_extension` | 3079 |
+  | `pg_foreign_data_wrapper` | 2328 |
+  | `pg_foreign_server` | 1417 |
+  | `pg_user_mapping` | 1418 |
+  | `pg_publication` | 6104 |
+  | `pg_subscription` | 6100 |
+  | `pg_database` | 1262 |
+  | `pg_authid` | 1260 |
+  | `pg_tablespace` | 1213 |
+  | `pg_rewrite` | 2618 |
+  | `pg_attrdef` | 2604 |
+
+  Entegrasyon testi her sürümde `'<katalog>'::regclass::oid` ile doğrular.
+- **Bağlantı hedefi:**
+  - Yolunda veritabanı olan düğümler `Target::Database(db)` ile sorgulanır.
+  - Veritabanı, rol ve tablespace düğümleri `Target::Maintenance` ile sorgulanır. Paylaşılan kataloglar her veritabanından okunur, `datallowconn = false` veritabanı da böylece çalışır.
+- **İç parçalar:**
+  - Bir view'ın tabloya bağımlılığı PG'de view'ın `_RETURN` kuralı (`pg_rewrite`) üzerinden kaydedilir. Bir kolon default'unun bağımlılıkları da `pg_attrdef` satırındadır.
+  - Bu yüzden ilişki hedefinin "parçaları" hesaba katılır: `_RETURN` kuralı (yalnız `objsubid = 0` hedefte) ve default'lar (kolon hedefinde yalnız o kolonunki).
+  - Çıktıda her `pg_rewrite` (`_RETURN`) satırı `('pg_class', ev_class, 0)` olarak, her `pg_attrdef` satırı `('pg_class', adrelid, adnum)` olarak **çevrilir**. Bu, pgAdmin'in davranışıdır. `_RETURN` dışındaki kurallar çevrilmez.
 - **Bağımlılıklar (dayandıkları):**
+  - Hedefin ve parçalarının `pg_depend` satırlarındaki `refclassid/refobjid/refobjsubid` alınır.
+  - Hedefin kendi satırları `objsubid = hedef objsubid` ile süzülür. Tablo hedefinde kolonlarının bağımlılıkları dahil edilmez (§5).
+  - Hedefin kendisine (aynı `classid/objid`) dönen satırlar atılır: view kuralının view'a, default'un kendi kolonuna bağı.
+  - Buna hedefin `pg_shdepend` satırları eklenir: `dbid` 0 ya da bağlı veritabanı olan sahip, yetki ve politika rolü satırları.
+- **Bağımlı nesneler (tek düzey adım):** "sınır" (frontier) dizisi `(classid[], objid[], objsubid[])` parametre olarak verilir ve tek sorgu koşar:
+  - Ölçüt: `pg_depend.refclassid/refobjid` sınırdaki bir nesneye eşit. Sınır öğesi `objsubid = 0` ise o nesnenin tüm alt nesnelerine dayananlar da dahildir; `> 0` ise yalnız o kolona dayananlar.
+  - Çıktı çevrilir. Çevrilmiş nesne sınır öğesinin kendisiyse satır atılır. Kolon sınırında, aynı tablonun başka bir kolonu (ör. üretilmiş kolon) atılmaz.
+  - Her satır `keep` bayrağı taşır: bağımlı bir index ve dayanılan bir constraint (`pg_class` → `pg_constraint`). §2.6'daki gizleme istisnasıdır.
+- **CASCADE etkisi:** aynı adım sorgusu Rust'ta düzey düzey (BFS) koşulur. Tek bir özyinelemeli SQL kullanılmaz; elmas biçimli bağımlılık graflarında satır sayısı patlar.
+  - **Ziyaret kümesi:** anahtar `(classid, objid, objsubid)`. Hedef baştan ziyaret edilmiş sayılır.
+  - **Yeni nesne:** ilk göründüğü (en kısa) derinlikle tutulur.
+  - **Sonraki sınır:** o düzeyde yeni görülen nesnelerdir.
+  - **Bitiş:** sınır boşalınca, derinlik 32'ye ulaşınca ya da toplam 1000 nesne aşılınca (`truncated = true`).
+  - **Gidiş-dönüş:** en çok 32 adım sorgusu ve bir çözüm sorgusu.
+- **Yaklaşıklık uyarısı:** CASCADE listesi `pg_depend`'den hesaplanan bir **tahmindir**.
+  - Örnek fark: iç (`i`) bağımlılıklarda PG sahibi de siler.
+  - Arayüz şu notu sabit gösterir: "Yaklaşık liste. PostgreSQL'in kesin sonucu için DROP'u bir transaction içinde deneyip geri alın."
+- **Çözüm sorgusu:** toplanan nesneler dizi olarak verilir. Tek sorgu her biri için `pg_identify_object` ile tür, ad ve şemayı, §2.5'teki ağaç alanlarını ve bağlı veritabanının OID'ini (`current_database()`) döndürür. Bölüm zincirleri aramadaki `load_chains` ile ayrıca yüklenir.
+- **Süre:** katalog oturumunun `statement_timeout`'u (30 sn) ve istemci süre sınırı geçerlidir; ayrıca sınır konmaz. Zaman aşımı mevcut sorgu hatası olarak gösterilir.
+- **Sıralama** (Rust'ta): `depth`, `type_label`, `identity`. Doğrudan görünümde derinlik hep 1'dir.
 
-  ```sql
-  SELECT refclassid, refobjid, refobjsubid, deptype
-  FROM pg_depend
-  WHERE classid = $1 AND objid = $2 AND objsubid = $3 AND deptype <> 'p'
-  ```
+### 2.4 Paylaşılan nesneler (veritabanı, rol, tablespace)
 
-  Kolon düğümünde `objsubid = attnum`. Tablo düğümünde `objsubid = 0`. Tablonun kolonlarının bağımlılıkları da istenirse `objsubid` süzgeci kalkar; bu ilk sürümde yoktur (§5).
-- **Bağımlı nesneler (doğrudan):**
+- **Rol ve tablespace, "Bağımlı nesneler":** kaynak `pg_shdepend WHERE refclassid = $1 AND refobjid = $2`. Tablespace'te buna ek olarak:
+  - bağlı veritabanında `pg_class.reltablespace = ts` olan ilişkiler
+  - `pg_database.dattablespace = ts` olan veritabanları
 
-  ```sql
-  SELECT classid, objid, objsubid, deptype
-  FROM pg_depend
-  WHERE refclassid = $1 AND refobjid = $2 AND ($3 = 0 OR refobjsubid = $3) AND deptype <> 'p'
-  ```
-
-  Tablo düğümünde (`$3 = 0`) kolonlara dayanan nesneler de gelir. Bir view tabloya değil, kolonlarına dayanır; bu yüzden bu satırlar gereklidir.
-- **CASCADE etkisi (özyinelemeli):**
-
-  ```sql
-  WITH RECURSIVE r(classid, objid, objsubid, deptype, depth, seen) AS (
-    -- başlangıç: doğrudan bağımlılar (yukarıdaki süzgeç), depth 1, seen = ARRAY[(classid, objid)]
-    UNION ALL
-    SELECT d.classid, d.objid, d.objsubid, d.deptype, r.depth + 1, r.seen || (d.classid, d.objid)
-    FROM r JOIN pg_depend d ON d.refclassid = r.classid AND d.refobjid = r.objid
-    WHERE d.deptype <> 'p' AND NOT (d.classid, d.objid) = ANY (r.seen) AND r.depth < 32
-  )
-  SELECT DISTINCT ON (classid, objid, objsubid) … ORDER BY classid, objid, objsubid, depth
-  ```
-
-  Nesne başına en kısa derinlik tutulur. Sınırlar:
-  - **Döngü koruması:** `seen` dizisi.
-  - **Derinlik:** en çok 32.
-  - **Satır:** dış sorguda `LIMIT 1001`. 1000'i aşarsa `truncated = true` döner ve ilk 1000 satır gösterilir.
-  - **Zaman aşımı:** sorgu `SET LOCAL statement_timeout = '10s'` içinde koşar. Aşılırsa "CASCADE etkisi 10 sn'de hesaplanamadı; nesnenin çok fazla bağımlısı var." iletisi gösterilir.
-- **Yaklaşıklık uyarısı:** CASCADE listesi `pg_depend`'den hesaplanan bir **tahmindir**. Arayüz şu notu sabit gösterir: "Yaklaşık liste. PostgreSQL'in kesin sonucu için DROP'u bir transaction içinde deneyip geri alın."
-  - Örnek fark: iç (`i`) bağımlılıklarda PG sahibi de siler. Kolon bağımlılığı tüm tabloyu değil, yalnız kolonu düşürür.
-  - Kolon düzeyindeki bağımlılar (`objsubid > 0`, ör. kolon default'u) listelenir. Zinciri yalnız `objsubid = 0` nesnelerden ilerler.
-- **Tür ve ad çözümü:** tek dış `SELECT` içinde `pg_identify_object(…)` yapılır. Ağaç yolu için gereken alanlar aynı sorguda hesaplanır (§2.5). Satır başına ek gidiş-dönüş yoktur.
-- **Sıralama:** doğrudan görünümde `type_label, identity`. CASCADE görünümünde `depth, type_label, identity`.
-
-### 2.4 Paylaşılan bağımlılıklar (veritabanı, rol, tablespace)
-
-- **Rol ve tablespace:** `pg_shdepend WHERE refclassid = $1 AND refobjid = $2`.
-  - `dbid` bağlı veritabanının OID'i olan satırlar (bakım veritabanı, ya da düğümün yolunda veritabanı varsa o) tam satır olarak çözülür. Bunlarda `pg_identify_object` çalışır.
-  - `dbid = 0` satırları da tam çözülür. Bunlar paylaşılan nesnelerdir, ör. bir veritabanının sahibi.
-  - Başka veritabanlarındaki satırlar her veritabanı için **tek özet satıra** indirilir: `other_db = datname`, `count = N`, `hit = None`. Etiketi "`<veritabanı>` veritabanında N nesne" olur. O veritabanına bağlanmak gerekmez.
+  Satırlar şöyle ayrılır:
+  - `dbid` 0 ya da bağlı veritabanı olanlar tam satır olarak çözülür.
+  - Başka veritabanlarındakiler, her veritabanı için **tek özet satıra** indirilir: `other_db = datname`, `count = N`, `hit = None`. Etiketi "`<veritabanı>` veritabanında N nesne" olur. O veritabanına bağlanılmaz.
+- **Rol ve tablespace, "Bağımlılıklar":** `pg_shdepend WHERE classid = $1 AND objid = $2` satırları (çoğunlukla boştur).
+  - Rol görünümünde not: "Rol üyelikleri bağımlılık değildir; Özellikler sekmesindedir." Üyelik `pg_auth_members` ile tutulur.
 - **Veritabanı:**
-  - "Bağımlılıklar" sekmesi `pg_shdepend WHERE classid = 'pg_database' AND objid = $2` sorgusunu kullanır (sahip rol, tablespace).
-  - "Bağımlı nesneler" sekmesi bu veritabanının içindeki nesneleri listelemez; sayısı belirsiz ve gereksizdir. Yerine sabit bir bilgi satırı gösterilir: "Veritabanı silinince içindeki tüm nesneler silinir." CASCADE seçeneği gösterilmez.
-- **Rol görünümünde** "Bağımlılıklar" sekmesi rolün üyesi olduğu rolleri **göstermez**. Üyelik `pg_auth_members` ile tutulur, bağımlılık değildir. "Bilgi: rol üyelikleri Özellikler sekmesindedir." notu gösterilir.
+  - "Bağımlılıklar": `pg_shdepend WHERE classid = 1262 AND objid = $2` (sahip rol).
+  - "Bağımlı nesneler": istek atılmaz. Sabit bilgi satırı gösterilir: "Veritabanı silinince içindeki tüm nesneler silinir."
+- **CASCADE seçeneği** yalnız veritabanı içi nesnelerde vardır. Rol, tablespace ve veritabanında `DROP … CASCADE` yoktur ya da anlamsızdır, bu yüzden onay kutusu gösterilmez. Arka uç bu hedeflerde `cascade = true`'yu `invalid` ile reddeder.
+- Rol, tablespace ve veritabanı satırlarının `hit`'i `None`'dır. Bu türler arama yolunda (`SearchKind`) yoktur (§5).
 
 ### 2.5 Ağaçta gösterme (düğüm kimliği)
 
@@ -156,31 +175,33 @@ pub struct DepResult { pub rows: Vec<DepRow>, pub truncated: bool, pub hidden_in
 - **Ağaçta olmayan nesneler `hit = None` olur.** Ön yüzde soluk gösterilir ve çift tıklanamaz. Bunlar:
   - `SearchKind` dışında kalan türler: cast, operatör, dil, collation, rewrite rule, default değer (`pg_attrdef`), aggregate, FTS nesneleri, publication-relation (`pg_publication_rel`), statistics, event trigger, transform, access method, opclass/opfamily ve user mapping.
   - Kimlik sequence'ı ve iç trigger: arama ile aynı süzgeçler; ağaçta bulunmazlar.
-- **Rewrite rule ve default değer satırları:**
-  - Bir view'ın tabloya bağımlılığı, PG'de view'ın `_RETURN` kuralı (`pg_rewrite`) üzerinden kaydedilir.
-  - Kullanıcı satırda kural yerine **view'ı** görmek ister. Bu yüzden `pg_rewrite` satırı `ev_class` ilişkisine, `pg_attrdef` satırı `adrelid`/`adnum` kolonuna çevrilir. Tür ve ad da buna göre değişir.
-  - Bu, pgAdmin'in davranışıdır.
-  - `_RETURN` dışındaki kurallar (kullanıcı `CREATE RULE`) çevrilmez, kural olarak listelenir.
+- **Subscription:** ağaç alanları `pg_subscription`'a dokunmadan `objid`'den kurulur. Yetkisiz rol `pg_subscription`'ın bazı kolonlarını okuyamaz (Plan 32 notu). Bağımlılık satırları zaten bağlı veritabanına aittir.
+- **Süzgeç eşitliği:** ağaç alanlarını üreten her parça, aramadaki (`search.rs` `FRAGMENTS`) ve listeleme SQL'lerindeki süzgeçlerle aynıdır: kimlik sequence'ı, iç trigger, eklentiye iç fonksiyon, dizi tipi, satır tipi. Süzgece uymayan nesnenin `hit`'i `None` olur.
 - **Sistem nesneleri:** Explorer'da "sistem nesnelerini göster" kapalıyken ağaçta görünmezler. Satır yine listelenir, `hit` yine dolu olur. Gitme denemesi `revealNode`'un mevcut "Nesne ağaçta bulunamadı" bildirimine düşer.
 
 ### 2.6 İç bağımlılıkların gizlenmesi
 
-- Tablonun satır tipi (`pg_type`, `typrelid`), dizi tipi, TOAST tablosu ve kimlik/serial sequence'ının iç (`i`) ya da otomatik (`a`) bağları gürültüdür. pgAdmin de bunları göstermez.
-- **Varsayılan:** `deptype = 'i'` satırları gizlenir ve sayıları `hidden_internal` alanında döner. Sekme üstünde "N iç bağımlılık gizli · Göster" bağlantısı vardır. Seçim sekme başına ve oturum boyunca modül düzeyinde hatırlanır (`localStorage` yok).
-- **Bir istisna:** bir constraint'in index'i (`pg_class` index → `pg_constraint`, `i`) ve bölümün üst tabloya bağı (`P`/`S`) her zaman gösterilir. Bunlar kullanıcının aradığı bilgidir.
-- CASCADE görünümünde iç satırlar da zincire katılır, çünkü PG onları da siler. Gizleme yalnız gösterimi etkiler.
+- Tablonun satır tipi, dizi tipi, TOAST tablosu ve kimlik sequence'ı hedefe iç (`i`/`I`) bağla bağlıdır. Bunlar gürültüdür; pgAdmin de göstermez.
+- Arka uç bu satırları `hidden = true` ile işaretleyip **hepsini** döndürür:
+  - `pg_depend` kaynaklı olmalı.
+  - Kodu `i` ya da `I` olmalı.
+  - `keep` istisnasına girmemeli: constraint'in index'i her zaman gösterilir.
+- Ön yüz varsayılan olarak bunları gizler ve sayısını gösterir: "N iç bağımlılık gizli · Göster". Aç/kapa yeni istek atmaz. Seçim sekme türü başına oturum boyunca modül düzeyinde hatırlanır (`localStorage` yok).
+- `serial` sequence'ı (`a`), kolon default'u ve extension üyeliği (`e`) gizlenmez. Bunlar DROP'ta silinen ve kullanıcının görmesi gereken nesnelerdir.
+- CASCADE görünümünde gizli satırlar zincire katılır, çünkü PG onları da siler. Gizleme yalnız gösterimi etkiler. `truncated` sınırı (1000) gizliler dahil toplam nesne sayısına uygulanır.
 
 ### 2.7 IPC
 
-- `object_dependencies(id: String, internal: bool) -> DepResult`
-- `object_dependents(id: String, internal: bool, cascade: bool) -> DepResult`
+- `object_dependencies(id: String) -> DepResult`
+- `object_dependents(id: String, cascade: bool) -> DepResult`
 - `id` Inspector'ın düğüm kimliği metnidir (`get_properties` ile aynı).
 - **Hatalar:**
-  - Desteklenmeyen düğüm (§2.1'de sekmesi olmayan) `invalid` döner. Ön yüz o düğümlerde sekmeyi göstermediği için bu bir programlama hatasıdır.
-  - Nesne bu arada silinmişse `NotFound` döner. Inspector'ın mevcut `guarded`/`nodeGone` yolu işler.
+  - Desteklenmeyen düğüm (§2.1'de sekmesi olmayan) ya da paylaşılan nesnede `cascade = true` → `invalid`. Ön yüz bunları göstermediği için bu bir programlama hatasıdır.
+  - Hedef nesne bu arada silinmişse `NotFound` döner. Çözüm sorgusunda hedefin kendisi de denetlenir; boş `pg_identify_object` yanıtı silinmiş demektir. Inspector'ın mevcut `guarded`/`nodeGone` yolu işler.
   - Bağlantı yoksa `not_connected` döner. Inspector bu durumu zaten işler.
-- Kilitli (salt okunur) sunucuda çalışır, yalnız katalog okur. `SET LOCAL` için okuma transaction'ı kullanılır.
-- İptal yoktur. Ön yüz yeni seçimde eski yanıtı `forNode` ile zaten yok sayar.
+- Kilitli (salt okunur) sunucuda çalışır; yalnız katalog okur (oturum zaten `default_transaction_read_only`).
+- İptal yoktur. Ön yüz yeni seçimde eski yanıtı `forNode` ile yok sayar.
+- `tracing`'e yalnız satır sayısı, derinlik, adım sayısı ve süre gider.
 
 ### 2.8 Ön yüz
 
@@ -200,6 +221,7 @@ pub struct DepResult { pub rows: Vec<DepRow>, pub truncated: bool, pub hidden_in
     - `truncated` ise "İlk 1000 nesne gösteriliyor."
   - **Durumlar:** "Yükleniyor…", "Bağımlılık yok." / "Bağımlı nesne yok.", hata metni (`ErrorView` ile aynı biçim).
   - **Sanal liste:** gerekmez (≤ 1000 satır, düz tablo).
+- **Gizleme:** `hidden` satırlar istemcide süzülür; sayı üst şeritte.
 - **Ağaçta gösterme:** satırın `hit`'i `revealNode(ctl, state, serverId, hit.path, hit.id)`'ye verilir. Sunucu kimliği seçili düğümünkidir.
   - **Rolldown kuralı:** `search-reveal.ts` arama diyaloğunun tembel parçasına aittir. `DepsView` onu doğrudan içe aktarırsa ortak bir parça oluşabilir ve `__vite__mapDeps` sayısı (44) değişebilir.
   - Plan bunu **ölçer**. Ortak parça bütçeyi bozarsa `revealNode`, parite testiyle `src/features/inspector/deps-reveal.ts`'e kopyalanır (`csv-visible.ts` emsali).
@@ -210,15 +232,16 @@ pub struct DepResult { pub rows: Vec<DepRow>, pub truncated: bool, pub hidden_in
 ## 3. Test
 
 - **Rust birim:**
-  - `Seg` → classid eşleme tablosu (her `Seg` varyantı, `Coll`/sunucu için `None`).
-  - `deptype` kod → `DepType` (bilinmeyen kod → `Other`).
-  - Satır kırpma (`cap`, 1000/1001).
-  - `pg_shdepend` özetinin veritabanına göre gruplanması.
-  - İç satır gizleme ve istisnaları.
+  - `NodeId` → hedef eşlemesi (her `Seg` varyantı; kolon; paylaşılan nesneler; `Coll`/sunucu/grup için `invalid`).
+  - `(kaynak, kod)` → `DepType` (bilinmeyen kod → `Other`).
+  - `hidden` kuralı ve `keep` istisnası.
+  - BFS: bellek içi graf üzerinde en kısa derinlik, elmas, döngü, 32 düzey ve 1000 sınırı.
+  - Başka veritabanı özetinin gruplanması ve sıralama.
+  - SQL metninde yalnız `$n` parametreleri.
 - **Rust entegrasyon (Docker PG 10–18, `scripts/test-matrix.ps1`).** Fikstür:
   - tablo → view (kolon bağımlılığı, `_RETURN` çevirisi) → view üstünde view (CASCADE derinlik 2)
   - FK ile iki tablo
-  - serial/identity kolon (iç sequence gizli, `hidden_internal` > 0)
+  - serial/identity kolon (kimlik sequence'ı `hidden`; serial sequence `auto` ve görünür)
   - kolon default'unda fonksiyon (`pg_attrdef` → kolon çevirisi)
   - trigger fonksiyonu ← trigger
   - domain ← kolon
@@ -231,6 +254,8 @@ pub struct DepResult { pub rows: Vec<DepRow>, pub truncated: bool, pub hidden_in
   - tablespace'te tablo
   - döngü: iki view'ın birbirine dolaylı bağı mümkün değil, bunun yerine karşılıklı FK
   - 1001 bağımlı nesne (kırpma) birim testte kalır
+
+  Ayrıca her sürümde katalog OID sabitleri `'<katalog>'::regclass::oid` ile doğrulanır.
 
   Her `hit` için `path` zincirinin her adımı bir önceki düğümün `list_children` çıktısında bulunur. Bu, Plan 32 ile aynı denetimdir. PG 10'da procedure yoktur. PG ≤ 14'te `p` satırları dönmez.
 - **Ön yüz (vitest):**
@@ -248,13 +273,14 @@ pub struct DepResult { pub rows: Vec<DepRow>, pub truncated: bool, pub hidden_in
 ## 4. Performans hedefi
 
 - Doğrudan görünüm < 100 ms (yerel sunucu, 10.000 tablolu veritabanında tek tablo).
-- CASCADE görünümü < 1 sn (bir tabloya 200 view zinciri). Hedef tutmazsa sınır 10 sn zaman aşımıdır. Plan uygulama notunda ölçüm kayda geçer.
+- CASCADE görünümü < 1 sn (bir tabloya 200 view; en çok 32 adım sorgusu). Ölçüm plan uygulama notuna yazılır.
 
 ## 5. Bilinen sınırlar (ilk sürüm)
 
 - "Bağımlılıklar" sekmesinde tablonun kolonlarının bağımlılıkları (ör. kolonun domain'i) tablo düğümünde değil, kolon düğümünde görünür.
 - CASCADE listesi yaklaşıktır (§2.3). Kesin liste PG'nin kendi DROP çıktısıdır.
 - Başka veritabanındaki paylaşılan bağımlılıklar yalnız sayı olarak gösterilir.
+- Rol, tablespace, veritabanı, FDW ve user mapping satırları ağaçta gösterilemez (`hit = None`). Arama yolu bu türleri bilmez.
 - Rol üyelikleri bağımlılık olarak gösterilmez.
 
 ## 6. Takip adayları
