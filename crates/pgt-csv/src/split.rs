@@ -312,8 +312,6 @@ impl RecordRules {
         self.k
     }
 
-    // Tüketicisi dışa aktarma sayımıdır (`Counter::sent`, Task 7).
-    #[cfg_attr(not(test), allow(dead_code))]
     pub fn sent(&self) -> u64 {
         self.sent
     }
@@ -594,15 +592,14 @@ impl Counter {
         }
     }
 
-    // `records` ve `sent`in tüketicisi dışa aktarma sayımıdır (Task 7).
     /// Bölücünün bitirdiği tüm kayıtlar (başlık ve boş satırlar dahil).
+    // Yalnız testler kullanır (dışa aktarma `sent` ile sayar).
     #[cfg_attr(not(test), allow(dead_code))]
     pub fn records(&self) -> u64 {
         self.records
     }
 
-    /// Veri kaydı sayısı (`RecordRules`).
-    #[cfg_attr(not(test), allow(dead_code))]
+    /// Veri kaydı sayısı (`RecordRules`; dışa aktarma sayımı).
     pub fn sent(&self) -> u64 {
         self.rules.sent()
     }

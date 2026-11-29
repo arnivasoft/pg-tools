@@ -224,11 +224,11 @@ pub(crate) struct Ending {
 }
 
 impl Ending {
-    fn cancelled() -> Self {
+    pub(crate) fn cancelled() -> Self {
         Ending { outcome: CsvOutcome::Cancelled, error: None, hint: None, failed_record: None, rows: None }
     }
 
-    fn failed(error: CsvDbError, hint: Option<&'static str>, failed_record: Option<CsvFailedRecord>) -> Self {
+    pub(crate) fn failed(error: CsvDbError, hint: Option<&'static str>, failed_record: Option<CsvFailedRecord>) -> Self {
         Ending { outcome: CsvOutcome::Failed, error: Some(error), hint, failed_record, rows: None }
     }
 }
@@ -294,12 +294,12 @@ pub(crate) fn finish_summary(
     }
 }
 
-fn ms(d: Duration) -> u64 {
+pub(crate) fn ms(d: Duration) -> u64 {
     u64::try_from(d.as_millis()).unwrap_or(u64::MAX)
 }
 
 /// Olay gönderir; alıcı gittiyse iş iptal edilir (yedekleme emsali).
-fn emit(events: &mut impl EventSink, ctl: &JobCtl, e: CsvEvent) {
+pub(crate) fn emit(events: &mut impl EventSink, ctl: &JobCtl, e: CsvEvent) {
     if !events.send(e) {
         ctl.cancel();
     }

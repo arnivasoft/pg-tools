@@ -45,8 +45,6 @@ pub const HINT_EXPORT_SELECT: &str = "Tabloyu okuma (SELECT) yetkiniz yok.";
 pub const HINT_EXPORT_ENCODING: &str = "Bir değer seçilen kodlamada temsil edilemiyor; UTF8 seçin.";
 
 /// İşlem türü (ipucu tablosu seçimi).
-// `Export`'un tüketicisi dışa aktarma yürütücüsüdür (Task 7).
-#[cfg_attr(not(test), allow(dead_code))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Op {
     Import,

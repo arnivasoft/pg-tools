@@ -122,8 +122,6 @@ pub(crate) fn validate_import(req: &CsvImportRequest, src: &DataSource, k: Optio
 
 /// Dışa aktarma isteği: biçim, BOM + kodlama, `columns` (birebir `load_source` adları) ve `path`.
 /// `columns = None` tüm kolonlardır; üretilmiş kolonlar da dışa aktarılabilir (SELECT listesi açıktır).
-// Tüketicisi dışa aktarma başlatmasıdır (Task 7).
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn validate_export(req: &CsvExportRequest, src: &DataSource) -> Vec<FieldError> {
     let mut out = validate_format(&req.format);
     if req.bom && req.format.encoding != CsvEncoding::Utf8 {

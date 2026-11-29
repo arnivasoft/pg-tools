@@ -50,8 +50,6 @@ pub(crate) fn truncate_sql(src: &DataSource) -> String {
 
 /// `COPY (SELECT <kolonlar> FROM [ONLY] <t>) TO STDOUT WITH (FORMAT csv, HEADER …, …)`. Açık kolon listeli tek biçim:
 /// bölümlü tabloda `COPY t TO` çalışmaz ve üretilmiş kolon kuralı sürüme göre değişir (spec §2).
-// Tüketicisi dışa aktarma yürütücüsüdür (Task 7).
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn copy_to_sql(src: &DataSource, cols: &[&str], f: &CsvFormat) -> String {
     format!(
         "COPY (SELECT {} FROM {}{}) TO STDOUT WITH (FORMAT csv, HEADER {}, {})",
