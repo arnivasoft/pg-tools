@@ -94,3 +94,10 @@ pub async fn cleanup(ts: &TestServer, tag: &str) {
 pub async fn client(ts: &TestServer, db: &str) -> Client {
     admin_client(ts, db).await
 }
+
+/// Test dosyası yazar (`TempDir` içinde) ve mutlak yolunu döner.
+pub fn write_csv(dir: &std::path::Path, name: &str, bytes: &[u8]) -> std::path::PathBuf {
+    let path = dir.join(name);
+    std::fs::write(&path, bytes).unwrap();
+    path
+}

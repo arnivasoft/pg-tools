@@ -579,3 +579,28 @@ Başlık: "CSV'den içe aktar — `şema.tablo` (`sunucu`)". Açılışta `conne
   6. Dışa aktarma diyaloğu.
   7. Smoke listesi, spec §14 uygulama notları, bütünleşik doğrulama (`cargo test`, `npm test`, `bundle:check`, test matrisi).
 - §13 (Plan 33a sözleşme notları) ve §14 (Plan 33b uygulama notları) planlar uygulandıkça eklenir; plan taslağından ayrılan yerde o bölümler geçerlidir.
+
+## 13. Plan 33a sözleşme notları
+
+Bu bölüm Plan 33a uygulandıkça doldurulur (tam yapı Task 10'dadır). Gönderilen davranıştır; taslaktan ayrıldığı yerde bu bölüm geçerlidir.
+
+### 13.7 Gerçekleşen sapmalar
+
+- **Task 6 — PG `line N` gönderilen kayıt değildir (§9.1 riski gerçekleşti).**
+  - Docker (PG 10–18) gözlemi: PG'nin `CONTEXT: COPY t, line N` sayacı, gönderilen akışın **PG satır sayacıdır**. Her kayıt 1 sayılır; ek olarak tırnak içindeki satır sonu baytları sayılır. 1234. kayıttan önce 176 çok satırlı (iki satır sonlu) kayıt olan fikstürde PG `line 1586` der (1234 + 2 × 176).
+  - Sayma kuralı (`CopyReadLineText`, CSV): satır sonu türü bilinmezken, yani ilk gönderilen kayıtta, tırnak içi `\r` sayılır, `\n` sayılmaz. Sonra tür `\n`'dir (istemci her kaydı `\n` ile bitirir): tırnak içi `\n` sayılır, tek başına `\r` sayılmaz. Yalnız gönderilen (eşlenen) alanlar sayılır; başlık, atlanan boş satırlar ve atlanan kolonlar gönderilmez. Kaynağa göre hata kaydın tamamı okunduktan sonra verilir; bu yüzden `N` kaydın **son** PG satırıdır. Eşleme `N` kaydın ilk satırını gösterse de aynı kaydı bulur.
+  - Düzeltme (spec §9.1 "aynı kod, farklı sayaç"): yürütücü önce `pg_line_record` ile `N`'i gönderilen kayıt numarasına çevirir. Bu numara, birikimli PG satır sayısının ilk kez `N`'e ulaştığı kayıttır. Sonra `rescan_record` kaydı aynı kurallarla toplar. İki tarama da hedef kayıtta durur ve iptal edilebilir.
+  - `failedRecord.record` yine gönderilen kaydın sırasıdır (Karar 6) ve önizleme numarasıyla aynıdır. `failedRecord.line` dosyadaki fiziksel başlangıç satırıdır.
+  - Docker testleri (`tests/import.rs`) şunları sabitler: 1234. kayıt fikstürü; ilk kayıtta `\r` kuralı; seçilmeyen alanın satır sonları; çok satırlı hatalı kaydın bulunması.
+  - **PG 10–11 sınırı (kaynak okuması; Docker'da yalnız tek satırlı alanlarla denendi):** çoklu ekleme tamponunda doğan hatalarda (ör. dizin üzerinden 23505) PG 10–11 `cur_lineno = firstBufferedLineNo + i` kullanır, yani kayıt başına bir satır varsayar. Aynı tamponda çok satırlı alan varsa bildirilen satır kayabilir; o zaman `failedRecord` yanlış kaydı gösterebilir ya da boş kalabilir. PG 12+ tampondaki her satırın numarasını saklar.
+- **Task 6 — 22P04 Docker'da kurulamadı; istemci `csv_shape` yeterlidir.**
+  - İstemci her kayıtta tam eşlenen alan sayısını gönderir. Satır sonlarını `\n`'e normalleştirir ve `\.` korumasını uygular.
+  - PG'nin 22P04 durumları istemcide yakalanır: eksik ya da fazla alan, kapanmamış tırnak, tırnaksız CR ve bozuk `\.`. Bu yüzden bölücüden geçip PG'de 22P04 veren bir dosya yoktur.
+  - Plandaki aday (e ≠ q kipinde `"a\"` sonrası satır sonu) istemcide "kapanmamış tırnak" `csv_shape`'i verdi; Docker testi bunu sabitler.
+  - `HINT_22P04` eşlemesi yine durur. `csv_shape` sonuçlarında da `CsvSummary.hint` olarak verilir; spec ipucunu yalnız SQLSTATE'e bağlıyordu, `csv_shape` aynı durumun istemci tarafıdır.
+- **Task 6 — yürütme notları (33b için).**
+  - COPY sırasında PG'nin verdiği hata istemciye ancak `finish`'te ulaşır: tokio-postgres `CopyInSink` yanıtları akış bitene dek okumaz. Bu yüzden hatalı kayıttan sonraki baytlar da gönderilir (PG atar), sonuç dosya sonunda gelir. Hep ya da hiç kuralı etkilenmez.
+  - COPY açılışta reddedilirse (ör. 55P03 kilit zaman aşımı) tokio-postgres bağlantıyı kapatır. Ardından gelen `ROLLBACK` `Closed` döner ve yok sayılır. Sonuç özgün SQLSTATE ve ipucunu taşır. `ROLLBACK` en çok `ROLLBACK_TIMEOUT` (2 s) bekler.
+  - İlerleme: ilk okumada bir olay, sonra en çok 250 ms'de bir. Son ilerleme olayı yoktur; toplamlar `finished`'tadır.
+  - `CsvSummary.notes` (yalnız `success`) sırası: önce `NOTE_ROWS_MISMATCH`, sonra `NOTE_LATE_CANCEL`. `unknown` sonucunda `error = { sqlstate: null, message: UNKNOWN_OUTCOME_MSG }` olur.
+  - `CsvSummary.records`, izdüşümün yazdığı kayıt sayısıdır. Başarısızlıkta ve iptalde o ana dekki sayıdır. `bytes`, BOM dahil tüketilen girdidir.

@@ -43,6 +43,7 @@ pub use errors::{
     HINT_TRUNCATE_FK,
 };
 pub use gate::import_gate;
+pub use import::{NOTE_LATE_CANCEL, NOTE_ROWS_MISMATCH, READ_FAILED_MSG, UNKNOWN_OUTCOME_MSG};
 pub use mapping::{AutoMap, auto_map_by_name, map_by_order, target_columns};
 pub use plan::{
     NOTE_IDENTITY_ALWAYS, NOTE_NO_TRUNCATE_PRIV, NOTE_NOT_NULL_UNMAPPED, NOTE_RLS, NOTE_SINGLE_TX, NOTE_TRIGGERS,

@@ -32,8 +32,6 @@ pub(crate) struct JobCtl {
     cancel_sends: std::sync::atomic::AtomicUsize,
 }
 
-// Yürütücüler (Task 6–7) gelene dek bazı yöntemler yalnız testlerde kullanılır.
-#[allow(dead_code)]
 impl JobCtl {
     fn handle(&self) -> MutexGuard<'_, Option<CancelHandle>> {
         self.cancel.lock().unwrap_or_else(PoisonError::into_inner)
@@ -125,7 +123,6 @@ pub(crate) struct JobTable {
 
 impl JobTable {
     /// İşi kaydeder; yinelenen kimlik `DuplicateJob`. `JobGuard` düşünce kayıt silinir.
-    #[allow(dead_code)] // Task 6–7 yürütücüleri kullanır.
     pub fn register(&self, job_id: Uuid) -> Result<(Arc<JobCtl>, JobGuard), CsvError> {
         let mut jobs = lock(&self.jobs);
         if jobs.contains_key(&job_id) {

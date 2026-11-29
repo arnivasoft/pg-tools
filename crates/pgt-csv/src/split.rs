@@ -10,9 +10,6 @@
 //! Bölücü kayıt biriktirmez. Kayıt kuralları (K, boş satır, başlık) `RecordRules`'tadır ve önizleme, izdüşüm ve
 //! sayım ziyaretçilerinin hepsi onu kullanır. Bu dosya günlük yazmaz (Karar 19).
 
-// Tüketiciler (önizleme, `pump`, yeniden tarama, dışa aktarma sayımı; Task 3, 6, 7) gelene dek.
-#![cfg_attr(not(test), allow(dead_code))]
-
 use crate::model::{CsvEncoding, CsvFormat};
 
 /// Dosya okuma tamponu (Karar 5).
@@ -124,6 +121,8 @@ impl Splitter {
     }
 
     /// Sıradaki baytın 1 tabanlı fiziksel satırı. Tırnak içinde de `\n` ve ardından `\n` gelmeyen `\r` sayılır.
+    // Yalnız testler okur (satır numarası kayıt sonunda `RecordEnd.start_line` ile gelir).
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn line(&self) -> u64 {
         self.line
     }
@@ -313,6 +312,8 @@ impl RecordRules {
         self.k
     }
 
+    // Tüketicisi dışa aktarma sayımıdır (`Counter::sent`, Task 7).
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn sent(&self) -> u64 {
         self.sent
     }
@@ -422,6 +423,11 @@ impl Projector {
         self.out.len()
     }
 
+    /// İzdüşümün lehçesi (`pump` aynı lehçeyle bölücü kurar).
+    pub fn dialect(&self) -> Dialect {
+        self.d
+    }
+
     /// Tamamı yazılmış (gönderilen) veri kaydı sayısı.
     pub fn records(&self) -> u64 {
         self.written
@@ -431,6 +437,8 @@ impl Projector {
         self.error
     }
 
+    // Yalnız testler okur (özet boş satır sayısı taşımaz).
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn empty_skipped(&self) -> u32 {
         self.rules.empty_skipped()
     }
@@ -586,12 +594,15 @@ impl Counter {
         }
     }
 
+    // `records` ve `sent`in tüketicisi dışa aktarma sayımıdır (Task 7).
     /// Bölücünün bitirdiği tüm kayıtlar (başlık ve boş satırlar dahil).
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn records(&self) -> u64 {
         self.records
     }
 
     /// Veri kaydı sayısı (`RecordRules`).
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn sent(&self) -> u64 {
         self.rules.sent()
     }

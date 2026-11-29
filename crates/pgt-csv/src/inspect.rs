@@ -49,8 +49,6 @@ fn stamp_of(meta: &Metadata) -> FileStamp {
 }
 
 /// Dosya damgası (`metadata`): boyut ve değişiklik zamanı (UNIX ms, okunamazsa 0).
-// Tüketicisi içe aktarma kapısıdır (Task 6).
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) async fn file_stamp(path: &Path) -> Result<FileStamp, CsvError> {
     Ok(stamp_of(&file_meta(path).await?))
 }
