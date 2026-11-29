@@ -1,7 +1,7 @@
 import { FileInput, Pencil, Plus, SquareTerminal } from "lucide-solid";
 import { createComponent, createEffect, createSignal, lazy, onCleanup, onMount, Show, Suspense, type Component } from "solid-js";
 import { createExplorer } from "../features/explorer/explorer-store";
-import type { ActionDeps } from "../features/explorer/actions";
+import type { ActionDeps, ToolDialogMode } from "../features/explorer/actions";
 import { ExplorerMenu } from "../features/explorer/ExplorerMenu";
 import { createDeleteConfirm } from "../ui/ConfirmDialog";
 import { copyText } from "./clipboard";
@@ -13,7 +13,6 @@ import type { Designer } from "../features/designer/designer-open";
 import type { Data } from "../features/data/data-open";
 import type { SchemaDiff } from "../features/schema-diff/diff-open";
 import type { SearchDialogProps } from "../features/search/SearchDialog";
-import type { SearchHit } from "../ipc/bindings/SearchHit";
 import { createPasswordPrompt } from "../features/servers/PasswordPrompt";
 import { groupsOf } from "../features/servers/server-form";
 import { createQueryController } from "../features/query/query-controller";
@@ -136,7 +135,7 @@ export default function App() {
   const [maintenanceEverOpened, setMaintenanceEverOpened] = createSignal(false);
   createEffect(() => maintenanceId() !== null && setMaintenanceEverOpened(true));
   // Yedekleme / geri yükleme (Plan 27): tek diyalog, tek iş; kapanınca null.
-  const [backupJob, setBackupJob] = createSignal<{ mode: "backup" | "restore"; nodeId: string } | null>(null);
+  const [backupJob, setBackupJob] = createSignal<{ mode: ToolDialogMode; nodeId: string } | null>(null);
   const [backupEverOpened, setBackupEverOpened] = createSignal(false);
   createEffect(() => backupJob() !== null && setBackupEverOpened(true));
   // Nesne arama (Plan 32): hedef veritabanı; kapanınca null.
@@ -169,12 +168,6 @@ export default function App() {
     } catch (e) {
       toast.show(toPayload(e).message, "error");
     }
-  };
-  /** Arama sonucuna git: ağaçta açar ve seçer; başarıda odak ağaca (bulunamazsa diyalog parçası bildirir). */
-  const revealHit = async (hit: SearchHit, serverId: string): Promise<boolean> => {
-    const ok = await explorer.controller.reveal(serverId, hit.path, hit.id);
-    if (ok) treeEl()?.focus();
-    return ok;
   };
   const deleteConfirm = createDeleteConfirm();
   const actionDeps: ActionDeps = {
@@ -358,7 +351,8 @@ export default function App() {
           <SearchDialog
             target={searchTarget()}
             connect={connectServer}
-            onReveal={revealHit}
+            explorer={explorer}
+            onRevealed={() => treeEl()?.focus()}
             notify={toast.show}
             onClose={() => setSearchTarget(null)}
           />

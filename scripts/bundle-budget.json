@@ -1,7 +1,7 @@
 {
-  "mainMaxBytes": 125191,
+  "mainMaxBytes": 124734,
   "forbiddenInMain": ["@kobalte/", "@floating-ui/", "@corvu/", "solid-prevent-scroll", "solid-presence"],
   "enforceForbidden": true,
-  "startupMaxBytes": 152864,
+  "startupMaxBytes": 152407,
   "htmlPreloads": ["solid", "web"]
 }

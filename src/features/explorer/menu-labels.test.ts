@@ -8,7 +8,7 @@ const ALL: ActionId[] = [
   "refresh", "connect", "disconnect", "editServer", "deleteServer",
   "copyName", "copyQualifiedName", "copyDdl", "openQueryTool", "openDashboard", "openData",
   "createObject", "editObject", "renameObject", "privilegesObject", "boundObject", "detachObject", "defaultPrivilegesObject",
-  "maintenance", "backup", "restore", "schemaDiff", "searchObjects", "dropObject",
+  "maintenance", "backup", "restore", "csvImport", "csvExport", "schemaDiff", "searchObjects", "dropObject",
 ];
 
 describe("menu-labels (Plan 40b telafi B)", () => {
@@ -27,6 +27,8 @@ describe("menu-labels (Plan 40b telafi B)", () => {
     expect(MENU_LABELS.maintenance).toBe("Bakım…");
     expect(MENU_LABELS.backup).toBe("Yedekle…");
     expect(MENU_LABELS.restore).toBe("Geri yükle…");
+    expect(MENU_LABELS.csvImport).toBe("CSV'den içe aktar…");
+    expect(MENU_LABELS.csvExport).toBe("CSV'ye aktar…");
     expect(MENU_LABELS.schemaDiff).toBe("Şema karşılaştır…");
     expect(MENU_LABELS.searchObjects).toBe("Nesne ara…");
     expect(MENU_LABELS.boundObject).toBe("Bölüm sınırı…");
