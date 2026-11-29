@@ -22,11 +22,13 @@ export function stageText(mode: CsvMode, phase: CsvPhase | null): string {
 
 /**
  * `phase`: iş sürerken aşama metni (`stageText`), aksi `""`. `mode` yalnız kapatma sorusunun metnini seçer (varsayılan içe aktarma).
+ * `cancelRequested`: "İptal et"e basıldı (iş sürerken); sonuç gelene dek status "İptal ediliyor…" duyurur.
  */
 export function liveTexts(i: {
   phase: string;
   closeAsk: boolean;
   closing: boolean;
+  cancelRequested?: boolean;
   result: ResultView | null;
   startError: string | null;
   loadError: string | null;
@@ -35,6 +37,7 @@ export function liveTexts(i: {
   let status = i.phase;
   if (i.closing) status = tc.progress.cancelling;
   else if (i.result) status = i.result.tone === "error" ? "" : i.result.title;
+  else if (i.cancelRequested) status = tc.progress.cancelling;
 
   let alert = "";
   if (i.closeAsk) alert = i.mode === "export" ? tc.progress.closeAskExport : tc.progress.closeAsk;

@@ -33,6 +33,13 @@ describe("liveTexts", () => {
     expect(liveTexts({ ...base, closeAsk: true, mode: "export" }).alert).toBe(tc.progress.closeAskExport);
     expect(liveTexts({ ...base, phase: "Yükleniyor", closing: true })).toEqual({ status: tc.progress.cancelling, alert: "" });
   });
+
+  it("İptal et'e basılınca (kapatmadan) status'ta iptal metni; sonuç gelince sonuç", () => {
+    expect(liveTexts({ ...base, phase: "Yükleniyor", cancelRequested: true })).toEqual({ status: tc.progress.cancelling, alert: "" });
+    expect(liveTexts({ ...base, phase: "Yazılıyor", cancelRequested: true, mode: "export" }).status).toBe(tc.progress.cancelling);
+    expect(liveTexts({ ...base, cancelRequested: true, result: view({ tone: "info", title: tc.result.cancelled }) }).status)
+      .toBe(tc.result.cancelled);
+  });
 });
 
 describe("stageText", () => {

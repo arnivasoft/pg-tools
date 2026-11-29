@@ -153,9 +153,12 @@ export const tc = {
     columns: "Kolonlar",
     all: "Tümü",
     none: "Hiçbiri",
-    atLeastOne: "En az bir kolon seçilmeli.",
-    written: (rows: number, size: string, elapsed: string) => `${rows} satır, ${size} yazıldı (${elapsed})`,
+    atLeastOne: "En az bir kolon seçilmeli.", // NO_COLUMNS_MSG (validate.rs)
+    written: (rows: number, size: string, elapsed: string) => `${rows.toLocaleString("tr-TR")} satır, ${size} yazıldı (${elapsed})`,
+    lateCancelNote: "İptal geç kaldı; veri kaydedildi.", // NOTE_LATE_CANCEL (crates/pgt-csv/src/import.rs)
     lateCancel: "İptal geç kaldı; dosya yazıldı.",
+    tableChanged: "Tablo yapısı değişti; kolon listesi yenilendi.",
+    columnLabel: (name: string, type: string) => `${name} · ${type}`,
     cancelled: "İptal edildi; dosya yazılmadı.",
     failed: "Dışa aktarma başarısız oldu.",
     reveal: "Klasörü göster",

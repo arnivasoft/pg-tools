@@ -17,6 +17,7 @@ import type { ServerConfig } from "../../ipc/bindings/ServerConfig";
 import { DEFAULT_FORM } from "./csv-format-model";
 import { __resetCsvMemory, importMemory, memoryKey, rememberImport } from "./csv-memory";
 import { EMPTY_CHECKS } from "./csv-gate-model";
+import { liveTexts } from "./csv-live";
 import { createImportController, INSPECT_DELAY_MS, PLAN_DELAY_MS, type CsvImportDeps } from "./csv-import-controller";
 
 // ---- Sahte veriler ----------------------------------------------------------------------------------------------
@@ -952,6 +953,20 @@ describe("start", () => {
     expect(st.job).toBeNull();
   });
 
+  it("file_changed + başarısız yeniden önizleme → onaylar yine EMPTY_CHECKS", async () => {
+    const { s, c } = await startable();
+    expect(c.state()?.checks.insert).toBe(true);
+    s.api.csvImportStart.mockRejectedValueOnce(err("file_changed", "Dosya önizlemeden sonra değişti; lütfen önizlemeyi yenileyin."));
+    s.api.csvInspect.mockRejectedValueOnce(err("invalid_source", "Dosya okunamadı."));
+    await c.start();
+    await flush();
+    const st = c.state()!;
+    expect(st.notice).toBe("file");
+    expect(st.previewError?.message).toBe("Dosya okunamadı.");
+    expect(st.checks).toEqual(EMPTY_CHECKS);
+    expect(c.gate().can).toBe(false);
+  });
+
   it("plan_changed → notice table, hedef yenilenir", async () => {
     const { s, c } = await startable();
     s.api.csvImportStart.mockRejectedValueOnce(err("plan_changed", "değişti"));
@@ -1010,6 +1025,18 @@ describe("cancel", () => {
     run.resolve(summaryOk({ outcome: "cancelled", rows: null, records: 0 }));
     await flush();
     expect(c.state()?.phase).toBe("done");
+  });
+
+  it("İptal et (kapatmadan) → status 'İptal ediliyor…' duyurulur", async () => {
+    const { c } = await running();
+    c.cancel();
+    const st = c.state()!;
+    expect(st.closing).toBe(false);
+    const live = liveTexts({
+      phase: "Yükleniyor", closeAsk: st.closeAsk, closing: st.closing, cancelRequested: st.cancelRequested,
+      result: null, startError: null, loadError: null,
+    });
+    expect(live).toEqual({ status: tc.progress.cancelling, alert: "" });
   });
 
   it("erken iptal: dönüş beklenmeden cancel aynı jobId ile", async () => {

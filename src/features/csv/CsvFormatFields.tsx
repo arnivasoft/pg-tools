@@ -4,6 +4,7 @@ import { tc } from "../../app/strings-csv";
 import type { CsvEncoding } from "../../ipc/bindings/CsvEncoding";
 import { inputClass } from "../../ui/Field";
 import { ENCODINGS, type DelimiterChoice, type FieldIssue, type FormatForm } from "./csv-format-model";
+import type { CsvMode } from "./csv-live";
 
 const DELIMS: { value: DelimiterChoice; label: string }[] = [
   { value: ",", label: tc.format.comma },
@@ -19,8 +20,8 @@ export function CsvFormatFields(props: {
   /** `formIssues` + `serverIssues`; alan başına ilk ileti gösterilir. */
   issues: FieldIssue[];
   onChange: (patch: Partial<FormatForm>) => void;
-  /** Başlık onay kutusunun metni (içe aktarma "İlk satır başlık", dışa aktarma "Başlık satırı yaz"). */
-  headerLabel: string;
+  /** Başlık onay kutusunun metnini seçer (içe aktarma "İlk satır başlık", dışa aktarma "Başlık satırı yaz"). */
+  mode: CsvMode;
   idPrefix: string;
   disabled?: boolean;
 }): JSX.Element {
@@ -146,7 +147,7 @@ export function CsvFormatFields(props: {
             disabled={props.disabled}
             onChange={(e) => props.onChange({ header: e.currentTarget.checked })}
           />
-          {props.headerLabel}
+          {props.mode === "export" ? tc.format.writeHeader : tc.format.header}
         </label>
       </div>
     </div>

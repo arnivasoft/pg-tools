@@ -569,7 +569,8 @@ export function createImportController(deps: CsvImportDeps) {
       return;
     }
     if (code === "file_changed") {
-      patch({ notice: "file" });
+      // Onaylar açıkça sıfırlanır: yeniden önizleme başarısız olursa damga (ve `gateKey`) değişmez.
+      patch({ notice: "file", checks: EMPTY_CHECKS });
       await inspect({ suggest: false, advance: false });
       return;
     }

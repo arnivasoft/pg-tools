@@ -66,6 +66,7 @@ export function CsvImportDialog(props: { ctl: ImportController }): JSX.Element {
       phase: st?.phase === "running" && st.job ? stageText("import", st.job.phase) : "",
       closeAsk: st?.closeAsk ?? false,
       closing: st?.closing ?? false,
+      cancelRequested: st?.phase === "running" && st.cancelRequested,
       result: result(),
       startError: st?.phase === "ready" ? st.startError : null,
       loadError: st?.phase === "loadError" ? st.loadError : null,
@@ -280,7 +281,7 @@ function FormatStep(props: { st: ImportState; ctl: ImportController }): JSX.Elem
         form={props.st.form}
         issues={issues()}
         onChange={(p) => props.ctl.setForm(p)}
-        headerLabel={tc.format.header}
+        mode="import"
         idPrefix="csv-import"
       />
       <ErrorBox error={props.st.previewError} />

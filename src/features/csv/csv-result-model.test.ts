@@ -122,11 +122,48 @@ describe("importResultView — cancelled / unknown", () => {
   });
 });
 
-describe("exportResultView (Task 5 dilimi)", () => {
+describe("exportResultView", () => {
   it("success ve cancelled", () => {
     const ok = exportResultView(summary({ rows: 3, bytes: 1536, elapsedMs: 400, outputPath: "C:\\a.csv" }));
     expect(ok.tone).toBe("success");
     expect(ok.title).toBe("3 satır, 1,5 kB yazıldı (0,4 sn)");
     expect(exportResultView(summary({ outcome: "cancelled" }))).toEqual({ tone: "info", title: tc.export.cancelled, lines: [], failed: null });
+    expect(tc.export.cancelled).toBe("İptal edildi; dosya yazılmadı.");
+  });
+
+  it("success başlığı: sayı tr-TR, boyut ve süre", () => {
+    const v = exportResultView(summary({ rows: 1234, records: 1234, bytes: 2 * 1024 * 1024, elapsedMs: 185_000, outputPath: "C:\\a.csv" }));
+    expect(v.title).toBe("1.234 satır, 2,0 MB yazıldı (3 dk 05 sn)");
+  });
+
+  it("NOTE_LATE_CANCEL → 'İptal geç kaldı; dosya yazıldı.'; diğer notlar aynen", () => {
+    expect(tc.export.lateCancelNote).toBe("İptal geç kaldı; veri kaydedildi.");
+    const v = exportResultView(summary({ notes: ["Başka not.", "İptal geç kaldı; veri kaydedildi."] }));
+    expect(v.lines).toEqual(["Başka not.", "İptal geç kaldı; dosya yazıldı."]);
+    expect(v.tone).toBe("success");
+  });
+
+  it("failed: EXPORT_TARGET_BUSY_MSG aynen + summary.hint", () => {
+    const busy = "Hedef dosya başka bir uygulamada açık; kapatıp yeniden deneyin.";
+    const v = exportResultView(summary({
+      outcome: "failed", rows: null, outputPath: null, error: { sqlstate: null, message: busy, detail: null, hint: null },
+      hint: "İpucu.",
+    }));
+    expect(v).toEqual({ tone: "error", title: busy, lines: ["İpucu."], failed: null });
+  });
+
+  it("failed: PG detail/hint ve summary.hint (yinelenen bir kez); error null → sabit metin", () => {
+    const v = exportResultView(summary({
+      outcome: "failed", rows: null, error: pgError({ message: "permission denied", detail: "D", hint: "H" }), hint: "H",
+    }));
+    expect(v.title).toBe("permission denied");
+    expect(v.lines).toEqual(["D", "H"]);
+    expect(exportResultView(summary({ outcome: "failed", rows: null })).title).toBe(tc.export.failed);
+  });
+
+  it("unknown → hata tonu", () => {
+    const v = exportResultView(summary({ outcome: "unknown", rows: null }));
+    expect(v.tone).toBe("error");
+    expect(v.title).toBe(tc.export.failed);
   });
 });

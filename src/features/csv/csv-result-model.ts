@@ -53,19 +53,29 @@ export function importResultView(s: CsvSummary, preview: CsvPreview | null): Res
   }
 }
 
-/** Dışa aktarma sonucu. Bu dilimde `success` ve `cancelled`; geç iptal metni ve hata ayrıntısı Task 6'da. */
+/**
+ * Dışa aktarma sonucu (Karar 16). Geç iptal: arka uç içe aktarmanın `NOTE_LATE_CANCEL` metnini taşır; dışa aktarmada
+ * "dosya yazıldı" metniyle değiştirilir (spec §13.5). `failed` iletileri (`EXPORT_WRITE_MSG`, `EXPORT_TARGET_BUSY_MSG`, PG)
+ * olduğu gibi; `unknown` dışa aktarmada beklenmez, hata olarak gösterilir.
+ */
 export function exportResultView(s: CsvSummary): ResultView {
   switch (s.outcome) {
     case "success":
       return {
         tone: "success",
         title: tc.export.written(s.rows ?? s.records, formatBytes(s.bytes), formatElapsed(s.elapsedMs)),
-        lines: [...s.notes],
+        lines: s.notes.map((n) => (n === tc.export.lateCancelNote ? tc.export.lateCancel : n)),
         failed: null,
       };
     case "cancelled":
       return { tone: "info", title: tc.export.cancelled, lines: [], failed: null };
-    default:
-      return { tone: "error", title: s.error?.message || tc.export.failed, lines: distinct([s.hint]), failed: null };
+    case "failed":
+    case "unknown":
+      return {
+        tone: "error",
+        title: s.error?.message || tc.export.failed,
+        lines: distinct([s.error?.detail, s.error?.hint, s.hint]),
+        failed: null,
+      };
   }
 }
