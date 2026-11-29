@@ -49,8 +49,8 @@ pub struct SearchResult {
     pub truncated: bool,
 }
 
-const SYS: &str = "(n.nspname IN ('pg_catalog', 'information_schema') OR n.nspname LIKE 'pg\\_toast%' OR n.nspname LIKE 'pg\\_temp\\_%')";
-const EXT: &str = "EXISTS (SELECT 1 FROM pg_depend i WHERE i.classid = 'pg_proc'::regclass AND i.objid = p.oid AND i.deptype = 'i')";
+pub(crate) const SYS: &str = "(n.nspname IN ('pg_catalog', 'information_schema') OR n.nspname LIKE 'pg\\_toast%' OR n.nspname LIKE 'pg\\_temp\\_%')";
+pub(crate) const EXT: &str = "EXISTS (SELECT 1 FROM pg_depend i WHERE i.classid = 'pg_proc'::regclass AND i.objid = p.oid AND i.deptype = 'i')";
 
 /// `(tür, en düşük ana sürüm, en yüksek ana sürüm, parça)`. `{SYS}` ve `{INT}` yer tutucuları `build_sql`'de
 /// sabitlerle değiştirilir. Süzgeçler `sql/list_*.sql` ile aynıdır.
@@ -283,32 +283,38 @@ pub(crate) fn to_hit(server: Uuid, db: u32, h: &RawHit, chains: &HashMap<u32, Ch
     }
 }
 
+/// SQL'deki tür metni → arama türü; bilinmeyen metin `None`.
+pub(crate) fn kind_from(s: &str) -> Option<SearchKind> {
+    Some(match s {
+        "schema" => SearchKind::Schema,
+        "table" => SearchKind::Table,
+        "partition" => SearchKind::Partition,
+        "view" => SearchKind::View,
+        "matview" => SearchKind::Matview,
+        "function" => SearchKind::Function,
+        "procedure" => SearchKind::Procedure,
+        "triggerFunction" => SearchKind::TriggerFunction,
+        "sequence" => SearchKind::Sequence,
+        "type" => SearchKind::Type,
+        "domain" => SearchKind::Domain,
+        "column" => SearchKind::Column,
+        "index" => SearchKind::Index,
+        "constraint" => SearchKind::Constraint,
+        "trigger" => SearchKind::Trigger,
+        "policy" => SearchKind::Policy,
+        "extension" => SearchKind::Extension,
+        "foreignTable" => SearchKind::ForeignTable,
+        "foreignServer" => SearchKind::ForeignServer,
+        "publication" => SearchKind::Publication,
+        "subscription" => SearchKind::Subscription,
+        _ => return None,
+    })
+}
+
 impl RawHit {
-    fn from_row(r: &tokio_postgres::Row) -> Result<Self> {
-        let kind = match lossy(r, "kind").as_str() {
-            "schema" => SearchKind::Schema,
-            "table" => SearchKind::Table,
-            "partition" => SearchKind::Partition,
-            "view" => SearchKind::View,
-            "matview" => SearchKind::Matview,
-            "function" => SearchKind::Function,
-            "procedure" => SearchKind::Procedure,
-            "triggerFunction" => SearchKind::TriggerFunction,
-            "sequence" => SearchKind::Sequence,
-            "type" => SearchKind::Type,
-            "domain" => SearchKind::Domain,
-            "column" => SearchKind::Column,
-            "index" => SearchKind::Index,
-            "constraint" => SearchKind::Constraint,
-            "trigger" => SearchKind::Trigger,
-            "policy" => SearchKind::Policy,
-            "extension" => SearchKind::Extension,
-            "foreignTable" => SearchKind::ForeignTable,
-            "foreignServer" => SearchKind::ForeignServer,
-            "publication" => SearchKind::Publication,
-            "subscription" => SearchKind::Subscription,
-            other => return Err(Error::Invalid(format!("bilinmeyen arama türü: {other}"))),
-        };
+    pub(crate) fn from_row(r: &tokio_postgres::Row) -> Result<Self> {
+        let name = lossy(r, "kind");
+        let kind = kind_from(&name).ok_or_else(|| Error::Invalid(format!("bilinmeyen arama türü: {name}")))?;
         Ok(Self {
             kind,
             oid: r.get::<_, u32>("oid"),
@@ -335,7 +341,12 @@ SELECT u.child, array_agg(u.parent ORDER BY u.depth DESC) AS chain,
        (SELECT r.relnamespace FROM pg_class r WHERE r.oid = (array_agg(u.parent ORDER BY u.depth DESC))[1]) AS root_schema
 FROM up u GROUP BY u.child")]);
 
-async fn load_chains(cat: &Catalog, server: Uuid, db: u32, rels: Vec<u32>) -> Result<HashMap<u32, Chain>> {
+/// Bölüm zinciri yüklenecek ilişkiler: bölümler ve tablo/yabancı tablo alt nesnelerinin üst ilişkisi.
+pub(crate) fn chain_rels(raw: &[RawHit]) -> Vec<u32> {
+    raw.iter().filter(|h| h.rel_oid != 0 && (h.kind == SearchKind::Partition || matches!(h.rel_kind.as_str(), "r" | "p" | "f"))).map(|h| h.rel_oid).collect()
+}
+
+pub(crate) async fn load_chains(cat: &Catalog, server: Uuid, db: u32, rels: Vec<u32>) -> Result<HashMap<u32, Chain>> {
     let rows = query(&cat.mgr, server, Target::Database(db), &CHAINS, p![rels]).await?;
     Ok(rows
         .iter()
@@ -380,7 +391,7 @@ impl Catalog {
         }
         let (rows, truncated) = cap(rows);
         let raw: Vec<RawHit> = rows.iter().map(RawHit::from_row).collect::<Result<_>>()?;
-        let parts: Vec<u32> = raw.iter().filter(|h| h.rel_oid != 0 && (h.kind == SearchKind::Partition || matches!(h.rel_kind.as_str(), "r" | "p" | "f"))).map(|h| h.rel_oid).collect();
+        let parts = chain_rels(&raw);
         let chains = if parts.is_empty() { HashMap::new() } else { load_chains(self, server, db, parts).await? };
         let hits = raw.iter().map(|h| to_hit(server, db, h, &chains)).collect();
         tracing::debug!(count = raw.len(), truncated, ms = started.elapsed().as_millis() as u64, "nesne araması");

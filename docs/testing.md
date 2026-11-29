@@ -695,3 +695,11 @@ Hepsi vitest'tir (`npm run test`), Docker gerektirmez; bileşen DOM testi yoktur
 - **Eşlik testleri (kopyalanan yardımcılar özgünlerine bağlıdır; rolldown parça düzeni nedeniyle kopyadırlar, spec §14.2):** `csv-file-name.test.ts` ↔ `src/features/query/export.ts` (`defaultFileName` / `sanitizeFileBase`; aynı tablo girdi/çıktıları ve 10+ girdide çıktı eşitliği), `csv-visible.test.ts` ↔ `src/features/data/data-apply-model.ts` (`visibleControls`). Özgün modüller yalnız test dosyasından içe aktarılır.
 - **Menü ve yönlendirme (ana paket):** `src/features/explorer/actions.test.ts` (tablo, sistem dışı, bölüm altında da; kilitte içe aktarma kapalı, dışa aktarma açık; görünüm / MV / yabancı tablo / sistem tablosunda yok), `menu-labels.test.ts`, `src/features/backup/job-route.test.ts` (`routeJob`: tam olarak bir diyalog açık), `src/features/search/search-reveal.test.ts` (telafi A: taşınan 6 `reveal` testi + `ROOT === ""` sabitlemesi).
 - **Paket:** `npm run bundle:check` (tavanlar 124,734 / 152,407; `__vite__mapDeps` 44) ve spec §14.2'deki kapanış grep'leri.
+
+## Bağımlılıklar arka uç testleri (Plan 41)
+
+`crates/pgt-catalog` içinde; spec `2026-11-29-dependencies-design.md` §3 ve §7.
+
+- **Birim testler (Docker gerektirmez):** düğüm → hedef eşlemesi (`target_of`), bağımlılık türü tablosu (`dep_type`, `is_hidden`), bellek içi graf üzerinde BFS (`walk`: derinlik, döngü, satır sınırı, hata yayılımı), sıralama ve özet satırları.
+- **Entegrasyon testleri** (`crates/pgt-catalog/tests/deps.rs`, `PGT_TEST_URLS` ile; yoksa atlanır): ayrı `pgt_deps_fixture` ve `pgt_deps_other` veritabanları ile `pgt_dep_role` rolü kurulur (`tests/fixtures/deps.sql`). Ortak `pgt_fixture` kirlenmez. Sürüm matrisi: `scripts/test-matrix.ps1` (PG 10–18).
+- **Katalog OID doğrulaması:** `deps::catalog_oids()` listesindeki her OID, her sürümde `'<ad>'::regclass::oid` ile karşılaştırılır.

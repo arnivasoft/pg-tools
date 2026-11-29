@@ -80,6 +80,8 @@ fn main() {
             commands::search_objects,
             commands::get_properties,
             commands::get_ddl,
+            commands::object_dependencies,
+            commands::object_dependents,
             commands::startup_notice,
             window::app_ready,
             window::win,

@@ -223,6 +223,16 @@ pub async fn get_ddl(state: State<'_, AppState>, id: String) -> CmdResult<String
 }
 
 #[tauri::command]
+pub async fn object_dependencies(state: State<'_, AppState>, id: String) -> CmdResult<pgt_catalog::deps::DepResult> {
+    Ok(Box::pin(state.catalog.dependencies(&NodeId::parse(&id)?)).await?)
+}
+
+#[tauri::command]
+pub async fn object_dependents(state: State<'_, AppState>, id: String, cascade: bool) -> CmdResult<pgt_catalog::deps::DepResult> {
+    Ok(Box::pin(state.catalog.dependents(&NodeId::parse(&id)?, cascade)).await?)
+}
+
+#[tauri::command]
 pub fn startup_notice(state: State<'_, AppState>) -> Option<String> {
     state.startup_notice.clone()
 }
