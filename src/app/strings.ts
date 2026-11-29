@@ -24,6 +24,8 @@ export const t = {
   inspector: {
     properties: "Properties",
     ddl: "DDL",
+    deps: "Bağımlılıklar",
+    dependents: "Bağımlı nesneler",
     nothingSelected: "Ayrıntıları görmek için ağaçtan bir nesne seçin.",
     noProperties: "Bu düğüm için özellik yok.",
     noDdl: "Bu düğüm için DDL yok.",
