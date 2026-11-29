@@ -3,6 +3,8 @@ import type { DepType } from "../../ipc/bindings/DepType";
 import type { DepsMode } from "./deps-model";
 
 export const td = {
+  /** Tablo kabının erişilebilir adı (sekme etiketleriyle aynı; app/strings tembel parçaya alınmaz). */
+  label: (m: DepsMode) => (m === "dependencies" ? "Bağımlılıklar" : "Bağımlı nesneler"),
   colType: "Tür",
   colName: "Ad",
   colDep: "Bağımlılık türü",
