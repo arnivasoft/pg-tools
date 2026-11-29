@@ -9,6 +9,8 @@ import sqlBodyEditorSrc from "../designer/SqlBodyEditor.tsx?raw";
 import { installSearchEffect, SEARCH_KEYS, SEARCH_PHRASES_TR, searchExtensions } from "./codemirror-setup";
 import codemirrorSetupSrc from "./codemirror-setup.ts?raw";
 import ddlViewSrc from "./DdlView.tsx?raw";
+import scriptDialogSrc from "../schema-diff/ScriptDialog.tsx?raw";
+import sqlPreviewSrc from "../designer/SqlPreview.tsx?raw";
 import { openReplacePanel, SEARCH_COMMANDS, searchConfig } from "./editor-search";
 
 const TR: Record<string, string> = {
@@ -122,17 +124,20 @@ describe("editor-search: tembel kurulum ve komutlar", () => {
 
 describe("editor-search: parça koruması (statik içe aktarma yasağı)", () => {
   // Statik içerme CodeMirror çekirdeğini yeni paylaşılan parçaya böler (ana paket +35 B); paket yalnız tembel parçada.
-  const STATIC = /from\s+["'](?:@codemirror\/search|(?:\.\.\/inspector|\.)\/editor-search)["']/;
+  const STATIC = /(?:from\s+|import\s+)["'](?:@codemirror\/search|(?:\.\.\/inspector|\.)\/editor-search(?:\.[tj]s)?)["']/;
   const sources: Record<string, string> = {
     "inspector/codemirror-setup.ts": codemirrorSetupSrc,
     "query/editor.ts": queryEditorSrc,
     "query/cell-code.ts": cellCodeSrc,
     "designer/SqlBodyEditor.tsx": sqlBodyEditorSrc,
     "inspector/DdlView.tsx": ddlViewSrc,
+    "designer/SqlPreview.tsx": sqlPreviewSrc,
+    "schema-diff/ScriptDialog.tsx": scriptDialogSrc,
   };
 
   it("9. hiçbir editör modülü paketi ya da editor-search'ü statik içe aktarmaz; codemirror-setup dinamik yükler", () => {
     for (const [name, src] of Object.entries(sources)) expect(STATIC.test(src), name).toBe(false);
-    expect(codemirrorSetupSrc).toContain('import("./editor-search")');
+    // Tür konumundaki `typeof import(...)` sayılmaz: çalışma zamanı `searchLoad ??= import(...)` aranır.
+    expect(codemirrorSetupSrc).toMatch(/searchLoad \?\?= import\("\.\/editor-search"\)/);
   });
 });

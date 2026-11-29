@@ -36,8 +36,9 @@ pgAdmin'deki gibi CodeMirror tabanlı tüm metin görünümlerinde metin içi ar
 
 - Paketin `searchKeymap`'i **kullanılmaz**; yalnızca yukarıdaki bağlar tanımlanır. `Mod-d` (sonraki eşleşmeyi seç), `Mod-Shift-l`, `Mod-Alt-g` (satıra git) ve `Mod-g` kapsam dışıdır.
 - Bu bağların hepsi `scope: "editor search-panel"` ve **`stopPropagation: true`** taşır; `Mod-f`, `Mod-h`, `F3` ayrıca `preventDefault: true` taşır, **`Escape` taşımaz** (aşağıda). İlk Ctrl+F arama parçasını yükler (§5.1); paket yüklüyken komut eşzamanlı çalışır. Gerekçe:
-  - `App.tsx`'teki pencere düzeyi Ctrl+F işleyicisi, odak `[data-query-panel]` dışındaysa ağaç filtre kutusuna odak çalar. Inspector DDL bu panelin dışındadır. CodeMirror bağı işlediğinde olay pencereye ulaşmaz; `App.tsx` değişmez (ana paket baytı yok).
+  - Inspector DDL, `QueryTabs`'in `<div data-query-panel>` kutusunun (OBJECT sekmesi) içindedir; `App.tsx`'teki pencere düzeyi Ctrl+F işleyicisi odak bu kutudayken ağaç filtresine odak çalmaz. Odak eskiden filtreye kayıyordu, çünkü odaklanamayan DDL görünümü odağı `body`'de bırakıyordu; asıl çözüm görünümü odaklanabilir yapmaktır (§5.3). `stopPropagation` ek güvencedir: `[data-query-panel]` dışındaki editörler, diyalog Esc kapatıcıları, WebView2 F3 / Ctrl+H. `App.tsx` değişmez (ana paket baytı yok).
   - Esc'in diyalog/üst katman kapatıcılarına sızmaması için (panel kapanırken diyalog da kapanmasın).
+  - Sorgu editörünün uygulama kısayolları (Ctrl+Enter, F7 …) yalnız editör kapsamındadır; odak arama panelindeyken çalışmaz (orada Enter = sonraki eşleşme). F5 çalışmaya devam eder (pencere yakalama işleyicisi).
   - F3 ve Ctrl+H WebView2'de tarayıcının bul / geçmiş davranışını tetiklemesin.
   - Esc'te `preventDefault` yok: CodeMirror bağ bayraklarını tuş başına birleştirir (`@codemirror/view` `runHandlers`); `preventDefault: true` olsaydı hiçbir komut işlemese de Esc yutulurdu (ör. diyalogdaki gövde editöründe, seçim yokken Esc diyaloğa ulaşmazdı). `stopPropagation` yalnız bir komut `true` döndüğünde uygulanır.
 - Bağlar `Prec.high` ile editörlerin kendi keymap'lerinden önce gelir. Sorgu editörünün `Prec.highest` uygulama kısayolları (F5, Ctrl+Enter, Ctrl+Shift+F, F7…) bunlarla çakışmaz ve önce kalır. Esc bağı panel kapalıyken (ve paket yüklenmeden önce) `false` döner; editörün kendi Esc'i (tab-odak kipi) aynen çalışır.
@@ -46,7 +47,7 @@ pgAdmin'deki gibi CodeMirror tabanlı tüm metin görünümlerinde metin içi ar
 
 - Paketin hazır paneli kullanılır; **üstte** (`search({ top: true })`).
 - Seçenekler: büyük/küçük harf, düzenli ifade, tam kelime; düğmeler: Sonraki, Önceki, Tümünü seç; düzenlenebilirse ikinci satırda Değiştir kutusu + Değiştir + Tümünü değiştir; sağda kapat (×).
-- Salt okunur durum (`EditorState.readOnly`) değiştir satırını paketin kendisi gizler. Sorgu editörünün çalışma sırasındaki salt okunur durumu da buna dahildir.
+- Salt okunur durum (`EditorState.readOnly`) değiştir satırını paketin kendisi gizler. Sorgu editörü yalnız sunucusu silindiğinde (`serverGone`) salt okunur olur (sorgu çalışırken değildir); gövde editörünün salt okunur kipi de buna dahildir.
 - Değiştirmeler normal kullanıcı düzenlemesidir: geri alınabilir (Ctrl+Z), sorgu sekmesinin "değişti" durumunu ve `onChange`'i tetikler.
 - Eşleşmeler vurgulanır (`.cm-searchMatch`); geçerli eşleşme daha koyu (`.cm-searchMatch-selected`). Salt okunur görünümlerde `drawSelection` olmadığı için odak paneldeyken geçerli eşleşmeyi bu vurgu gösterir.
 
@@ -91,7 +92,7 @@ Son üçü ekran okuyucu duyurularıdır ("Geçerli eşleşme. … satır: 12.")
   - `SEARCH_PHRASES_TR`, `searchTheme`, `focusableReadOnly` (§5.3).
 - **`src/features/inspector/editor-search.ts`** (tembel parça; `@codemirror/search`'ü YALNIZ bu modül içe aktarır): `SEARCH_COMMANDS` (`open`, `replace`, `next`, `previous`, `close`), `searchConfig()` (`search({ top: true })`), `openReplacePanel`. Yalnız dinamik `import()` ile yüklenir (§6).
 - Ctrl+H komutu (`openReplacePanel`): `openSearchPanel(view)` çağırır; durum salt okunur değilse panelin `[name=replace]` alanına odaklanır ve içeriğini seçer. Her durumda `true` döner.
-- Durum değişimi (`setState` / `resyncState`) yeni durumu `searchSlot` boş olarak başlatır: açık panel kapanır ve sonraki kullanımda yeniden kurulur (kabul edilir).
+- Durum değişimi (`setState` / `resyncState`) **yeni** bir durum kurarsa `searchSlot` boş başlar: açık panel kapanır ve sonraki kullanımda yeniden kurulur (kabul edilir). Bir sekmenin saklı durumu geri yüklenirse o durumun kendi arama paneli/sorgusu geri gelir.
 
 ### 5.2 Editörlere bağlama
 
@@ -142,7 +143,7 @@ Panelin DOM davranışı, odak ve tema elle kontrol listesine girer (`[—]`).
 2. Sorgu Aracı: Ctrl+H değiştir kutusuna odaklanır; "Değiştir" ve "Tümünü değiştir" çalışır; Ctrl+Z geri alır; sekme "değişti" durumuna geçer.
 3. Büyük/küçük harf, düzenli ifade (ör. `\bid\b`), tam kelime seçenekleri doğru süzer; geçersiz düzenli ifade hata vermez.
 4. Esc paneli kapatır ve odak editöre döner; panel kapalıyken Esc sonra Tab ile editörden çıkılabilir (tab-odak kipi bozulmamış).
-5. Sorgu çalışırken (salt okunur) panelde değiştir satırı görünmez.
+5. Sunucusu silinmiş (salt okunur) bir sorgu sekmesinde Ctrl+H yalnız bul açar; değiştir satırı görünmez.
 6. Inspector DDL: görünüme tıklayıp Ctrl+F ile panel açılır; odak ağaç filtre kutusuna **kaçmaz**; değiştir satırı yoktur; Ctrl+H de yalnız bul açar.
 7. DDL: Tab ile görünüme odak gelir ve odak çerçevesi görünür; fareyle tıklama mevcut seçim/kopyalama davranışını bozmaz; DDL "Kopyala" düğmesi çalışır.
 8. Gövde editörü (fonksiyon diyaloğu/sekmesi): bul + değiştir çalışır; salt okunur kipte değiştir satırı yok; Esc paneli kapatırken diyalog/sekme kapanmaz.
@@ -156,9 +157,9 @@ Panelin DOM davranışı, odak ve tema elle kontrol listesine girer (`[—]`).
 - **Ölçüm:** ana paket 124,705 B, açılış kümesi 152,378 B (değişmedi), mapDeps 45; parça adı farkı yalnız yeni `editor-search.js`. `codemirror-setup-*.js` 397,263 B -> 402,783 B (+5,520 B; bağlama, saplamalar, tema), `editor-search-*.js` 16,732 B (tembel; ilk Ctrl+F'te yüklenir). Statik içerme denemesi: ana +35 B, mapDeps 46 (bkz. §6).
 - **Odak doğrulaması:** `@codemirror/view` 6.43.13 kaynağında (a) içerik DOM'unun `tabIndex > -1` olması, `editable` yokken de seçim/odak kabulü için sayılır (`selectionNotFocus` koşulu); (b) keymap `keydown` işleyicisi (`runHandlers(getKeymap(...), event, view, "editor")`) `editable` facet'ine bakmaz. İkisi tuttuğundan Karar 8 uygulandı (`editable(false)` + `tabindex="0"`); `readOnly` yedeğine gerek kalmadı. GUI'de elle doğrulanır (smoke 7).
 - **Kesin renkler:** `.cm-searchMatch` `color-mix(in srgb, var(--syn-number) 28%, transparent)`; geçerli eşleşme `color-mix(in srgb, var(--accent) 50%, transparent)` + `1px solid var(--accent)` çerçeve (değişmedi).
-- **Bilinen davranış:** sorgu çalışırken (salt okunur) açık kalan panelin değiştir satırı panel yeniden açılana dek görünür kalır; değiştirme komutları salt okunurda hiçbir şey yapmaz (`replaceNext` / `replaceAll` `false`).
-- **Durum değişimi:** `setState` (sorgu editörü) / `resyncState` (gövde editörü) arama yuvasını boş başlatır; açık panel kapanır, sonraki Ctrl+F yeniden kurar.
-- **Esc yayılımı:** bayraklar tuş başına birleştiği için Esc'i işleyen herhangi bir editör komutu (ör. seçimi daraltma) artık olayın yayılımını da durdurur; hiçbir komut işlemezse Esc diyaloğa ulaşır.
+- **Bilinen davranış:** gövde editörü salt okunur kipe `ro` bölmesiyle geçer (`SqlBodyEditor.tsx`); açık kalan panelin değiştir satırı panel yeniden açılana dek görünür kalır, değiştirme komutları salt okunurda hiçbir şey yapmaz (`replaceNext` / `replaceAll` `false`). Sorgu editöründe salt okunur geçiş (`serverGone`) yeni durumla yapılır; panel kapanır.
+- **Durum değişimi:** `setState` (sorgu editörü) / `resyncState` (gövde editörü) yeni durumla çağrılırsa arama yuvası boş başlar; açık panel kapanır, sonraki Ctrl+F yeniden kurar. Saklı bir durum geri yüklenirse o durumun kendi paneli/sorgusu döner.
+- **Esc yayılımı:** bayraklar tuş başına birleştiği için Esc'i işleyen herhangi bir editör komutu (ör. seçimi daraltma) artık olayın yayılımını da durdurur; hiçbir komut işlemezse Esc diyaloğa ulaşır. Sorgu editörünün kendi Esc'i (`temporarilySetTabFocusMode`) her zaman `true` döndüğünden sorgu editöründen Esc artık hiç yayılmaz; mevcut hiçbir dinleyici buna dayanmaz, ileride eklenecek pencere düzeyi Escape işleyicileri bunu hesaba katmalıdır.
 
 ## 10. Kapsam dışı
 

@@ -175,10 +175,11 @@ const copyIndent = indentService.of((ctx, pos) => {
  * böler (ölçüldü: ana paket +35 B, mapDeps 46; tavan aşılır). Bu modül yalnız kısayol saplamalarını, Türkçe
  * ifadeleri ve temayı taşır.
  *
- * Paketin `searchKeymap`'i kullanılmaz (Mod-d, Mod-g, satıra git kapsam dışı). Bağlar `stopPropagation` taşır:
- * `App.tsx`'in pencere Ctrl+F işleyicisi (ağaç filtresine odak) Sorgu paneli dışındaki editörlerde (Inspector DDL)
- * olayı görmez; Esc diyalog/üst katman kapatıcılarına sızmaz; F3 / Ctrl+H WebView2'nin bul / geçmiş davranışını
- * tetiklemez.
+ * Paketin `searchKeymap`'i kullanılmaz (Mod-d, Mod-g, satıra git kapsam dışı). Inspector DDL, `QueryTabs`'in
+ * `[data-query-panel]` kutusunun içindedir; `App.tsx`'in pencere Ctrl+F işleyicisi onu zaten atlar. Odak eskiden ağaç
+ * filtresine kayıyordu, çünkü odaklanamayan DDL görünümü odağı `body`'de bırakıyordu; asıl çözüm `focusableReadOnly`
+ * (`tabindex`). Bağlar ayrıca `stopPropagation` taşır (ek güvence): `[data-query-panel]` dışındaki editörler, diyalog/üst
+ * katman Esc kapatıcıları, WebView2'nin F3 / Ctrl+H davranışı.
  */
 
 /** Paketin kullandığı ifadeler (6.7.2; "Go to line" / "go" satıra git kapsam dışı). Spec §4.3. */
@@ -247,7 +248,13 @@ type SearchCommand = keyof SearchModule["SEARCH_COMMANDS"];
 let searchModule: SearchModule | undefined;
 let searchLoad: Promise<SearchModule> | undefined;
 const loadSearch = (): Promise<SearchModule> =>
-  (searchLoad ??= import("./editor-search").then((m) => (searchModule = m)));
+  (searchLoad ??= import("./editor-search").then(
+    (m) => (searchModule = m),
+    (e: unknown) => {
+      searchLoad = undefined; // sonraki tuş yeniden dener
+      throw e;
+    },
+  ));
 
 /** Paket yüklenene dek boş; ilk kullanımda `searchConfig()` ile doldurulur (görünüm başına). */
 const searchSlot = new Compartment();
@@ -269,7 +276,7 @@ function runSearch(view: EditorView, m: SearchModule, name: SearchCommand): bool
 /**
  * Kısayol saplaması: paket yüklüyse komutu hemen çalıştırır; değilse yükler, sonra çalıştırır (ilk Ctrl+F birkaç ms
  * gecikebilir) ve tuşu tüketir. Esc paket yüklenmeden hiçbir panel açık olamayacağı için `false` döner.
- * Yükleme hatası sessizce yutulur (tuş etkisiz kalır; günlüğe içerik yazılmaz).
+ * Yükleme hatası sessizce yutulur (tuş etkisiz kalır; günlüğe içerik yazılmaz); sonraki tuşta yeniden denenir.
  */
 function lazySearch(name: SearchCommand): Command {
   return (view) => {

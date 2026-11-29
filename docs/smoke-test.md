@@ -1293,7 +1293,7 @@ Kod görevlerinde GUI elle denenmedi; bu bölümdeki tüm maddeler ilk elle dene
 - [ ] **2. Sorgu Aracı değiştir:** Ctrl+H değiştir kutusuna odaklanır; "Değiştir" ve "Tümünü değiştir" çalışır; Ctrl+Z geri alır; sekme "değişti" durumuna geçer. **[—]**
 - [ ] **3. Seçenekler:** büyük/küçük harf, düzenli ifade (ör. `\bid\b`), tam kelime seçenekleri doğru süzer; geçersiz düzenli ifade hata vermez. **[—]**
 - [ ] **4. Esc:** Esc paneli kapatır ve odak editöre döner; panel kapalıyken Esc sonra Tab ile editörden çıkılabilir (tab-odak kipi bozulmamış). **[—]**
-- [ ] **5. Çalışırken:** sorgu çalışırken (salt okunur) panelde değiştir satırı görünmez. **[—]**
+- [ ] **5. Salt okunur sorgu:** sunucusu silinmiş (salt okunur) bir sorgu sekmesinde Ctrl+H yalnız bul açar; değiştir satırı görünmez. **[—]**
 - [ ] **6. DDL bul:** Inspector DDL: görünüme tıklayıp Ctrl+F ile panel açılır; odak ağaç filtre kutusuna **kaçmaz**; değiştir satırı yoktur; Ctrl+H de yalnız bul açar. **[—]**
 - [ ] **7. DDL odak:** DDL: Tab ile görünüme odak gelir ve odak çerçevesi görünür; fareyle tıklama mevcut seçim/kopyalama davranışını bozmaz; DDL "Kopyala" düğmesi çalışır. **[—]**
 - [ ] **8. Gövde editörü:** fonksiyon diyaloğu/sekmesi: bul + değiştir çalışır; salt okunur kipte değiştir satırı yok; Esc paneli kapatırken diyalog/sekme kapanmaz; panel kapalıyken Esc diyaloğu eskisi gibi kapatır. **[—]**
