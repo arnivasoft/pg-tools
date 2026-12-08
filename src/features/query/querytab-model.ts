@@ -7,6 +7,30 @@ import type { RunState } from "./run-model";
 
 export const TIMEOUT_CHOICES = [30_000, 300_000, 0] as const;
 
+// ---------------------------------------------------------------- Satır sınırı
+
+/** Çalıştırma satır sınırı seçenekleri; `0` = sınırsız (tüm satırlar yüklenir). */
+export const ROW_LIMIT_CHOICES = [1_000, 10_000, 50_000, 100_000, 500_000, 0] as const;
+export const DEFAULT_ROW_LIMIT = 10_000;
+/** Sınırsızda arka uca giden değer (`u32::MAX`; arka uç `MAX_LIMIT` ile aynı). */
+export const UNLIMITED_ROWS = 4_294_967_295;
+
+/** Saklanan değeri çözer: seçeneklerden biri değilse varsayılan. */
+export function parseRowLimit(raw: string | null): number {
+  const n = Number(raw);
+  return raw !== null && raw !== "" && (ROW_LIMIT_CHOICES as readonly number[]).includes(n) ? n : DEFAULT_ROW_LIMIT;
+}
+
+/** `qt_run`'a giden `limit` (0 → `UNLIMITED_ROWS`). */
+export function rowLimitArg(limit: number): number {
+  return limit <= 0 ? UNLIMITED_ROWS : limit;
+}
+
+/** "Daha fazla yükle"nin durduğu satır sayısı: bellek sınırı ya da kullanıcının seçtiği daha yüksek sınır. */
+export function loadMoreCap(limit: number): number {
+  return limit <= 0 ? Number.POSITIVE_INFINITY : Math.max(MAX_TAB_ROWS, limit);
+}
+
 export function sameScope(a: Scope | null, b: Scope | null): boolean {
   return a !== null && b !== null && JSON.stringify(a) === JSON.stringify(b);
 }
@@ -66,8 +90,8 @@ export function canRollback(s: RunState): boolean {
 }
 
 /** "Daha fazla" düğmesi: oturum boşta ve ifade son çalıştırmada `canLoadMore` koşullarını sağlıyor. */
-export function canLoadMoreRows(s: RunState, stmtIndex: number): boolean {
-  return s.status === "idle" && !!s.result && s.result.runId === s.runId && canLoadMore(s.result, stmtIndex);
+export function canLoadMoreRows(s: RunState, stmtIndex: number, cap: number = MAX_TAB_ROWS): boolean {
+  return s.status === "idle" && !!s.result && s.result.runId === s.runId && canLoadMore(s.result, stmtIndex, cap);
 }
 
 // ---------------------------------------------------------------- "Daha fazla yükle"
@@ -81,9 +105,9 @@ export const LOAD_MORE_CHUNK = 1000;
  * son ifade, `ok`, `more`, satırları atılmadı ve kendi satırları sınırın altında. Yeni çalıştırma yeni bir
  * `ResultState` (`emptyResult`) başlattığından eski ızgaralar için kendiliğinden false.
  */
-export function canLoadMore(state: ResultState, stmtIndex: number): boolean {
+export function canLoadMore(state: ResultState, stmtIndex: number, cap: number = MAX_TAB_ROWS): boolean {
   if (!state.done || state.moreClosed) return false;
   const last = state.stmts[state.stmts.length - 1];
   if (!last || last.index !== stmtIndex || last.status !== "ok") return false;
-  return last.more && !last.dropped && last.rows.length < MAX_TAB_ROWS;
+  return last.more && !last.dropped && last.rows.length < cap;
 }
