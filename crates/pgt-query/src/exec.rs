@@ -32,8 +32,9 @@ use crate::events::{Column, EventSink, NOTICES_PER_STMT_MAX, NoticeInfo, QueryEv
 use crate::lex::{Kind, lex};
 use crate::type_names::{FORMAT_TYPES_SQL, TypeKey, TypeNameCache, after_failure};
 
-/// `ExecConfig.limit` üst sınırı; aşan değer buna kısılır.
-pub const MAX_LIMIT: u32 = 1_000_000;
+/// `ExecConfig.limit` üst sınırı: `u32::MAX`, fiilen "sınırsız" demektir. Arayüz kullanıcı sınırı kaldırdığında
+/// bunu gönderir (satırlar yine `chunk` parçalarıyla akar).
+pub const MAX_LIMIT: u32 = u32::MAX;
 /// Parça boyu; aynı zamanda üst sınırıdır (daha büyük `chunk` buna kısılır).
 pub const DEFAULT_CHUNK: u32 = 1000;
 
@@ -69,7 +70,7 @@ impl ExecConfig {
             return Err(Error::Invalid("parça boyu 0 olamaz".into()));
         }
         Ok(ExecConfig {
-            limit: self.limit.min(MAX_LIMIT),
+            limit: self.limit,
             chunk: self.chunk.min(DEFAULT_CHUNK),
             autocommit: self.autocommit,
         })

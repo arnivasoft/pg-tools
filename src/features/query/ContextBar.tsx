@@ -7,7 +7,7 @@ import { Button } from "../../ui/Button";
 import { isProductionLabel } from "../servers/server-form";
 import type { TabModel } from "./query-controller";
 import { tqt } from "./strings-querytab";
-import { TIMEOUT_CHOICES, canCancel, canCommit, canRollback, formatElapsed } from "./querytab-model";
+import { ROW_LIMIT_CHOICES, TIMEOUT_CHOICES, canCancel, canCommit, canRollback, formatElapsed } from "./querytab-model";
 import { serverLineColor } from "./workspace-model";
 
 const selectClass =
@@ -23,6 +23,9 @@ export function ContextBar(props: {
   onRollback: () => void;
   onMode: (mode: TxMode) => void;
   onTimeout: (ms: number) => void;
+  /** Çalıştırma satır sınırı (`0` = sınırsız); tüm sorgu sekmeleri için ortak, kalıcı. */
+  rowLimit: number;
+  onRowLimit: (limit: number) => void;
   onReconnect: () => void;
   /** Ayarlarda yazarken denetim açık mı (kapalıysa düğme görünmez). */
   checkEnabled: boolean;
@@ -119,6 +122,16 @@ export function ContextBar(props: {
           <For each={[...new Set([...TIMEOUT_CHOICES, m().options.statementTimeoutMs])]}>
             {(ms) => <option value={String(ms)}>{c.timeoutLabel(ms)}</option>}
           </For>
+        </select>
+        <select
+          class={selectClass}
+          aria-label={c.rowLimit}
+          title={c.rowLimitHint}
+          value={String(props.rowLimit)}
+          disabled={busy()}
+          onChange={(e) => props.onRowLimit(Number(e.currentTarget.value))}
+        >
+          <For each={ROW_LIMIT_CHOICES}>{(n) => <option value={String(n)}>{c.rowLimitLabel(n)}</option>}</For>
         </select>
         <div class="mx-1 h-5 w-px bg-border" aria-hidden="true" />
         <Button class="h-7 text-[12px]" variant="primary" disabled={!canStart()} title={c.runHint} onClick={() => props.onRun()}>

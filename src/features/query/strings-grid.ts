@@ -6,7 +6,7 @@ export const tgrid = {
     nullText: "[NULL]",
     rowsLoaded: (n: number) => `${n.toLocaleString("tr-TR")} satır yüklendi`,
     loadMore: (n: number) => `Daha fazla yükle (${n.toLocaleString("tr-TR")})`,
-    limitWarning: "Satır sınırına ulaşıldı; daha fazla satır var olabilir.",
+    limitWarning: "Satır sınırına ulaşıldı; daha fazla satır var olabilir. Sınırı üst şeritten değiştirebilirsiniz.",
     dropped: "Bellek sınırı nedeniyle bu ifadenin satırları atıldı; sonucu görmek için sorguyu yeniden çalıştırın.",
     rowNumber: "Satır no",
     noRows: "Satır yok.",

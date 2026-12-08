@@ -53,19 +53,28 @@ import { ResultGrid, type ActiveCell } from "./ResultGrid";
 import { ResultStrip } from "./ResultStrip";
 import { looksLikePlanResult } from "./plan-model";
 import { PlanView } from "./PlanView";
-import { MAX_TAB_ROWS } from "./result-model";
 import { tai } from "./strings-ai";
 import { tplan } from "./strings-plan";
 import { isQueryTabId } from "./tabs-store";
-import { canCancel, canCommit, canLoadMoreRows, canRollback, sameScope, swapEditorState, type SavedView } from "./querytab-model";
+import {
+  canCancel,
+  canCommit,
+  canLoadMoreRows,
+  canRollback,
+  loadMoreCap,
+  parseRowLimit,
+  rowLimitArg,
+  sameScope,
+  swapEditorState,
+  type SavedView,
+} from "./querytab-model";
 import { routeError } from "./workspace-model";
 
 /** Arka uç geçmiş sınırı (`MAX_HISTORY`). */
 const HISTORY_MAX = 500;
 
-/** `qt_run` satır sınırı (spec: varsayılan 10.000; sekme sınırı `MAX_TAB_ROWS` = 50.000'i aşmaz). */
-export const ROW_LIMIT = Math.min(10_000, MAX_TAB_ROWS);
-
+/** Kullanıcının seçtiği `qt_run` satır sınırı (varsayılan 10.000; `0` = sınırsız). */
+const ROW_LIMIT_KEY = "pgt.query.rowLimit";
 const EDITOR_HEIGHT_KEY = "pgt.query.editorHeight";
 const MIN_EDITOR = 80;
 
@@ -121,6 +130,11 @@ export default function QueryTab(props: { ctl: QueryController }) {
     failed: (e) => notify(toPayload(e).message),
   });
   const saveEditorSettings = (check: boolean, format: FormatOptions) => void prefsSaver.save({ checkEnabled: check, format });
+  const [rowLimit, setRowLimitSignal] = createSignal(parseRowLimit(readStorage(ROW_LIMIT_KEY)));
+  const setRowLimit = (n: number) => {
+    setRowLimitSignal(n);
+    writeStorage(ROW_LIMIT_KEY, String(n));
+  };
   const [editorHeight, setEditorHeight] = createSignal(Math.max(MIN_EDITOR, Number(readStorage(EDITOR_HEIGHT_KEY)) || 220));
 
   let host!: HTMLDivElement;
@@ -331,7 +345,7 @@ export default function QueryTab(props: { ctl: QueryController }) {
     const production = isProductionLabel(ctl.serverConfig(m.serverId)?.label);
     const outcome = await runWithGuards(snap, {
       session,
-      limit: ROW_LIMIT,
+      limit: rowLimitArg(rowLimit()),
       analyze: async (s, text, scope) => (plans = await tabCommands.qtAnalyze(s, text, scope)),
       run: qtRun,
       confirm: (items) => runConfirm.ask(items, production),
@@ -444,7 +458,7 @@ export default function QueryTab(props: { ctl: QueryController }) {
   const loadMore = async (stmtIndex: number) => {
     const id = shownId();
     const m = id ? ctl.model(id) : undefined;
-    if (!id || !m?.session || m.op !== null || !canLoadMoreRows(m.run, stmtIndex)) return;
+    if (!id || !m?.session || m.op !== null || !canLoadMoreRows(m.run, stmtIndex, loadMoreCap(rowLimit()))) return;
     const runId = m.run.runId;
     ctl.patch(id, { op: "more" });
     try {
@@ -727,6 +741,8 @@ export default function QueryTab(props: { ctl: QueryController }) {
             onRollback={() => void tx("rollback")}
             onMode={setMode}
             onTimeout={setTimeoutMs}
+            rowLimit={rowLimit()}
+            onRowLimit={setRowLimit}
             onReconnect={reconnect}
             checkEnabled={checkEnabled()}
             onToggleCheck={() => {
@@ -848,7 +864,7 @@ export default function QueryTab(props: { ctl: QueryController }) {
                               result={s()}
                               canLoadMore={(() => {
                                 const m = model();
-                                return !!m && m.op === null && canLoadMoreRows(m.run, s().index);
+                                return !!m && m.op === null && canLoadMoreRows(m.run, s().index, loadMoreCap(rowLimit()));
                               })()}
                               onLoadMore={() => void loadMore(s().index)}
                               onActiveCell={setCell}
