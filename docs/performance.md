@@ -275,7 +275,7 @@ gerçek (gömülü) exe 76,1 MiB, Plan 2'nin `tauri build` sonucu 76,1 MiB ile a
 `measure.ps1`'e `-Scenario query` eklenmedi: senaryo bir PostgreSQL ve oturum açmış bir pencere gerektirir (betik
 bugün sunucusuz çalışır); basit olmadığı için elle, betikle ölçüldü:
 
-1. `docker run -d --name pgt-qt-ui9 -e POSTGRES_PASSWORD=<rastgele> -e POSTGRES_INITDB_ARGS=--auth-host=scram-sha-256 -e POSTGRES_HOST_AUTH_METHOD=scram-sha-256 -p 127.0.0.1:55499:5432 postgres:18` (iş bitince `docker rm -f`).
+1. `docker run -d --name pgt-qt-ui9 -e POSTGRES_PASSWORD=<rastgele> -e POSTGRES_INITDB_ARGS=--auth-host=scram-sha-256 -e POSTGRES_HOST_AUTH_METHOD=scram-sha-256 -p 127.0.0.1:55499:5432 postgres:18` (iş bitince `docker rm -f -v`).
 2. Yalıtılmış `APPDATA`/`LOCALAPPDATA` (geçici dizin; gerçek `servers.json`/taslaklara dokunulmaz) ve
    `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS="<tauri.conf.json'daki ayarlar> --remote-debugging-port=9224"` ile
    `target\release\pg-tools.exe` (tauri build) başlatıldı. **Dikkat:** bu ortam değişkeni `tauri.conf.json`'daki
