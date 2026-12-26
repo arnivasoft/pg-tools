@@ -11,7 +11,7 @@
   PostgreSQL ana sürümü (varsayılan: 16).
 .PARAMETER KeepContainer
   Testten sonra sunucu kapsayıcılarını silme (hata ayıklama için). Kapsayıcılarda sunucu özel anahtarları ve
-  parola (POSTGRES_PASSWORD) kalır; işiniz bitince docker rm -f ile silin. Geçici dizin (CA'lar, anahtarlar) yine silinir.
+  parola (POSTGRES_PASSWORD) kalır; işiniz bitince docker rm -f -v ile silin. Geçici dizin (CA'lar, anahtarlar) yine silinir.
 #>
 param(
     [string]$Version = "16",
@@ -57,7 +57,7 @@ $serverCmd = "mkdir -p /etc/pgt-tls && cp /tls-src/* /etc/pgt-tls/ && chown -R p
 try {
     New-Item -ItemType Directory -Path $tmp | Out-Null
 
-    docker rm -f $gen *> $null
+    docker rm -f -v $gen *> $null
     docker run -d --name $gen --entrypoint sleep $image infinity | Out-Null
     if ($LASTEXITCODE -ne 0) { throw "$image başlatılamadı" }
     # Betik dosya olarak kopyalanır (PowerShell 5.1 yerel komut argümanlarındaki tırnak/satır sonu sorunlarından kaçınmak için).
@@ -69,7 +69,7 @@ try {
     if ($LASTEXITCODE -ne 0) { throw "sertifikalar üretilemedi" }
     docker cp "${gen}:/out/." $tmp | Out-Null
     if ($LASTEXITCODE -ne 0) { throw "sertifikalar kopyalanamadı" }
-    docker rm -f $gen *> $null
+    docker rm -f -v $gen *> $null
 
     # Rastgele parola; yalnızca bu sürecin ortamında (docker -e ADI biçimi değeri komut satırına koymaz).
     $env:POSTGRES_PASSWORD = [guid]::NewGuid().ToString("N")
@@ -82,7 +82,7 @@ try {
         Copy-Item (Join-Path $tmp "$($s.Cert).key") (Join-Path $src "server.key")
         Copy-Item (Join-Path $tmp "pg_hba.conf") (Join-Path $src "pg_hba.conf")
 
-        docker rm -f $s.Name *> $null
+        docker rm -f -v $s.Name *> $null
         docker create --name $s.Name -e POSTGRES_PASSWORD -e POSTGRES_INITDB_ARGS `
             -p "127.0.0.1:$($s.Port):5432" --entrypoint sh $image -c $serverCmd | Out-Null
         if ($LASTEXITCODE -ne 0) { throw "$($s.Name) oluşturulamadı" }
@@ -136,9 +136,9 @@ finally {
     foreach ($v in "POSTGRES_PASSWORD", "POSTGRES_INITDB_ARGS", "PGT_TLS_PASSWORD", "PGT_TLS_URL", "PGT_TLS_IP_URL", "PGT_TLS_CA", "PGT_TLS_OTHER_CA") {
         Remove-Item "Env:$v" -ErrorAction SilentlyContinue
     }
-    docker rm -f $gen *> $null
+    docker rm -f -v $gen *> $null
     if (-not $KeepContainer) {
-        foreach ($name in $started) { docker rm -f $name *> $null }
+        foreach ($name in $started) { docker rm -f -v $name *> $null }
     }
     if (Test-Path $tmp) { Remove-Item -Recurse -Force $tmp }
 }

@@ -91,7 +91,7 @@ Docker'lı tek sunucuyla çalıştırma (kapsayıcıyı işiniz bitince silin; U
       -e POSTGRES_HOST_AUTH_METHOD=scram-sha-256 -p 127.0.0.1:55496:5432 postgres:18
     $env:PGT_TEST_URLS = "postgres://postgres:PAROLA@127.0.0.1:55496/postgres"
     cargo test -p pgt-query                          # ya da --workspace --all-features
-    docker rm -f pgt-q
+    docker rm -f -v pgt-q
 
 Tüm sürümler için `scripts/test-matrix.ps1` (yukarıda) `pgt-query` testlerini de PG 10–18'de koşar.
 
@@ -172,7 +172,7 @@ Ardından `cargo test -p pgt-core --test tls` şu ortam değişkenleriyle çalı
 `PGT_TLS_CA`, `PGT_TLS_OTHER_CA`. Değişkenler yoksa testler atlanır. Kapsayıcılar ve geçici dizin (CA'lar ve özel
 anahtarlar dahil) hata olsa da silinir; anahtarlar depoya hiç girmez. `-KeepContainer` ile yalnızca geçici dizin
 silinir: sunucu kapsayıcıları kalır ve içlerinde sunucu özel anahtarları ile o çalıştırmanın parolası (kapsayıcı
-ortamında `POSTGRES_PASSWORD`) durur; işiniz bitince `docker rm -f pgt-tls-a pgt-tls-b` ile silin. Bağlantı her
+ortamında `POSTGRES_PASSWORD`) durur; işiniz bitince `docker rm -f -v pgt-tls-a pgt-tls-b` ile silin. Bağlantı her
 zaman `127.0.0.1` iledir:
 
 | mod | sunucu | root_cert | beklenen |
@@ -288,7 +288,7 @@ Ayrıca `src/features/explorer/actions.test.ts` (menüdeki `openQueryTool` ve k�
 Elle duman testi ve ölçümler otomatikleştirilmiş bir tarayıcı yerine WebView2'nin uzak hata ayıklama portuyla
 (Chrome DevTools Protocol) yapıldı; ek bağımlılık gerekmez (Node ≥ 22'nin yerleşik `WebSocket`'i yeter):
 
-1. Atılabilir PG: `docker run -d --name pgt-qt-ui … -p 127.0.0.1:55499:5432 postgres:18` (iş bitince `docker rm -f`).
+1. Atılabilir PG: `docker run -d --name pgt-qt-ui … -p 127.0.0.1:55499:5432 postgres:18` (iş bitince `docker rm -f -v`).
 2. Gerçek yapılandırmaya dokunmamak için `APPDATA` ve `LOCALAPPDATA` geçici dizinlere yönlendirilir; uygulama
    `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS="<tauri.conf.json ayarları> --remote-debugging-port=9224"` ile başlatılır
    (bu değişken `additionalBrowserArgs`'ın yerine geçer: ayarları da yazın, yoksa bellek ölçümü bozulur).
