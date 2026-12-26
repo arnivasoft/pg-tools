@@ -101,9 +101,10 @@ function Assert-PortsUsable([string[]]$Problems) {
 # 1) Ayrılmış aralık/geçersiz port: hiçbir kapsayıcı silinmeden önce denetlenir (süren bir çalıştırmayı bozmamak için).
 $excludedRanges = Get-ExcludedPortRanges
 Assert-PortsUsable @(Get-PortProblems $PortBase $Versions $excludedRanges -SkipBind)
+# Silmelerde `-v` şart: postgres imajı veriyi adsız bir volume'de tutar; `-v` olmadan her koşu sürüm başına bir volume bırakır.
 # 2) Önceki çalıştırmadan kalan kapsayıcılar kendi portlarını tutmasın diye silinir (başlatma döngüsü de yine siler),
 #    ardından portların gerçekten dinlenebildiği sınanır.
-foreach ($v in $Versions) { docker rm -f "pgt-matrix-$v" *> $null }
+foreach ($v in $Versions) { docker rm -f -v "pgt-matrix-$v" *> $null }
 Assert-PortsUsable @(Get-PortProblems $PortBase $Versions $excludedRanges)
 
 # Geçici, her çalıştırmada rastgele parola; hiçbir yere yazılmaz.
@@ -120,7 +121,7 @@ try {
     foreach ($v in $Versions) {
         $name = "pgt-matrix-$v"
         $port = Get-MatrixPort $PortBase $v
-        docker rm -f $name *> $null
+        docker rm -f -v $name *> $null
         docker run -d --name $name `
             -e POSTGRES_PASSWORD=$password `
             -e POSTGRES_INITDB_ARGS="--auth-host=scram-sha-256" `
@@ -163,6 +164,6 @@ finally {
     Remove-Item Env:PGT_TEST_URLS -ErrorAction SilentlyContinue
     Remove-Item Env:PGT_TEST_TS_ROOT -ErrorAction SilentlyContinue
     if (-not $KeepContainers) {
-        foreach ($name in $names) { docker rm -f $name *> $null }
+        foreach ($name in $names) { docker rm -f -v $name *> $null }
     }
 }
